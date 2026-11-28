@@ -53,7 +53,12 @@ let handle = func(request: messages.HttpRequest<uint8[list]>) -> result.Result<m
 let serve_tcp = func(connection: accepted.AcceptedConnection) {
     match (tcp_streams.adopt(connection)) {
         result.Result.Ok(stream) => {
-            let _ = h2.serve_connection(new h2.TcpTransport(stream), handle, new h2.H2Settings());
+            match (h2.serve_connection(new h2.TcpTransport(stream), handle, new h2.H2Settings())) {
+                result.Result.Ok(_) => {},
+                result.Result.Err(problem) => {
+                    console.print_line("serve failed: " + problem.to_string());
+                },
+            }
         },
         result.Result.Err(_) => {},
     }
@@ -62,7 +67,12 @@ let serve_tcp = func(connection: accepted.AcceptedConnection) {
 let serve_tls = func(connection: accepted.AcceptedConnection) {
     match (tls_streams.adopt(connection)) {
         result.Result.Ok(stream) => {
-            let _ = h2.serve_connection(stream, handle, new h2.H2Settings());
+            match (h2.serve_connection(stream, handle, new h2.H2Settings())) {
+                result.Result.Ok(_) => {},
+                result.Result.Err(problem) => {
+                    console.print_line("serve failed: " + problem.to_string());
+                },
+            }
             let _ = stream.close();
         },
         result.Result.Err(_) => {},

@@ -19,19 +19,18 @@ namespace neura::nvm::provider {
 
 namespace {
 
+// The only kind of connection handed off: a TCP socket of `sockets`. A TLS
+// connection is handed off before its handshake, as its TCP socket, so every
+// other kind is invalid input.
 constexpr std::int32_t kind_tcp = 0;
-constexpr std::int32_t kind_tls = 1;
 
-bool known_kind(std::int32_t kind) { return kind == kind_tcp || kind == kind_tls; }
+bool known_kind(std::int32_t kind) { return kind == kind_tcp; }
 
-// Whether the connection of `kind` and `id` is open.
-bool open_connection(const StandardServices::Tables& tables, std::int32_t kind, std::int64_t id) {
-    if (kind == kind_tcp) {
-        const auto found = tables.sockets.find(id);
-        return found != tables.sockets.end() && !found->second.listener && !found->second.datagram &&
-               !found->second.pipe && !found->second.raw;
-    }
-    return tables.tls.contains(id);
+// Whether the TCP connection `id` is open.
+bool open_connection(const StandardServices::Tables& tables, std::int32_t, std::int64_t id) {
+    const auto found = tables.sockets.find(id);
+    return found != tables.sockets.end() && !found->second.listener && !found->second.datagram &&
+           !found->second.pipe && !found->second.raw;
 }
 
 } // namespace

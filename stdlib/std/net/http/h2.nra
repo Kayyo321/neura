@@ -704,6 +704,10 @@ export let H2 = module (
         export last stream_window: int;
         /// @brief The largest request body a server buffers per stream (1 MiB); past it the stream is reset.
         export last max_body: int;
+        /// @brief The most body octets a connection buffers and has not handed on, over all its streams: 4 MiB by
+        /// default, four times `max_body` (at least 65,535) in the four-value form, at most `MaxConnectionBuffer`.
+        /// DATA that would pass it resets its stream with REFUSED_STREAM, which the client may retry.
+        export last connection_buffer: int;
 
         /// @brief The defaults.
         export let init = func {
@@ -711,24 +715,52 @@ export let H2 = module (
             max_streams = session.DefaultMaxStreams;
             stream_window = 65535;
             max_body = 1048576;
+            connection_buffer = 4194304;
         }
-        /// @brief Explicit values. A header-list limit outside 1 through `MaxHeaderListLimit`, streams below 1, a
-        /// window outside 1 through 2^31-1 or a negative body limit traps with "invalid argument: h2 settings".
+        /// @brief Explicit values, with the connection buffer derived from `body`. A header-list limit outside 1
+        /// through `MaxHeaderListLimit`, streams below 1, a window outside 1 through 2^31-1 or a negative body
+        /// limit traps with "invalid argument: h2 settings".
         or func(list_limit: int, streams: int, window: int, body: int) {
-            if (list_limit < 1 || list_limit > session.HardHeaderListLimit || streams < 1 || window < 1 || body < 0) {
-                trap_with_message("invalid argument: h2 settings");
-            }
+            check_settings(list_limit, streams, window, body, 1);
             header_list_limit = list_limit;
             max_streams = streams;
             stream_window = window;
             max_body = body;
+            connection_buffer = derived_buffer(body);
+        }
+        /// @brief Explicit values, the connection buffer included; one outside 1 through `MaxConnectionBuffer`
+        /// traps too.
+        or func(list_limit: int, streams: int, window: int, body: int, buffer: int) {
+            check_settings(list_limit, streams, window, body, buffer);
+            header_list_limit = list_limit;
+            max_streams = streams;
+            stream_window = window;
+            max_body = body;
+            connection_buffer = buffer;
         };
 
         /// @brief The fields by name.
         export let.override to_string = func -> string => "H2Settings{header_list_limit=" .. header_list_limit.to_string()
             .. ", max_streams=" .. max_streams.to_string() .. ", stream_window=" .. stream_window.to_string()
-            .. ", max_body=" .. max_body.to_string() .. "}";
+            .. ", max_body=" .. max_body.to_string() .. ", connection_buffer=" .. connection_buffer.to_string() .. "}";
     );
+
+    let check_settings = func(list_limit: int, streams: int, window: int, body: int, buffer: int) {
+        if (list_limit < 1 || list_limit > session.HardHeaderListLimit || streams < 1 || window < 1 || body < 0
+            || buffer < 1 || buffer > session.MaxConnectionBuffer) {
+            trap_with_message("invalid argument: h2 settings");
+        }
+    };
+
+    let derived_buffer = func(body: int) -> int {
+        last wanted = (body as int64) * 4;
+        return wanted < 65535 ? 65535 : wanted > (session.MaxConnectionBuffer as int64)
+            ? session.MaxConnectionBuffer : wanted as int;
+    };
+
+    /// @brief The hard cap of `H2Settings.connection_buffer`, 64 MiB.
+    .Since("0.3.1")
+    export const MaxConnectionBuffer: int = 67108864;
 
     /// @brief The documented hard cap of `H2Settings.header_list_limit`, 64 KiB.
     .Since("0.3.1")
@@ -833,13 +865,69 @@ export let H2 = module (
             }
         };
 
-        /// @brief Resets the stream with CANCEL.
+        /// @brief Resets the stream with CANCEL. The peer's late frames on it are discarded, so the connection's
+        /// other streams go on.
         export let cancel = func {
             connection.reset(state, session.Cancel);
         };
 
+        /// @brief Whether the whole response arrived and the stream did not fail.
+        export let response_complete = func -> bool => state.has_fields && state.ended && not state.optional_failed();
+
+        /// @brief Gives the stream up after an error of this end: resets it while it is open, and drops it.
+        export let abandon = func {
+            if (state.state == session.StreamState.Closed) {
+                connection.drop(state);
+            } else {
+                connection.reset(state, session.Cancel);
+            }
+        };
+
         /// @brief "H2Stream(ID)".
         export let.override to_string = func -> string => "H2Stream(" .. state.id.to_string() .. ")";
+    );
+
+    /// @brief A byte `Transport` over one `H2Stream` whose response has started: received DATA, then `None` at the
+    /// end; `send` writes DATA, and `close` ends this end's side. Extended CONNECT tunnels, such as
+    /// `ExtendedConnect.connect_http2`'s WebSocket, run over it.
+    .[Final, NotThreadSafe, Since("0.3.1")]
+    export let H2StreamTransport = class implements Transport<uint8[list], uint8[list]> (
+        /// @brief The stream.
+        export last stream: H2Stream;
+        let ended_here: bool = false;
+
+        /// @brief Wraps `opened`.
+        export let init = func(opened: H2Stream) {
+            stream = opened;
+        };
+
+        /// @brief The next received DATA, or `None` once the peer ended the stream; fields and trailers are skipped.
+        export let receive = func -> Result<Optional<uint8[list]>> {
+            while (true) {
+                match (stream.next()?) {
+                    StreamEvent.Data(piece) => {
+                        return Result<Optional<uint8[list]>>.Ok(Optional<uint8[list]>.Some(piece));
+                    },
+                    StreamEvent.End => {
+                        return Result<Optional<uint8[list]>>.Ok(Optional<uint8[list]>.None);
+                    },
+                    _ => {},
+                }
+            }
+        };
+
+        /// @brief Sends `data` as DATA.
+        export let send = func(data: uint8[list]) -> Result<Unit> => stream.send(data, false);
+
+        /// @brief Ends this end's side with an empty END_STREAM. Closing again does nothing.
+        export let close = func -> Result<Unit> {
+            return bytes.ok() unless not ended_here;
+            ended_here = true;
+            return stream.send(new, true);
+        };
+
+        /// @brief "H2StreamTransport(STREAM)".
+        export let.override to_string = func -> string => "H2StreamTransport(" .. stream.to_string() .. ")";
     );
 
     /// @brief An HTTP/2 client connection, task-local. Its requests may run one after another, or as several
@@ -858,6 +946,22 @@ export let H2 = module (
             authority = target;
             scheme = uri_scheme;
         };
+
+        /// @brief Reads frames until the server's first SETTINGS has arrived. A client may send before that, but its
+        /// limits, and whether extended CONNECT is allowed, are known only after.
+        .NoDiscard
+        export let await_settings = func -> Result<Unit> {
+            while (not connection.peer_settings_received) {
+                if (not connection.pump()?) {
+                    return Result<Unit>.Err(error.custom(session.ClosedCode, "the server closed the connection"));
+                }
+            }
+            return bytes.ok();
+        };
+
+        /// @brief Whether the server allows extended CONNECT (SETTINGS_ENABLE_CONNECT_PROTOCOL, RFC 8441 section 3),
+        /// as far as its SETTINGS arrived.
+        export let extended_connect = func -> bool => connection.peer_connect_protocol;
 
         /// @brief Opens a stream with `fields`, pseudo-fields first, all lowercase; it ends the request when
         /// `end_stream`. The response body is limited to `max_body` octets.
@@ -887,8 +991,30 @@ export let H2 = module (
             fields.append([":path", request.target]);
             append_regular(fields, request.headers);
             last stream = open_stream(fields, request.body.length == 0, max_body)?;
-            if (request.body.length > 0) {
-                stream.send(request.body, true)?;
+            match (read_response(stream, request.body)) {
+                Result.Ok(response) => {
+                    return Result<messages.HttpResponse<uint8[list]>>.Ok(response);
+                },
+                Result.Err(problem) => {
+                    stream.abandon();
+                    return Result<messages.HttpResponse<uint8[list]>>.Err(problem);
+                },
+            }
+        };
+
+        /// @brief Sends `body` on `stream`, then reads the response. A complete response that arrived while the
+        /// body was still going out (RFC 9113 section 8.1) is the answer, even if the server then reset the
+        /// stream.
+        let read_response = func(stream: H2Stream, body_out: uint8[list]) -> Result<messages.HttpResponse<uint8[list]>> {
+            if (body_out.length > 0) {
+                match (stream.send(body_out, true)) {
+                    Result.Ok(_) => {},
+                    Result.Err(problem) => {
+                        if (not stream.response_complete()) {
+                            return Result<messages.HttpResponse<uint8[list]>>.Err(problem);
+                        }
+                    },
+                }
             }
             let status = 0;
             last headers: header_map.Headers = new;
@@ -1152,7 +1278,13 @@ export let H2 = module (
         }
         match (send_response(connection, stream, fields, response.body, trailer_fields, only_headers)) {
             Result.Ok(_) => {
-                connection.drop(stream);
+                // An answer before the request ended (such as a 431): the rest of the request is not wanted, and
+                // its frames are discarded after RST_STREAM NO_ERROR (RFC 9113 section 8.1).
+                if (not stream.ended) {
+                    connection.reset(stream, session.NoError);
+                } else {
+                    connection.drop(stream);
+                }
                 return bytes.ok();
             },
             Result.Err(problem) => {
@@ -1232,5 +1364,5 @@ export let H2 = module (
     };
 
     let limits_of = func(settings: H2Settings) -> session.Limits => new session.Limits(settings.header_list_limit,
-        settings.max_streams, settings.stream_window, settings.max_body);
+        settings.max_streams, settings.stream_window, settings.max_body, settings.connection_buffer);
 );

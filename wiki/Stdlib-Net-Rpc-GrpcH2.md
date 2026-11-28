@@ -28,11 +28,11 @@ The following public declarations are taken from the module source; each links t
   A transport over `connection`, accepting response bodies of at most `limit` octets.
 - **GrpcH2.H2GrpcTransport** · [`export let call = func(request: calls.WireRequest) -> Result<calls.WireResponse>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-h2.nra#L39)
   Sends the request's headers and body on a new stream and reads the whole response. A response that ends after its headers is Trailers-Only: its status is in the headers. Tagged `#NoDiscard`.
-- **GrpcH2.H2GrpcTransport** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-h2.nra#L77)
+- **GrpcH2.H2GrpcTransport** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-h2.nra#L98)
   "H2GrpcTransport(CLIENT)".
-- **GrpcH2** · [`export let channel = func(client: h2.H2Client, subtype: string, max_message_size: int) -> grpc.GrpcChannel`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-h2.nra#L82)
+- **GrpcH2** · [`export let channel = func(client: h2.H2Client, subtype: string, max_message_size: int) -> grpc.GrpcChannel`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-h2.nra#L103)
   A channel over `client`, for the content subtype `subtype` (such as "proto"). Tagged `#NoDiscard`.
-- **GrpcH2** · [`export let serve = func(transport: Transport<uint8[list], uint8[list]>, server: grpc.GrpcServer, settings: h2.H2Settings) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-h2.nra#L89)
+- **GrpcH2** · [`export let serve = func(transport: Transport<uint8[list], uint8[list]>, server: grpc.GrpcServer, settings: h2.H2Settings) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-h2.nra#L110)
   Serves gRPC on one HTTP/2 connection: each request goes to `server.handle`, and its answer's status travels in the trailers, or in the headers of a Trailers-Only answer. Returns as `H2.serve_connection`. Tagged `#NoDiscard`.
 <!-- END SOURCE API -->
 

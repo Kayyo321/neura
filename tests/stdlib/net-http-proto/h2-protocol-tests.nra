@@ -215,7 +215,8 @@ let H2ProtocolTests = module (
 
     export let test_ping_flood = func() -> void {
         last peer = after_start(func(out: uint8[list]) -> void {
-            for (let i = 0; i < 1001; i++) {
+            // PINGs asking for an answer have a run of their own, of at most 10,000.
+            for (let i = 0; i < 10001; i++) {
                 frame(out, 6, 0, 0, new([0, 0, 0, 0, 0, 0, 0, 1]));
             }
         });
@@ -362,6 +363,7 @@ let H2ProtocolTests = module (
 
     export let test_client_push_promise_is_an_error = func() -> void {
         last script: uint8[list] = new;
+        frame(script, 4, 0, 0, new);
         frame(script, 5, 4, 1, new([0, 0, 0, 2, 130]));
         last peer = new Scripted(script);
         last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
@@ -373,6 +375,7 @@ let H2ProtocolTests = module (
 
     export let test_client_goaway_is_not_processed = func() -> void {
         last script: uint8[list] = new;
+        frame(script, 4, 0, 0, new);
         frame(script, 7, 0, 0, new([0, 0, 0, 0, 0, 0, 0, 0]));
         last peer = new Scripted(script);
         last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
@@ -393,6 +396,7 @@ let H2ProtocolTests = module (
 
     export let test_client_rejects_a_bad_status = func() -> void {
         last script: uint8[list] = new;
+        frame(script, 4, 0, 0, new);
         // :status "2x0" as a literal with the static name.
         frame(script, 1, 5, 1, new([8, 3, '2', 'x', '0']));
         last peer = new Scripted(script);

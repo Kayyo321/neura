@@ -11,9 +11,9 @@ error[E0601]: the worker of a parallel map must compute in isolation: it reaches
     |
 165 |         handoff.claim(handoff.KindTcp, connection.id, connection.label)?;
     |         --------------------------------------------------------------- calls 'claim'
-   ::: $ROOT/stdlib/std/net/internal/handoff.nra:39:92
+   ::: $ROOT/stdlib/std/net/internal/handoff.nra:37:92
     |
- 39 | ...func(kind: int, id: int64, label: string) -> Result<Unit> => match (adopt_host(kind, id)) {
+ 37 | ...func(kind: int, id: int64, label: string) -> Result<Unit> => match (adopt_host(kind, id)) {
     |                                                                        -------------------- issues a host request here
     |
     = note: `neura check --task-safety` reports for every function whether it is task-safe, and why not

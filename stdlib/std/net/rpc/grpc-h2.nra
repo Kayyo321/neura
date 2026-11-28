@@ -38,8 +38,29 @@ export let GrpcH2 = module (
         .NoDiscard
         export let call = func(request: calls.WireRequest) -> Result<calls.WireResponse> {
             last stream = client.open_stream(request.headers, request.body.length == 0, max_body)?;
-            if (request.body.length > 0) {
-                stream.send(request.body, true)?;
+            match (read_response(stream, request.body)) {
+                Result.Ok(response) => {
+                    return Result<calls.WireResponse>.Ok(response);
+                },
+                Result.Err(problem) => {
+                    stream.abandon();
+                    return Result<calls.WireResponse>.Err(problem);
+                },
+            }
+        };
+
+        /// @brief Sends the body, then reads the response; a complete response that arrived while the body was
+        /// still going out is the answer (RFC 9113 section 8.1).
+        let read_response = func(stream: h2.H2Stream, body_out: uint8[list]) -> Result<calls.WireResponse> {
+            if (body_out.length > 0) {
+                match (stream.send(body_out, true)) {
+                    Result.Ok(_) => {},
+                    Result.Err(problem) => {
+                        if (not stream.response_complete()) {
+                            return Result<calls.WireResponse>.Err(problem);
+                        }
+                    },
+                }
             }
             let status = 0;
             let response_headers: [string, string][list] = new;

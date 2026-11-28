@@ -666,7 +666,7 @@ NEURA_TEST(host, handoff_adopts_once_and_the_run_end_closes_what_is_left) {
     expect_error(host.call("neura.net.handoff.detach", {i32(2), i64(client), i64(listener)}),
                  host_error::invalid_input, "unknown kind");
     expect_error(host.call("neura.net.handoff.detach", {i32(1), i64(server), i64(listener)}),
-                 host_error::invalid_input, "a socket is not a TLS stream");
+                 host_error::invalid_input, "kind 1 is not a kind");
     check_equal(pending(), 1, "one unadopted");
     expect_error(host.call("neura.net.handoff.adopt", {i32(1), i64(server)}), host_error::invalid_input,
                  "adopted as the wrong kind");

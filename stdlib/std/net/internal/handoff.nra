@@ -14,8 +14,6 @@ let.promote _ = import:Std.Core.Unit;
 export let Handoff = module (
     /// @brief The host's kind of a TCP connection (an ID of `neura.net.accept`).
     export const KindTcp: int = 0;
-    /// @brief The host's kind of a TLS connection (an ID of `neura.net.tls.*`).
-    export const KindTls: int = 1;
     /// @brief The code of the Custom error of a second adoption.
     export const AdoptedCode: string = "net.adopted";
     /// @brief The code of the Custom error of an accept at the listener's limit of unadopted connections.

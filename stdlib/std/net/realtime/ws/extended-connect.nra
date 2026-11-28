@@ -1,9 +1,13 @@
+let duration = import:Std.Time.Duration;
 let errors = import:Std.Core.Error;
+let frames = import:Std.Net.Realtime.Ws.Frame;
+let h2 = import:Std.Net.Http.H2;
 let handshake = import:Std.Net.Realtime.Ws.Handshake;
 let.promote _ = import:Std.Core.Optional;
 let.promote _ = import:Std.Random.Random;
 let.promote _ = import:Std.Core.Result;
 let strings = import:Std.Text.Strings;
+let int32 = import:Std.Core.Int32;
 let ws = import:Std.Net.Realtime.Ws.WebSocket;
 
 /// @brief Bootstrapping WebSockets with the extended CONNECT method over HTTP/2 (RFC 8441) and HTTP/3
@@ -13,10 +17,13 @@ let ws = import:Std.Net.Realtime.Ws.WebSocket;
 /// `:path` and `:authority`, plus `sec-websocket-version: 13` and the optional `sec-websocket-protocol`,
 /// `sec-websocket-extensions` and `origin`; Connection, Upgrade, Host, Sec-WebSocket-Key and
 /// Sec-WebSocket-Accept are not used (RFC 8441 section 5). A client may send it only after the server's
-/// SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08 in both HTTP/2 and HTTP/3) was 1. Field names are lowercase. The
-/// builders and validators here are real; opening the HTTP/2 or HTTP/3 stream is not, because the standard
-/// library has no HTTP/2 or HTTP/3 transport yet. Once a stream is open, `WebSocket.over_upgraded` runs the
-/// WebSocket protocol on it. Failures are Custom errors with the code `ws.handshake`.
+/// SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08 in both HTTP/2 and HTTP/3) was 1. Field names are lowercase.
+/// `connect_http2` and `connect_http2_on` open the stream over `Std.Net.Http.H2` (0.3.1): they wait for the
+/// server's SETTINGS, refuse without sending anything when it did not allow extended CONNECT, send the request,
+/// check the response with `validate_response`, and run the WebSocket protocol on the stream with
+/// `WebSocket.over_upgraded`. They offer no extension, so permessage-deflate is not negotiated over HTTP/2. Opening
+/// an HTTP/3 stream is still a stub. Failures are Custom errors with the code `ws.handshake`, or the HTTP/2
+/// connection's own errors.
 /// @see [Std.Net.Realtime.Ws.ExtendedConnect](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Realtime-Ws-ExtendedConnect)
 .Since("0.3.0")
 export let ExtendedConnect = module (
@@ -157,12 +164,64 @@ export let ExtendedConnect = module (
         return Result<handshake.ServerAcceptance>.Ok(new handshake.ServerAcceptance(protocol, extensions));
     };
 
-    /// @brief Opens a WebSocket on a new HTTP/2 stream of a connection to `authority` with extended CONNECT.
-    /// @stub no HTTP/2 client transport in the standard library
-    .NoDiscard
+    /// @brief Opens a WebSocket on a new HTTP/2 connection to `authority` (a host and an optional port), with
+    /// extended CONNECT: TLS with ALPN h2 and system trust when `secure` (wss), h2c with prior knowledge
+    /// otherwise (ws), with a thirty-second TCP connect. The connection carries only this WebSocket. Needs the
+    /// net capability, and the clock for TLS.
+    .[NoDiscard, Since("0.3.1")]
     export let connect_http2 = func(secure: bool, authority: string, path: string, protocols: string[list],
         random: Random, options: ws.WebSocketOptions) -> Result<ws.WebSocket> {
-        trap_with_message("unsupported: Std.Net.Realtime.Ws.ExtendedConnect.connect_http2 is not implemented in Neura 0.3.0 (no HTTP/2 client transport in the standard library)");
+        if (secure) {
+            return connect_http2_on(h2.connect_client(authority, new h2.H2Settings())?, path, protocols, random,
+                options);
+        }
+        last colon = strings.last_index_of(authority, ":");
+        last host = colon < 0 ? authority : authority.slice(0, colon);
+        last port = colon < 0 ? 80 : int32.parse(authority.slice(colon + 1, authority.byte_length))?;
+        return connect_http2_on(h2.connect_cleartext(host, port, duration.of_seconds(30), new h2.H2Settings())?, path,
+            protocols, random, options);
+    };
+
+    /// @brief Opens a WebSocket on a new stream of `client` with extended CONNECT (RFC 8441 section 4). Fails with
+    /// `ws.handshake`, sending nothing, when the server's SETTINGS did not allow extended CONNECT.
+    .[NoDiscard, Since("0.3.1")]
+    export let connect_http2_on = func(client: h2.H2Client, path: string, protocols: string[list], random: Random,
+        options: ws.WebSocketOptions) -> Result<ws.WebSocket> {
+        client.await_settings()?;
+        if (not client.extended_connect()) {
+            return fail<ws.WebSocket>("the server does not allow extended CONNECT (SETTINGS_ENABLE_CONNECT_PROTOCOL)");
+        }
+        last fields: [string, string][list] = new;
+        for (let header in request_headers(client.scheme == "https", client.authority, path, protocols, "", "")) {
+            fields.append([header.name, header.value]);
+        }
+        last stream = client.open_stream(fields, false, 2147483647)?;
+        match (stream.next()) {
+            Result.Ok(h2.StreamEvent.Fields(list)) => {
+                last received: handshake.Header[list] = new;
+                for (let field in list) {
+                    let [name, value] = field;
+                    received.append(new handshake.Header(name, value));
+                }
+                match (validate_response(protocols, "", received)) {
+                    Result.Ok(acceptance) => {
+                        return Result<ws.WebSocket>.Ok(ws.over_upgraded(new h2.H2StreamTransport(stream),
+                            frames.Role.Client, random, options, acceptance.protocol));
+                    },
+                    Result.Err(problem) => {
+                        stream.abandon();
+                        return Result<ws.WebSocket>.Err(problem);
+                    },
+                }
+            },
+            Result.Ok(_) => {
+                stream.abandon();
+                return fail<ws.WebSocket>("the extended CONNECT stream ended before its response");
+            },
+            Result.Err(problem) => {
+                return Result<ws.WebSocket>.Err(problem);
+            },
+        }
     };
 
     /// @brief Opens a WebSocket on a new HTTP/3 request stream of a QUIC connection to `authority` with

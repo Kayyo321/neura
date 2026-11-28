@@ -73,7 +73,7 @@ struct StandardServices::Tables {
     std::int64_t next_tls = 1;
     // Accepted connections handed off to another task and not adopted yet
     // (handoff_provider.cpp): (kind, ID) to the ID of the listener that
-    // accepted them. Kind 0 is a socket of `sockets`, kind 1 a stream of `tls`.
+    // accepted them. The only kind is 0, a socket of `sockets`.
     std::map<std::pair<std::int32_t, std::int64_t>, std::int64_t> unadopted;
     // Native memory and libraries of Std.DynamicForeign. Arena 0 is the
     // global arena, released at the end of the run.
