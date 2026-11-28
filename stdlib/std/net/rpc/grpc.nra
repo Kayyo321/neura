@@ -1128,7 +1128,9 @@ export let Grpc = module (
     /// out in a call with a timeout, or a wait cancelled once the task's deadline passed; CANCELLED for a wait
     /// cancelled otherwise; for a stream the server reset, the status RST_STREAM's code maps to (CANCEL is
     /// CANCELLED, REFUSED_STREAM UNAVAILABLE, ENHANCE_YOUR_CALM RESOURCE_EXHAUSTED, INADEQUATE_SECURITY
-    /// PERMISSION_DENIED, the others INTERNAL); otherwise `as_status_error`'s.
+    /// PERMISSION_DENIED, the others INTERNAL), except that CANCEL in a call with a timeout is DEADLINE_EXCEEDED,
+    /// as a server cancels a call whose `grpc-timeout` passed (grpc-go does) and this end keeps no clock of its
+    /// own; otherwise `as_status_error`'s.
     let failure_status = func(problem: errors.Error, timeout: optional.Optional<Duration>) -> statuses.RpcStatus {
         if (is_wait(problem, errors.IoErrorKind.TimedOut) && optional.is_some<Duration>(timeout)) {
             return statuses.of(statuses.Code.DeadlineExceeded, "deadline exceeded: a wait for the server passed "
@@ -1146,6 +1148,9 @@ export let Grpc = module (
             errors.Error.Custom(detail) => {
                 if (detail.code() == "http.h2_reset") {
                     last text = detail.message();
+                    if (strings.ends_with(text, "CANCEL") && optional.is_some<Duration>(timeout)) {
+                        return statuses.of(statuses.Code.DeadlineExceeded, "deadline exceeded: the server cancelled the call");
+                    }
                     return statuses.of(strings.ends_with(text, "CANCEL") ? statuses.Code.Cancelled
                         : strings.ends_with(text, "REFUSED_STREAM") ? statuses.Code.Unavailable
                         : strings.ends_with(text, "ENHANCE_YOUR_CALM") ? statuses.Code.ResourceExhausted
