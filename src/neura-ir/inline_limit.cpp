@@ -1,6 +1,7 @@
 #include "inline_limit.hpp"
 
 #include <algorithm>
+#include <set>
 #include <vector>
 
 namespace neura {
@@ -18,25 +19,35 @@ bool in_template(const IrProgram& program, SymbolId id) {
 
 // The first inline value, in a pre-order walk of `type`, whose own word count
 // is over the limit. A tuple or enum that holds an oversized one is not itself
-// reported: the inner one names the shape that is too large.
-const IrType* oversized(ValueLayouts& layouts, const IrProgram& program, const IrType& type) {
+// reported: the inner one names the shape that is too large. `walking` holds
+// the enums whose payloads the walk is inside. An enum that holds itself
+// through a boxed payload is walked once: meeting it again adds nothing, and
+// the walk goes on to its other payloads.
+const IrType* oversized(ValueLayouts& layouts, const IrProgram& program, const IrType& type,
+                        std::set<SymbolId>& walking) {
     for (const auto& part : type.arguments) {
-        if (const auto* inner = oversized(layouts, program, part)) return inner;
+        if (const auto* inner = oversized(layouts, program, part, walking)) return inner;
     }
     if (!layouts.inline_value(type) || layouts.value_words(type) <= max_inline_words) return nullptr;
     if (type.kind == TypeKind::Enum) {
+        if (!walking.insert(type.symbol).second) return nullptr;
         for (const auto variant : layouts.variants(type.symbol)) {
             for (const auto& payload : program.symbols[variant].payload_types) {
-                if (const auto* inner = oversized(layouts, program, payload)) return inner;
+                if (const auto* inner = oversized(layouts, program, payload, walking)) {
+                    walking.erase(type.symbol);
+                    return inner;
+                }
             }
         }
+        walking.erase(type.symbol);
     }
     return &type;
 }
 
 void check_type(ValueLayouts& layouts, const IrProgram& program, const IrType& type, const Span& span) {
     if (type.kind == TypeKind::Void) return;
-    if (const auto* big = oversized(layouts, program, type)) throw inline_limit_diagnostic(program, *big, span);
+    std::set<SymbolId> walking;
+    if (const auto* big = oversized(layouts, program, type, walking)) throw inline_limit_diagnostic(program, *big, span);
 }
 
 void check_node(ValueLayouts& layouts, const IrProgram& program, const IrNode& node) {
@@ -82,7 +93,7 @@ std::string describe_shape(const IrProgram& program, const IrType& type) {
 
 Diagnostic inline_limit_diagnostic(const IrProgram& program, const IrType& type, const Span& span) {
     const auto shape = describe_shape(program, type);
-    const auto words = ValueLayouts(program).value_words(type);
+    const auto words = ValueLayouts(program, true).value_words(type);
     const auto kind = type.kind == TypeKind::Enum ? "the enum " : "the tuple ";
     auto error = Diagnostic(span, kind + shape + " has " + std::to_string(words) +
                                       " value words, more than the inline limit of " + std::to_string(max_inline_words))
@@ -98,7 +109,9 @@ Diagnostic inline_limit_diagnostic(const IrProgram& program, const IrType& type,
 }
 
 void check_inline_limit(const IrProgram& program) {
-    ValueLayouts layouts(program);
+    // A recursive payload is one box word. Each pipeline runs the containment
+    // check first, so until the converter boxes payloads no cycle reaches here.
+    ValueLayouts layouts(program, true);
     for (SymbolId id = 0; id < program.symbols.size(); ++id) {
         const auto& item = program.symbols[id];
         switch (item.kind) {

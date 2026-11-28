@@ -5,7 +5,9 @@
 // build`, `neura test` and the debugger enforce it before conversion, now that
 // payload enums are stored inline.
 #include "neura-ir/containment.hpp"
+#include "neura-ir/inline_limit.hpp"
 #include "neura-ir/specialize.hpp"
+#include "neura-ir/value_layout.hpp"
 #include "support.hpp"
 
 #include <algorithm>
@@ -135,6 +137,93 @@ NEURA_TEST(structure, recursive_payloads_do_not_depend_on_declaration_order) {
     check(enum_type(second, "Statement").symbol < enum_type(second, "Expression").symbol,
           "reordered.nra numbers Statement first");
     check_equal(plan(second), plan(first), "the same payloads are boxed");
+}
+
+std::string words_of(ValueLayouts& layouts, const IrType& type) {
+    std::string text;
+    for (const auto& suffix : layouts.layout(type, Span{}).suffixes) text += (text.empty() ? "" : " ") + suffix;
+    return text;
+}
+
+NEURA_TEST(structure, a_boxed_payload_is_one_word) {
+    {
+        const auto program = specialized(environment, "self.nra");
+        const auto& tree = enum_type(program, "Tree");
+        // Without boxing, the layout code reports the cycle.
+        ValueLayouts inline_only(program);
+        bool threw = false;
+        try {
+            inline_only.value_words(tree);
+        } catch (const Diagnostic& error) {
+            threw = std::string(error.code()) == "E0448";
+        }
+        check(threw, "an unboxed recursive enum is E0448");
+        // With boxing, each subtree is one word: a tag, the Leaf's int32, and
+        // two box words that hold Tree.
+        ValueLayouts layouts(program, true);
+        check_equal(layouts.value_words(tree), std::size_t{4}, "Tree words");
+        check_equal(words_of(layouts, tree), std::string(".tag .Leaf.0 .Branch.0 .Branch.1"), "Tree word names");
+        const auto& layout = layouts.layout(tree, Span{});
+        for (const std::size_t word : {std::size_t{2}, std::size_t{3}}) {
+            const auto* payload = boxed_payload(layout.words[word]);
+            check(payload != nullptr && payload->kind == TypeKind::Enum && payload->symbol == tree.symbol,
+                  "word " + std::to_string(word) + " is a box of Tree");
+        }
+        check(boxed_payload(layout.words[1]) == nullptr, "the int32 word is not a box");
+        check(layouts.boxed(layout.variants[2], 0) && layouts.boxed(layout.variants[2], 1), "Branch is boxed");
+        check(!layouts.boxed(layout.variants[1], 0), "Leaf is not boxed");
+        // `parts` keeps the declared payload types.
+        check_equal(layout.parts.size(), std::size_t{3}, "Tree parts");
+        check(layout.parts[1].kind == TypeKind::Enum && layout.parts[1].symbol == tree.symbol, "a part is Tree");
+    }
+    {
+        // A tuple payload that holds the enum is one box, whatever it holds.
+        const auto program = specialized(environment, "tuple.nra");
+        ValueLayouts layouts(program, true);
+        check_equal(words_of(layouts, enum_type(program, "Pair")), std::string(".tag .One.0|Two.0 .Two.1"), "Pair words");
+    }
+    {
+        const auto program = specialized(environment, "mutual.nra");
+        ValueLayouts layouts(program, true);
+        check_equal(words_of(layouts, enum_type(program, "Expression")), std::string(".tag .Number.0 .Group.0"),
+                    "Expression words");
+        check_equal(words_of(layouts, enum_type(program, "Statement")), std::string(".tag .Value.0 .Value.1"),
+                    "Statement words");
+    }
+    {
+        const auto program = specialized(environment, "through-generic.nra");
+        ValueLayouts layouts(program, true);
+        check_equal(words_of(layouts, enum_type(program, "Tree")), std::string(".tag .Leaf.0|Branch.0 .Branch.1"),
+                    "Tree words");
+        check_equal(words_of(layouts, enum_type(program, "Optional<Tree>")), std::string(".tag .Some.0"),
+                    "Optional<Tree> words");
+    }
+    {
+        // Boxing changes nothing for a program without a recursive enum.
+        const auto program = specialized(environment, "accepted.nra");
+        ValueLayouts plain(program);
+        ValueLayouts boxing(program, true);
+        for (const auto& item : program.symbols) {
+            if (item.kind != SymbolKind::Enum || !item.generics.empty() || !plain.inline_value(item.type)) continue;
+            check_equal(words_of(boxing, item.type), words_of(plain, item.type), item.name + " words");
+        }
+    }
+}
+
+NEURA_TEST(structure, the_inline_limit_walks_a_recursive_enum_once) {
+    // Wide holds itself through Next, which is boxed, and a Row tuple over the
+    // limit. The check names the tuple and finishes.
+    const auto program = specialized(environment, "wide-recursive.nra");
+    std::string code;
+    std::string message;
+    try {
+        check_inline_limit(program);
+    } catch (const Diagnostic& error) {
+        code = error.code();
+        message = error.what();
+    }
+    check_equal(code, std::string("E0449"), "code");
+    check(message.find("[int32 x 70]") != std::string::npos, "the tuple is named: " + message);
 }
 
 NEURA_TEST(structure, containment_of_the_standard_library) {
