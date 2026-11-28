@@ -2904,7 +2904,7 @@ private:
 
     // Finishes every item `list` names, in order, into a new array.
     std::uint64_t finish_parallel_items(std::uint64_t list, std::uint32_t list_type, std::uint32_t array_type,
-                                        std::optional<std::uint64_t> region_token) {
+                                        const std::uint64_t* region_token) {
         const auto source = typed_entry(list, list_type);
         std::vector<std::uint64_t> ids(heap_.length(source));
         heap_.copy_out(source, ids.data(), ElementWidth::W8);
@@ -3251,15 +3251,11 @@ private:
             break;
         case Op::ParallelFinish: {
             const auto slot_type = image_.functions[frame.function].frame_types[exit.result_slot];
-            // Built engaged and then reset, so the value bytes are always
-            // initialized: GCC 14 warns -Wmaybe-uninitialized on copying a
-            // std::nullopt here once machine.cpp's inlining changes.
-            std::optional<std::uint64_t> token{std::in_place, 0};
-            if (arguments.size() == 2) {
-                *token = arguments[1];
-            } else {
-                token.reset();
-            }
+            // The region token, or null. A pointer, not a std::optional:
+            // GCC 14 warns -Wmaybe-uninitialized on the optional's storage
+            // here once machine.cpp's inlining changes.
+            const std::uint64_t token_value = arguments.size() == 2 ? arguments[1] : 0;
+            const std::uint64_t* token = arguments.size() == 2 ? &token_value : nullptr;
             const auto value = finish_parallel_items(arguments[0], exit.arguments[0].type, slot_type, token);
             write_result(frames_.back(), exit.result_slot, value);
             break;
