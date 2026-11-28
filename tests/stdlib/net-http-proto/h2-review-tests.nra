@@ -381,23 +381,29 @@ let H2ReviewTests = module (
     export let test_windows_refill_as_data_is_read = func() -> void {
         last first: uint8[list] = new;
         frame(first, 4, 0, 0, new);
+        // The server acknowledges the client's SETTINGS: stream windows of 16,384, a 32,768-octet buffer.
+        frame(first, 4, 1, 0, new);
         frame(first, 1, 4, 1, new([136]));
+        frame(first, 1, 4, 3, new([136]));
         frame(first, 0, 0, 1, zeros(16384));
-        frame(first, 0, 0, 1, zeros(16384));
-        frame(first, 1, 5, 3, new([136]));
+        frame(first, 0, 0, 3, zeros(16384));
+        frame(first, 1, 5, 5, new([136]));
         last peer = new Scripted(one(first), false);
         last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https",
-            new h2.H2Settings(16384, 100, 65535, 32768, 32768)));
+            new h2.H2Settings(16384, 2, 16384, 16384, 32768)));
+        last one_stream = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 1000000));
         last stream = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 1000000));
         last other = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 1000));
-        // Reading stream 3 processes stream 1's frames: the connection then buffers 32,768 octets, its limit.
+        // Reading stream 5 processes the others' frames. Stream 1's data arrives under the buffer and is refilled;
+        // stream 3's brings the connection to its 32,768-octet buffer, so only taking it refills it.
         test.assert_equal_string("", drain(other));
-        test.assert_equal<int>(0, count(peer.sent, 8, 1));
-        test.assert_equal_string("", drain_fields_only(stream));
         test.assert_equal<int>(1, count(peer.sent, 8, 1));
+        test.assert_equal<int>(0, count(peer.sent, 8, 3));
+        test.assert_equal_string("", drain_fields_only(stream));
+        test.assert_equal<int>(1, count(peer.sent, 8, 3));
     };
 
-    // Reads `stream`'s fields and its first piece of data, which must be 32,768 octets; "" when it is.
+    // Reads `stream`'s fields and its first piece of data, which must be 16,384 octets; "" when it is.
     let drain_fields_only = func(stream: h2.H2Stream) -> string {
         match (test.assert_ok<h2.StreamEvent>(stream.next())) {
             h2.StreamEvent.Fields(_) => {},
@@ -406,20 +412,23 @@ let H2ReviewTests = module (
             },
         }
         return match (test.assert_ok<h2.StreamEvent>(stream.next())) {
-            h2.StreamEvent.Data(piece) => piece.length == 32768 ? "" : "data of " .. piece.length.to_string(),
+            h2.StreamEvent.Data(piece) => piece.length == 16384 ? "" : "data of " .. piece.length.to_string(),
             _ => "no data",
         };
     };
 
     export let test_the_connection_buffer_is_bounded = func() -> void {
         last script = client_start();
+        frame(script, 4, 1, 0, new);
         frame(script, 1, 4, 1, request_block());
-        frame(script, 0, 0, 1, zeros(16000));
         frame(script, 1, 4, 3, request_block());
-        frame(script, 0, 0, 3, zeros(16000));
+        // Stream windows of 8,000 and a 16,000-octet buffer. Stream 1's window is refilled while the buffer has
+        // room, so its second 8,000 fill the buffer, and stream 3's data would pass it.
+        frame(script, 0, 0, 1, zeros(8000));
+        frame(script, 0, 0, 1, zeros(8000));
+        frame(script, 0, 0, 3, zeros(8000));
         last peer = new Scripted(one(script), false);
-        // A body limit of 20,000, and 20,000 buffered octets per connection.
-        test.assert_equal_string("ok", serve(peer, new h2.H2Settings(16384, 100, 65535, 20000, 20000)));
+        test.assert_equal_string("ok", serve(peer, new h2.H2Settings(16384, 2, 8000, 16000, 16000)));
         test.assert_equal<int>(-1, code(peer.sent, 3, 1));
         test.assert_equal<int>(7, code(peer.sent, 3, 3));
     };
@@ -634,7 +643,33 @@ let H2ReviewTests = module (
     // progress on the stream it waits on.
     export let test_window_updates_while_waiting_on_the_connection = func() -> void {
         last first: uint8[list] = new;
-        frame(first, 4, 0, 0, new);
+        // Stream windows of 200,000: the connection's 65,535 is the limit.
+        frame(first, 4, 0, 0, new([0, 4, 0, 3, 13, 64]));
+        last second: uint8[list] = new;
+        // Increments of the connection window, the limit, are progress, each letting one octet out.
+        for (let i = 0; i < 1965; i++) {
+            frame(second, 8, 0, 0, new([0, 0, 0, 1]));
+        }
+        frame(second, 8, 0, 0, new([0, 1, 134, 160]));
+        frame(second, 1, 5, 1, new([136]));
+        last parts: uint8[list][list] = new;
+        parts.append(first);
+        parts.append(second);
+        last peer = new Scripted(parts, false);
+        last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
+        test.assert_ok<Unit>(client.await_settings());
+        last stream = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("POST"), false, 100));
+        // 65,535 octets use the connection window up; each of the 1,965 increments lets one more octet out.
+        test.assert_ok<Unit>(stream.send(zeros(67500), true));
+        test.assert_equal_string("", drain(stream));
+        test.assert_equal<int>(-1, code(peer.sent, 7, 0));
+    };
+
+    // RULINGS-17 item 2: increments of the window that is not the limit are control frames.
+    export let test_stream_increments_while_the_connection_is_the_limit = func() -> void {
+        last first: uint8[list] = new;
+        // Stream windows of 200,000: the connection's 65,535 is the limit.
+        frame(first, 4, 0, 0, new([0, 4, 0, 3, 13, 64]));
         last second: uint8[list] = new;
         for (let i = 0; i < 1500; i++) {
             frame(second, 8, 0, 1, new([0, 0, 0, 1]));
@@ -647,11 +682,11 @@ let H2ReviewTests = module (
         last peer = new Scripted(parts, false);
         last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
         test.assert_ok<Unit>(client.await_settings());
-        // 65,535 octets use both windows up; the rest waits for the connection's.
         last upload = new messages.HttpRequest<uint8[list]>(methods.HttpMethod.Post, "/", new headers.Headers(),
             zeros(66000), messages.Version.Http2);
-        test.assert_equal<int>(200, test.assert_ok<messages.HttpResponse<uint8[list]>>(client.exchange(upload, 100)).status);
-        test.assert_equal<int>(-1, code(peer.sent, 7, 0));
+        last outcome = client.exchange(upload, 100);
+        test.assert_err<messages.HttpResponse<uint8[list]>>(outcome);
+        test.assert_equal<int>(11, code(peer.sent, 7, 0));
     };
 
     // Item 2: late DATA within the window outstanding at the reset is not a flood.
@@ -737,18 +772,23 @@ let H2ReviewTests = module (
     export let test_client_streams_over_the_cap_are_cancelled = func() -> void {
         last first: uint8[list] = new;
         frame(first, 4, 0, 0, new);
+        frame(first, 4, 1, 0, new);
         frame(first, 1, 4, 1, new([136]));
         frame(first, 1, 4, 3, new([136]));
-        frame(first, 0, 0, 3, zeros(16000));
-        frame(first, 0, 0, 1, zeros(16000));
+        frame(first, 0, 0, 3, zeros(8000));
+        frame(first, 0, 0, 1, zeros(8000));
+        frame(first, 0, 0, 3, zeros(8000));
+        frame(first, 1, 5, 5, new([136]));
         last peer = new Scripted(one(first), false);
         last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https",
-            new h2.H2Settings(16384, 100, 65535, 10000, 20000)));
+            new h2.H2Settings(16384, 2, 8000, 10000, 16000)));
         last one_stream = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 100000));
         last three = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 100000));
-        test.assert(drain(one_stream).starts_with("error"));
-        test.assert_equal<int>(8, code(peer.sent, 3, 1));
-        test.assert_equal<int>(-1, code(peer.sent, 3, 3));
+        last five = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 100000));
+        // Stream 3's window is refilled while the buffer has room; its second 8,000 would pass the 16,000.
+        test.assert_equal_string("", drain(five));
+        test.assert_equal<int>(8, code(peer.sent, 3, 3));
+        test.assert_equal<int>(-1, code(peer.sent, 3, 1));
     };
 
     export let test_unread_client_streams_under_the_cap = func() -> void {
@@ -810,6 +850,75 @@ let H2ReviewTests = module (
         test.assert_equal_string("ok", serve(peer, new h2.H2Settings()));
         test.assert_equal<int>(5, code(peer.sent, 3, 1));
         test.assert_equal<int>(1, count(peer.sent, 1, 3));
+        test.assert_equal<int>(-1, code(peer.sent, 7, 0));
+    };
+
+    // RULINGS-17 item 1: a drip of one-octet grants does not clear the flood runs.
+    let drip_handler = func(request: messages.HttpRequest<uint8[list]>)
+        -> Result<messages.HttpResponse<uint8[list]>> => Result<messages.HttpResponse<uint8[list]>>.Ok(
+        new messages.HttpResponse<uint8[list]>(200, new headers.Headers(), zeros(100), messages.Version.Http2));
+
+    export let test_a_drip_does_not_clear_the_flood_runs = func() -> void {
+        last script = strings.to_bytes(h2.Preface);
+        // A client window of 1 octet: the server is blocked after each octet.
+        frame(script, 4, 0, 0, new([0, 4, 0, 0, 0, 1]));
+        frame(script, 1, 5, 1, request_block());
+        for (let cycle = 0; cycle < 3; cycle++) {
+            for (let i = 0; i < 999; i++) {
+                frame(script, 4, 0, 0, new);
+            }
+            for (let i = 0; i < 9999; i++) {
+                frame(script, 6, 0, 0, zeros(8));
+            }
+            frame(script, 8, 0, 1, new([0, 0, 0, 1]));
+        }
+        last peer = new Scripted(one(script), false);
+        last outcome = match (h2.serve_connection(peer, drip_handler, new h2.H2Settings())) {
+            Result.Ok(_) => "ok",
+            Result.Err(problem) => code_name(problem),
+        };
+        test.assert_equal_string("ENHANCE_YOUR_CALM", outcome);
+    };
+
+    export let test_small_messages_with_end_stream_are_progress = func() -> void {
+        last first: uint8[list] = new;
+        frame(first, 4, 0, 0, new);
+        // 1,500 calls, each answered with a 5-octet message and END_STREAM, each after a control frame.
+        for (let i = 0; i < 1500; i++) {
+            frame(first, 8, 0, 0, new([0, 0, 0, 1]));
+            frame(first, 1, 4, 2 * i + 1, new([136]));
+            frame(first, 0, 1, 2 * i + 1, new([0, 0, 0, 0, 0]));
+        }
+        last peer = new Scripted(one(first), false);
+        last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
+        for (let i = 0; i < 1500; i++) {
+            last stream = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("POST"), true, 100));
+            test.assert_equal<int>(5, drain(stream).byte_length);
+        }
+        test.assert_equal<int>(-1, code(peer.sent, 7, 0));
+    };
+
+    // RULINGS-17 item 3: 300 cancelled streams fit the reset record, so their late DATA is not a flood.
+    export let test_three_hundred_cancels_with_data_in_flight = func() -> void {
+        last first: uint8[list] = new;
+        frame(first, 4, 0, 0, new);
+        for (let i = 0; i < 300; i++) {
+            for (let k = 0; k < 50; k++) {
+                frame(first, 0, 0, 2 * i + 1, new([7]));
+            }
+        }
+        frame(first, 1, 5, 601, new([136]));
+        last peer = new Scripted(one(first), false);
+        last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
+        last cancelled: h2.H2Stream[list] = new;
+        for (let i = 0; i < 300; i++) {
+            cancelled.append(test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("POST"), true, 1000)));
+        }
+        last last_stream = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("POST"), true, 1000));
+        for (let stream in cancelled) {
+            stream.cancel();
+        }
+        test.assert_equal_string("", drain(last_stream));
         test.assert_equal<int>(-1, code(peer.sent, 7, 0));
     };
 );

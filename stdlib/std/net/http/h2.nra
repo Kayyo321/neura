@@ -704,9 +704,11 @@ export let H2 = module (
         export last stream_window: int;
         /// @brief The largest request body a server buffers per stream (1 MiB); past it the stream is reset.
         export last max_body: int;
-        /// @brief The most body octets a connection buffers and has not handed on, over all its streams: 4 MiB by
-        /// default, four times `max_body` (at least 65,535) in the four-value form, at most `MaxConnectionBuffer`,
-        /// and never less than `max_body`, so that one whole request always fits. DATA that would pass it resets
+        /// @brief The most body octets a connection buffers and has not handed on, over all its streams: 8 MiB by
+        /// default; in the four-value form, four times `max_body` or `stream_window` × `max_streams`, whichever is
+        /// more (at least 65,535). It is at most `MaxConnectionBuffer`, never less than `max_body`, so that one
+        /// whole request always fits, and never less than `stream_window` × `max_streams`, so that the windows
+        /// granted at once fit; a server's body limit is therefore at most 64 MiB. DATA that would pass it resets
         /// its stream: with REFUSED_STREAM on a server, before the handler runs, so the client may retry; with
         /// CANCEL on a client.
         export last connection_buffer: int;
@@ -717,21 +719,22 @@ export let H2 = module (
             max_streams = session.DefaultMaxStreams;
             stream_window = 65535;
             max_body = 1048576;
-            connection_buffer = 4194304;
+            connection_buffer = 8388608;
         }
-        /// @brief Explicit values, with the connection buffer derived from `body`. A header-list limit outside 1
-        /// through `MaxHeaderListLimit`, streams below 1, a window outside 1 through 2^31-1 or a negative body
-        /// limit traps with "invalid argument: h2 settings", as does a body limit above `MaxConnectionBuffer`.
+        /// @brief Explicit values, with the connection buffer derived. A header-list limit outside 1 through
+        /// `MaxHeaderListLimit`, streams below 1, a window outside 1 through 2^31-1 or a negative body limit traps
+        /// with "invalid argument: h2 settings", as do a body limit, or `window` × `streams`, above
+        /// `MaxConnectionBuffer`.
         or func(list_limit: int, streams: int, window: int, body: int) {
-            check_settings(list_limit, streams, window, body, derived_buffer(body));
+            check_settings(list_limit, streams, window, body, derived_buffer(body, window, streams));
             header_list_limit = list_limit;
             max_streams = streams;
             stream_window = window;
             max_body = body;
-            connection_buffer = derived_buffer(body);
+            connection_buffer = derived_buffer(body, window, streams);
         }
         /// @brief Explicit values, the connection buffer included; one outside 1 through `MaxConnectionBuffer`, or
-        /// smaller than `body`, traps too.
+        /// smaller than `body` or than `window` × `streams`, traps too.
         or func(list_limit: int, streams: int, window: int, body: int, buffer: int) {
             check_settings(list_limit, streams, window, body, buffer);
             header_list_limit = list_limit;
@@ -749,13 +752,20 @@ export let H2 = module (
 
     let check_settings = func(list_limit: int, streams: int, window: int, body: int, buffer: int) {
         if (list_limit < 1 || list_limit > session.HardHeaderListLimit || streams < 1 || window < 1 || body < 0
-            || buffer < 1 || buffer > session.MaxConnectionBuffer || buffer < body) {
+            || buffer < 1 || buffer > session.MaxConnectionBuffer || buffer < body
+            || (window as int64) * (streams as int64) > (buffer as int64)) {
             trap_with_message("invalid argument: h2 settings");
         }
     };
 
-    let derived_buffer = func(body: int) -> int {
-        last wanted = (body as int64) * 4;
+    /// @brief Four times the body limit, or what every stream's window takes together if that is more; at least
+    /// 65,535, and at most `MaxConnectionBuffer`; the check then refuses a body limit or windows that do not fit.
+    let derived_buffer = func(body: int, window: int, streams: int) -> int {
+        let wanted = (body as int64) * 4;
+        last windows = (window as int64) * (streams as int64);
+        if (windows > wanted) {
+            wanted = windows;
+        }
         return wanted < 65535 ? 65535 : wanted > (session.MaxConnectionBuffer as int64)
             ? session.MaxConnectionBuffer : wanted as int;
     };
