@@ -5,22 +5,38 @@ macro(neura_windows_launchers)
     add_subdirectory(src/launcher)
 endmacro()
 
-macro(neura_windows_launcher_target)
-    # clang-cl defaults to lld-link in CMake. Older CMake selects link.exe
-    # in this directory so the other SDK targets keep their configured linker.
-    if(CMAKE_VERSION VERSION_LESS "3.29")
-        get_filename_component(neura_launcher_linker_name "${CMAKE_LINKER}" NAME)
-        string(TOLOWER "${neura_launcher_linker_name}" neura_launcher_linker_name)
-        if(NOT neura_launcher_linker_name MATCHES "^link(\\.exe)?$")
-            find_program(NEURA_WINDOWS_LAUNCHER_LINKER NAMES link.exe
-                HINTS "$ENV{VCToolsInstallDir}/bin/Hostx64/x64" REQUIRED)
-            set(CMAKE_LINKER "${NEURA_WINDOWS_LAUNCHER_LINKER}")
+# The COFF linker that links the launcher: the toolchain's own CMAKE_LINKER,
+# link.exe for MSVC and lld-link for clang-cl, as for every other SDK target.
+# A bash step finds Git's coreutils `link` on PATH (Git\usr\bin), which takes
+# the same name; that or any other program fails here, at configure time,
+# instead of at link time.
+macro(neura_windows_launcher_check_linker)
+    file(TO_CMAKE_PATH "${CMAKE_LINKER}" neura_launcher_linker)
+    string(TOLOWER "${neura_launcher_linker}" neura_launcher_linker_lower)
+    set(neura_launcher_linker_problem)
+    if(neura_launcher_linker_lower MATCHES "/git/(usr/)?bin/")
+        set(neura_launcher_linker_problem "it is Git's coreutils link, not a COFF linker")
+    elseif(neura_launcher_linker STREQUAL "" OR NOT EXISTS "${neura_launcher_linker}")
+        set(neura_launcher_linker_problem "it does not exist")
+    else()
+        execute_process(COMMAND "${neura_launcher_linker}" /?
+            RESULT_VARIABLE neura_launcher_linker_status OUTPUT_VARIABLE neura_launcher_linker_output
+            ERROR_VARIABLE neura_launcher_linker_output TIMEOUT 60)
+        if(NOT neura_launcher_linker_output MATCHES "Microsoft \\(R\\) Incremental Linker|LLVM Linker|lld-link")
+            set(neura_launcher_linker_problem "`/?` does not identify it as link.exe or lld-link")
         endif()
     endif()
-    add_executable(neura_launcher main.cpp)
-    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.29")
-        set_property(TARGET neura_launcher PROPERTY LINKER_TYPE MSVC)
+    if(neura_launcher_linker_problem)
+        message(FATAL_ERROR "The PE launcher needs a COFF linker, but CMAKE_LINKER is "
+            "'${CMAKE_LINKER}': ${neura_launcher_linker_problem}. Configure from a Visual Studio "
+            "developer environment, or pass -DCMAKE_LINKER=<link.exe or lld-link.exe>.")
     endif()
+    message(STATUS "PE launcher linker: ${CMAKE_LINKER}")
+endmacro()
+
+macro(neura_windows_launcher_target)
+    neura_windows_launcher_check_linker()
+    add_executable(neura_launcher main.cpp)
     target_compile_definitions(neura_launcher PRIVATE
         NEURA_LAUNCHER_TRIPLE="${neura_launcher_triple}" NEURA_LAUNCHER_FLAVOR=0)
     target_include_directories(neura_launcher PRIVATE "${PROJECT_BINARY_DIR}/generated")
@@ -36,7 +52,8 @@ endmacro()
 
 macro(neura_windows_launcher_tests)
     get_filename_component(neura_launcher_linker_dir "${CMAKE_LINKER}" DIRECTORY)
-    find_program(NEURA_DUMPBIN dumpbin HINTS "${neura_launcher_linker_dir}" REQUIRED)
+    # dumpbin is Visual C++'s; under clang-cl CMAKE_LINKER is in the LLVM tools.
+    find_program(NEURA_DUMPBIN dumpbin HINTS "$ENV{VCToolsInstallDir}/bin/Hostx64/x64" "${neura_launcher_linker_dir}" REQUIRED)
     set(neura_launcher_test_prefix "${CMAKE_CURRENT_BINARY_DIR}/stdlib-install/prefix")
     foreach(neura_launcher_suite IN ITEMS deploy unicode inspect-replay policy corrupt dependencies identity no-toolchain)
         set(neura_launcher_test_args)
