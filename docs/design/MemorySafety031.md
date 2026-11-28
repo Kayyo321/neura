@@ -22,7 +22,7 @@ Section 4 numbers the gaps found, and section 5 says what `program-fuzz` and the
 - **O:** observed by running the program on this lane's macOS arm64 Release build. Tier 3 native code is not available on that build.
 - **U:** unverified.
 
-A test named as pinning a check exists under that name, unless the row says otherwise. This lane ran no CTest entry. The five trap programs in section 2.2 were run as **O**.
+Every test case and CTest entry named below was checked to exist with `git grep`, at `6168fec2`, or at `2d54fe4b` for the Pointer lane's tests. A name was checked, not a run: this lane ran no CTest entry. The five trap programs in section 2.2 were run as **O**.
 
 ## 1. Definitions
 
@@ -42,7 +42,7 @@ Section 2.7 lists the checks. The ones the rest of this page relies on are:
 - every slot index is below the frame's size (`loader.cpp:944-946`, R);
 - a lane value lies inside its graph's outputs (`loader.cpp:958-966`, R);
 - a field index is below its static layout's field count (`loader.cpp:1471-1486`, R);
-- a derived layout starts with its parent's fields (`loader.cpp:717-733`, S).
+- a derived layout starts with its parent's fields (`loader.cpp:717-733`, R).
 
 **A valid NeuraIR program** is one for which `verify_ir(program)` reports nothing (`src/neura-ir/verifier.cpp:1959`, S); `require_valid_ir` raises E0899. A `.nir` file is never executed. `neura run` rejects one as a malformed image (`tests/backend/cli.cmake:812-813`, S), and every path from NeuraIR to execution goes through conversion, the writer and then the NVR loader (`src/backend/converter.cpp:5194,5210`, S). So for memory safety the NVR loader is the boundary, and NeuraIR validity is defence in depth.
 
@@ -92,7 +92,7 @@ The collector does not move entries ([NVM](../runtime/NVM.md), line 279: "a non-
 
 **Storage handles (aliases).** `retain-cell-storage` (NVR 1.11) gives an entry a second handle (NVR.md:371).
 
-- Both handles name the same data. The data is released only when the last handle in the group is dropped (`heap.hpp:574-602` and `drop_handle` at `1517-1543`, both @2d54fe4b, R).
+- Both handles name the same data. The data is released only when the last handle in the group is dropped (group bookkeeping `heap.hpp:574-602` @2d54fe4b, S; `drop_handle` at `1517-1543` @2d54fe4b, R).
 - Since M0 (`f967b8c4`, @2d54fe4b), each retain of an original handle takes a fresh storage handle (`heap.hpp:567`, @2d54fe4b, R). So handle consumption depends only on program events, not on collection timing.
 
 **Authorized.** At the NVR level, an access is authorized when its handle names a live entry of the executing heap whose kind and type are compatible with the static type at the access. `typed_entry` (`machine.cpp:1830-1841`, R) and `compatible` (`machine.cpp:1853-1872`, R) check exactly that:
@@ -101,7 +101,7 @@ The collector does not move entries ([NVM](../runtime/NVM.md), line 279: "a non-
 - an array or list must have the same canonical type;
 - text and bytes must match by kind.
 
-On top of that, an element must have an index below the length, and a field an index below the static layout's field count. The loader checks the field index, and the derived-layout prefix rule (`loader.cpp:717-733`, S) makes it valid for every compatible runtime layout.
+On top of that, an element must have an index below the length, and a field an index below the static layout's field count. The loader checks the field index, and the derived-layout prefix rule (`loader.cpp:717-733`, R: a child layout has at least its parent's fields, with the same types in the same places) makes it valid for every compatible runtime layout.
 
 **Where the source level and the image level differ.** A hand-built image can compute a reference in a graph's lanes. The runtime checks such a value with `typed_entry` (`machine.cpp:3537-3540`, R), but any live entry of a compatible type passes. So a hand-built image can name an entry it was never given, a forged handle. The access still lands inside a live entry of the right kind, of the same execution. "Authorized" in the stronger, reachability sense holds only for images produced by the compiler. That stronger claim rests on the converter only ever routing references it received, and it is argued, not checked (gap 9).
 
@@ -146,15 +146,15 @@ With the pool option on, ASan sees size-class blocks only: the pool poisons free
 
 ### 2.2 Elements, fields, texts and views (reference state operations)
 
-Tiers 0, 1 and 2 do every heap access through the reference `state()` (`machine.cpp:3800`; `tier2_steps.inc:763`, S). The pinned trap programs in this table were run on this lane's build at `--tier=0`, `--tier=1`, `--tier=2` and `--tier=2 --jit=on`, twice each, with the documented status and message every time (O):
+Tiers 0, 1 and 2 do every heap access through the reference `state()` (`machine.cpp:3800`; `tier2_steps.inc:763`, S). The pinned trap programs below (`tests/backend/traps/`) were run on this lane's build at `--tier=0`, `--tier=1`, `--tier=2` and `--tier=2 --jit=on`, with each file's `// run-options:`. Each mode ran twice with its status checked, and once more with standard output compared byte for byte with the program's `.out` file and standard error matched against its `// stderr:` pattern. Every run agreed (O):
 
 | Program | Status | Message |
 | --- | --- | --- |
-| `index-out-of-bounds` | 139 | `index 2 for length 2` |
+| `index-out-of-bounds` | 139 | `index out of bounds: index 2 for length 2` |
 | `use-after-destroy` | 139 | `invalid reference handle: handle 6` |
-| `text-slice-boundary` | 132 | — |
-| `range-heap-limit` | 137 with `--max-heap-cells 32` | — |
-| `uninitialized-field` | 139 | — |
+| `text-slice-boundary` | 132 | `text is not valid UTF-8: text slice endpoints must be on UTF-8 boundaries` |
+| `range-heap-limit` (`--max-heap-cells 32`) | 137 | `heap limit exceeded: allocation of 101 cells` |
+| `uninitialized-field` | 139 | `read of an uninitialized field: field 1` |
 
 | Place | Check | Pinning test | San. |
 | --- | --- | --- | --- |
@@ -166,7 +166,7 @@ Tiers 0, 1 and 2 do every heap access through the reference `state()` (`machine.
 | Append (`machine.cpp:4014`, S) | `count == capacity` grows the list (`heap.hpp:332-341`, S). The appended handle is an explicit root across a collection (`machine.cpp:4031-4040`, S) | `backend-heap` `lists_grow_shrink_and_count_versions` (S) | cap |
 | Bulk append run (`machine.cpp:4043-4103`, S) | The count is clamped by steps, heap room, storage room and `source_length - start` (`4072-4087`, S) | **none found** (gap 13) | cap |
 | `ListPointer` (`stdlib/std/core/pointer.nra:73-155`, same @2d54fe4b, S) | Ordinary Neura code. Every element access is `values[position]`, so `checked_index` applies whatever the view's own checks say. `check_live` compares the list's `version` and reports `IndexOutOfBounds` "stale ListPointer view" (`machine.cpp:3849`, S). Memory safety does not depend on the version check | `pointer-qualification` `test_bounds_and_nil`, `test_retained_fixed_array_and_live_list`; `backend-heap` `stale_list_pointer_recovers_bounds_trap_class` (S) | cap |
-| Storage-handle retain (`machine.cpp:4158-4167`, S) | `typed_entry`; rejects a region-owned cell (`InvalidRegion`) and a scheduler object (`InvalidTaskOperation`); checks `HandleLimit`; adds no cells (S) | `backend-heap` `retained_cell_storage_*` (four cases); @2d54fe4b also `retaining_consumes_handles_independently_of_collection` and `a_storage_group_of_three_keeps_one_mark_per_handle` (S). **No test for the scheduler-object rejection** (gap 10) | yes |
+| Storage-handle retain (`machine.cpp:4158-4167`, S) | `typed_entry`; rejects a region-owned cell (`InvalidRegion`) and a scheduler object (`InvalidTaskOperation`); checks `HandleLimit`; adds no cells (S) | `backend-heap` `retained_cell_storage_has_independent_reachability`, `retained_cell_storage_executes_in_every_tier_and_round_trips`, `retained_cell_storage_rejects_region_entries` and `collecting_an_unreachable_storage_alias_preserves_the_cell`; @2d54fe4b also `retaining_consumes_handles_independently_of_collection` and `a_storage_group_of_three_keeps_one_mark_per_handle`. **No test for the scheduler-object rejection** (gap 10) | yes |
 | `FreeObject` on a storage handle (`machine.cpp:4295-4298`, S) | `InvalidHandle` "retained cell storage is released by collection" | **none found** (gap 10) | yes |
 | Size arithmetic (Collections.md:93) | `add_elements`, `allocation_bytes` and `grow_capacity` throw past `PTRDIFF_MAX` (`src/nvm/addressable.hpp:12-29`, S). Lengths beyond `Heap::max_elements` trap `HeapLimit` (`machine.cpp:4269,4331,4343`, S). Concatenated text beyond `int32` traps `InvalidText` (`machine.cpp:4204-4210`, S) | **none found** for any of the three (gap 13) | yes |
 | Semantic heap limit | `ensure_heap_cells` traps `HeapLimit` and keeps `next_collection_ <= max_heap_cells` (`machine.cpp:1765-1784`, S). The paths that add cells without it each do their own arithmetic: the bulk append and Tier 3's inline allocation. A retain adds no cell (S) | `trap range-heap-limit` (O); `backend-vm` `resource_limits_trap` (S) | yes |
@@ -201,10 +201,10 @@ Tiers 0, 1 and 2 do every heap access through the reference `state()` (`machine.
 | `CheckNotNil`, `CheckKind`, `CheckInit`, `CheckIndex` | Kind byte and type id; `cmp i, len; jae` unsigned (`tier3_emit.cpp:1535-1566`, S) | `backend-tier3` (S) | interp yes, native no |
 | `LoadElement` and `StoreElement` | **No check of their own.** A dominating `CheckIndex` or `Guard`, or the `BoundsProven` flag (`tier3_emit.cpp:1619`; `tier3_interp.cpp:433,453`, S) | `backend-tier3` (S) | interp yes, native no |
 | `LoadField`, `LoadLength`, `LoadData`, `LoadStorage`, `LoadTag` | **Builder order only:** the builder emits `typed_entry` as `Lookup` and `CheckKind` before them (`tier3_build.cpp:963-972`, S). No verifier rule ties a load to its check (gap 4) | `backend-tier3` (S) | interp yes, native no |
-| `Widen` (a store that may widen) | Calls `tier3_set_element`, which does `heap_.set_element(heap_.find(handle), index, bits)` with no null or index check (`tier3_steps.inc:434-445`, R; `heap.hpp:252-261`, R). It relies on the builder's `CheckIndex` just before it (`tier3_build.cpp:1100-1106`, R). `Widen` names no guard, and no verifier rule covers it (gap 3) | `backend-tier3` `a_value_wider_than_a_narrow_collection_widens_it…` (S) | interp yes, native no |
+| `Widen` (a store that may widen) | Calls `tier3_set_element`, which does `heap_.set_element(heap_.find(handle), index, bits)` with no null or index check (`tier3_steps.inc:434-445`, R; `heap.hpp:252-261`, R). It relies on the builder's `CheckIndex` just before it (`tier3_build.cpp:1100-1106`, R). `Widen` names no guard, and no verifier rule covers it (gap 3) | `backend-tier3` `a_value_wider_than_a_narrow_collection_widens_it_and_the_widened_storage_is_read_inline` | interp yes, native no |
 | Inline allocation and append | Handle limit, page, chunk room and capacity are checked, and growth runs in a cold path (`tier3_emit.cpp:1698,1787`, S); room comes from `next - live` (`tier3_interp.cpp:126-136`, S) | `backend-tier3` (S) | **off** (section 2.1) |
 | Frame slots | Lowering refuses `imm >= slot_count` (`tier3_lower.cpp:1155`, S). The interpreter reads `slots[in.imm]` unchecked, relying on the loader and the builder (`tier3_interp.cpp:257`, S) | `backend-tier3` (S) | interp yes, native no |
-| Deoptimization and frame materialization | The stub writes `[values + 8*v]`, where lowering enforces `v < insts.size()` (`tier3_emit.cpp:519`, S); the array only grows (`tier3_steps.inc:628`, S). For inlined levels, only V3 (verify-only) checks `state.slots.size()` against the frame (`tier3_steps.inc:240,285`, S) | `backend-tier3` `materializing_three_inlined_levels…` (S) | interp yes, native no |
+| Deoptimization and frame materialization | The stub writes `[values + 8*v]`, where lowering enforces `v < insts.size()` (`tier3_emit.cpp:519`, S); the array only grows (`tier3_steps.inc:628`, S). For inlined levels, only V3 (verify-only) checks `state.slots.size()` against the frame (`tier3_steps.inc:240,285`, S) | `backend-tier3` `materializing_three_inlined_levels_builds_the_frames_push_frame_builds` | interp yes, native no |
 | On-stack replacement and entry | Initialized flags, widths, frame room and `tier3_clean_entry` (`tier3_steps.inc:870-887`, S); every entry into a loop passes through its preheader (NVM.md:132) | `backend-tier3-osr-preheader` (Linux x86-64 only) | native no |
 
 **Removing a check on a proof.** In each case below the runner derives the proof itself from the image's graphs; none is trusted from image metadata.
@@ -221,17 +221,19 @@ The nil receiver hint (`NILP`) is metadata, but it removes only `CheckNotNil`, a
 
 **Independent checkers run only when asked.** Tier 3's IR verifier (rules V1 to V11, `tier3_verify.cpp`) and the register-allocation checker (`mir::check`) run when `verify_enabled()` is true. That holds in a build without `NDEBUG`, or with `NEURA_TIER3_VERIFY=1` (`tier3_build.cpp:2075-2086`, R). Release and RelWithDebInfo define `NDEBUG`, so:
 - the default Linux x86-64 configuration, Tier 3 native, runs with neither checker;
-- so do the sanitizer shards.
+- in the sanitizer shards the checkers run only in the entries that set `NEURA_TIER3_VERIFY=1` themselves (R by grep): `program-fuzz`'s Tier 3 modes, `expressions-nil-elision`, `hook-references`, `backend-tier3-guarded-preheader`, `lifetime-programs`' `eager-verify` mode, `pointer-qualification`, and the matching and parameter equivalence programs.
+
+**Verification changes what runs.** `verify_enabled()` also forces full frames: `tier3_full_frames_` is set when `tier3::verify_enabled()` is true (`machine.cpp:490-495`, R). A verified run therefore does not run the sparse frames that a release run uses. The survey reports one exception: hook builds with a frame seed verify sparse frames too (`tier3_build.cpp:1985`, S). Evidence about release Tier 3 therefore needs runs with the verifier off as well as on, and section 5.1's `jit on` mode is the one that has it.
 
 Safety of Tier 3's inline accesses in a release build therefore rests on the builder and the passes being correct (gap 1). Two kinds of evidence back that today:
-- `program-fuzz`'s modes with `NEURA_TIER3_VERIFY=1`, and its `jit on` mode, which is the unverified default on Linux x86-64 (section 5.1);
+- `program-fuzz`'s modes with `NEURA_TIER3_VERIFY=1` (full frames), and its `jit on` mode, which is the unverified default on Linux x86-64 with sparse frames (section 5.1);
 - the verifier's negative tests in `backend-tier3`, for every rule including V6, V7 and V10 (S).
 
 **Executable memory.** Code is mapped read-write, copied, then made read-execute, and is never writable and executable at once. On Apple arm64 it uses `MAP_JIT` with `pthread_jit_write_protect_np` (`src/jit/jit.cpp:217-260`, S).
 
 ### 2.5 The collector, roots and handles held across collection
 
-The collector is a non-moving mark and sweep (`machine.cpp:1695-1763`; sweep in handle order, `heap.hpp:701-728`, S). Its roots (`machine.cpp:1697-1738`, S) are:
+The collector is a non-moving mark and sweep (`machine.cpp:1695-1763`; sweep in handle order, `heap.hpp:701-728`, S). Its roots (`machine.cpp:1695-1740`, R) are:
 
 - constants and initialized globals;
 - the initialized slots of every frame of every task;
@@ -262,7 +264,16 @@ Tests:
 
 - **Binding.** An import binds only to a registered service of the same name, version and full signature (`host.cpp:52-75`, S).
 - **Requests.** Arguments are copied out when the request is issued, under the heap budget (`machine.cpp:3816-3821,3872-3916`, S).
-- **Completions.** A completion goes through `host_to_value` (`machine.cpp:3918-3977`, S), which builds fresh entries and checks four things: a bool is at most 1, numeric bits fit their width, text is UTF-8, and a tuple has the layout's arity, at a nesting depth of at most 128. The slot is stored only after the conversion returns (`machine.cpp:1194-1223`, S).
+- **Completions.** A completion goes through `host_to_value` (`machine.cpp:3918-3977`, R), which builds fresh entries and checks:
+  - a bool is at most 1;
+  - numeric bits fit their width;
+  - text is UTF-8;
+  - a tuple has the layout's arity;
+  - a collection uses one representation, bytes or elements;
+  - the nesting depth is at most 128;
+  - the host-cell budget is charged before anything is reserved.
+
+  Each intermediate entry is a temporary root. The slot is stored only after the conversion returns (`machine.cpp:1194-1223`, S).
 - **No provider receives a heap reference.** So no service writes into a program's buffer after the request has been issued, and a collection, resize or free between request and completion cannot affect a provider (S).
 - **Asynchronous buffers belong to the provider:**
   - `MSG_ZEROCOPY` uses a private staging map (`socket_provider.cpp:1700-1731`, S, Linux only);
@@ -303,7 +314,23 @@ Tests: `kernels-*`; `backend-heap` `narrow_read_only_kernel_views_run_in_place` 
 | `.nir` | Bounded counts, symbol and file references in range, depth limit, no trailing bytes (`src/neura-ir/nir_format.cpp:935-995`, S). `read_nir` runs the verifier only when laws are present (`nir_format.cpp:1233-1236`, S); every executing path verifies later | `backend-nir` `corrupt_files_are_rejected` (R: name exists) | yes |
 | A `.nir` file's own library identity | `trusted_pointer_declaration` and the host and kernel binding gates key on the `library_path` the file records (`nir_format.cpp:1075-1077`, S). Only the import path checks that identity against the installed library (`source_loader.cpp:904-934`; `linker.cpp:171-209`, S); `neura build x.nir` does not (`commands_compile.cpp:186-212`, S) (gap 11) | **none found** for E0706 or E0707 identity rejection | — |
 | Replay trace | Bounded tokens and escapes, depth at most 128, versions 1 to 3 (`trace_file.cpp`, S). The recorded request must equal the live one: import, version and arguments (`trace.cpp:101-131`, S). **The completion is not checked against the request**, so a forged trace can answer anything well typed (gap 16) | `backend-host` `trace_files_round_trip`; `backend-concurrency` `a_perturbed_trace_reports_the_first_difference` (S) | yes |
-| Launcher container | Footer bounds, CRC and lengths (`src/launcher/container.cpp:106-241`, S) | `native-container` (S) | **off**: excluded from the shards |
+| Launcher container | Footer bounds, CRC and lengths (`src/launcher/container.cpp:106-241`, S). Owner: lane win | `native-container` (S) | **off**: excluded from the shards |
+
+### 2.8 Scheduler operations and region tokens
+
+The loader checks a scheduler operation's arity, operand types, transferability and targets (`loader.cpp:1011-1263`, S). Several types are known only at run time, and the runtime checks them:
+
+| Operation | Run-time check | Pinning test | San. |
+| --- | --- | --- | --- |
+| Join and IsFinished | `child_task(id)`. For Join, the result slot is absent exactly when the task returns void, and is otherwise assignable from the task's result type, else `InvalidTaskOperation` "join result does not match the task" (`machine.cpp:2909-2917`, R) | `backend-concurrency` (S) | yes |
+| Take | A value is stashed and assignable to the result slot (`machine.cpp:3100-3104`, R) | `backend-concurrency` (S) | yes |
+| Channel send and try-send | `channel(handle)` must name an open channel in the scheduler's map, else `InvalidTaskOperation` (`machine.cpp:2297-2303`, R); the value's type must be assignable to the element type (`machine.cpp:3117-3122`, R) | `backend-concurrency` (S) | yes |
+| Select send arm | The element type (`machine.cpp:3241`, S) | `backend-concurrency` (S) | yes |
+| GuardEnter | `guard(handle)` lookup (`machine.cpp:2574`, R); the guarded type must be assignable to the result slot (`machine.cpp:3178-3184`, R) | `backend-concurrency`, `concurrency-schedules` (S) | yes |
+| Parallel finish | The result element type (`machine.cpp:2870-2873`, S) | `concurrency-parallel` (S) | yes |
+| Region tokens | The loader marks slots that hold an `enter-region` token and follows them through slot moves only (`loader.cpp:1886-1915`, R in part), so a token moved through lanes or a field is not seen at load (S). At run time `region_index` finds the token among the task's live regions or traps `InvalidRegion` "not a live region of this task" (`machine.cpp:1438-1445`, R), and frame ownership is checked at release (`machine.cpp:4237-4240`, S) | `backend-tier` `storage_region_traps_are_the_same_in_every_tier`; `backend-format` region cases (S) | yes |
+
+The run-time lookups bound the memory a forged or misrouted operand could reach. Scheduler objects live in maps keyed by handle, and a region token is matched against a sorted list. The load-time tracking adds diagnostics, not safety (gap 27).
 
 ## 3. Schedules
 
@@ -311,7 +338,7 @@ The argument has two halves, one for tasks and one for parallel workers. Neither
 
 ### 3.1 Tasks: one thread, checks at each access, no cached fact across a switch
 
-1. **One OS thread.** All tasks of a run share one `State` and one heap on one thread (Concurrency.md 10.2; `machine.cpp:2203-2211`, S). No C++ data race between tasks is possible.
+1. **One OS thread for the program.** All tasks of a run share one `State` and one heap on one thread (Concurrency.md 10.2; `machine.cpp:2203-2211`, S). No C++ data race between tasks is possible. Some providers start host threads of their own, as Concurrency.md 10.4 allows: it says only that the driver starts none. They are TLS connection workers (`tls_provider.cpp:520,658-670`, S), a detached DNS resolver (`client_socket.cpp:201-215`, R) and the HTTP fetch pool (`http_fetch_provider.cpp:1064-1129`, S). They capture provider state by `shared_ptr` or by copy, and no provider holds a heap reference (section 2.6). Their results reach the program only as completions on the run's thread, so they cannot touch program memory. Their own synchronization is part of gap 8.
 2. **Every access is checked against the heap as it is at that moment** (sections 2.2 and 2.3). Another task's actions before the access are like any earlier action of the same task. They can free an entry, grow a list or trigger a collection, and the check then traps.
 3. **No compiled code survives a task switch.** A switch happens only when a task parks, finishes, or reaches a poll that finds its quantum spent (Concurrency.md 10.2).
    - A Tier 2 region checks a `Budget` at each checkpoint: if the scheduler's quantum could be reached inside the region, the region deoptimizes before it starts. "The step limit, the scheduler's quantum, and the caller's allowance cannot be reached inside the region, so the trap or the park happens at the same block, at tier 1" (`tier2_steps.inc:8-14` and `326-340`, R).
@@ -322,7 +349,7 @@ The argument has two halves, one for tasks and one for parallel workers. Neither
 4. **Transfers are checked at run time as well.** The compiler's rules decide which values may cross a spawn or a channel (Concurrency.md 5.1). The runtime walks every object reachable from a transferred value (`check_transferred`, `machine.cpp:2232-2275`, R in part). It traps `InvalidTaskOperation` on a mutable collection or a layout missing from `TRNS`, and validates the boxes of retained Cells (`TRNS` 1.11). Concurrency.md 8.1 states the same.
 5. **The visibility edges of 5.4** (@2d54fe4b: spawn, join, send and receive, close, cancel, `AtomicInt64`, `Guarded<T>.with`, synchronized calls) are orderings among events on that one thread. They need no fence for memory safety.
 
-What the Pointer lane's commits add (by hash, not yet in integration/0.3.1):
+What the Pointer lane's commits add, by hash and not yet in integration/0.3.1. The lead's rulings behind them are in the Pointer lane's notes (plain text: `lanes/pointer/RULINGS-01.md` Q1 and Q2, `RULINGS-02.md`, and `RULINGS-03.md` with probes p1 to p10):
 
 - **`2c1bef82` (M0b):** `ConstPointer` is no longer transferable, through a spawn, a channel or a `const` global read by a task (5.4 @2d54fe4b: "a `ConstPointer` stays in its task"). Tests: `tests/concurrency/parallel-globals.py`, `tests/pointer/qualify.py`.
 - **`3d284e0c` (M0c):** closes the ways guarded state could escape its guard:
@@ -355,7 +382,7 @@ These are rejections. They keep accepted programs deterministic and keep guarded
    | `kernel_views_in_place` | atomic (`machine.cpp:196`, S) |
    | `TierCache`: lifted blocks, regions, Tier 3 programs and machine code | documented as thread-safe (`tier1.hpp:300-303`, S); spot-checked only: relaxed atomic counts, atomic dispatch records, lazy entries under `lazy_mutex`, rebuilds under `mutex_` (`tier3.hpp:468,496-499`; `tier3_build.cpp:2002,2166`, S) |
 
-   No ThreadSanitizer run exists (gap 8). The parallel half of the argument therefore rests on the `TierCache` audit, which is still to be done. Sparse frames are off when `parallel_workers != 1` (S).
+   No ThreadSanitizer run exists (gap 8). The parallel half of the argument therefore rests on the `TierCache` audit, which is still to be done. Sparse frames are off when `parallel_workers != 1` (`machine.cpp:490-491`, R).
 
 The rejections of section 3.1 (E0601 and E0602 for handles and pointer kinds) keep a copied handle's updates from being lost. A copy is a separate object, so a missed rejection would lose updates, not memory safety.
 
@@ -365,7 +392,7 @@ A replay answers requests from the trace and calls no provider, the native ones 
 
 ## 4. Gaps
 
-Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **argued only**, **definition**, or **owner exception**), an owner and a proposed fix. "Mine" means a file this lane may edit. A fix to a file another lane owns is a patch in this lane's directory (plain text, lane notes: `0.3.1-concurrent-dev/lanes/safety/`), to be routed by the lead. **No gap below is a reproduced out-of-bounds access.** None was found, by reading or by running.
+Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **argued only**, **definition**, **doc**, or **owner exception**), an owner and a proposed fix. "Mine" means a file this lane may edit. A fix to a file another lane owns is a patch in this lane's directory (plain text, lane notes: `0.3.1-concurrent-dev/lanes/safety/`), to be routed by the lead. **No gap below is a reproduced out-of-bounds access.** None was found, by reading or by running.
 
 1. **Tier 3's checkers are off in release builds.**
    - *Kind:* argued only; needs a decision.
@@ -373,7 +400,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
    - *Owner:* mine (`tier3_*`); the decision is the lead's.
    - *Fix:*
      - make gaps 2 to 4 hold as checks, not only as verify rules;
-     - in phase 2, fuzz native and interpreted Tier 3 with `NEURA_TIER3_VERIFY=1`;
+     - in phase 2, fuzz native and interpreted Tier 3 both with and without `NEURA_TIER3_VERIFY=1`, since a verified run forces full frames (section 2.4);
      - decide whether a cheap subset (V6, V10 and the new rules) always runs. Its cost cannot be measured on this Mac, so the owner or CI must judge it.
 2. **V10 does not tie a guard to its access.**
    - *Kind:* missing check.
@@ -394,7 +421,12 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
    - *Kind:* argued only.
    - *Location:* Tier 2 and Tier 3 machine code is not instrumented, and under ASan the inline allocation and append paths never run (section 2.1).
    - *Owner:* the lead, and win for CI.
-   - *Fix:* none can make ASan see emitted code. In phase 2: fuzz under `NEURA_TIER3=interp` with ASan (the interpreter shares the IR and passes), and fuzz `native` with `NEURA_TIER3_VERIFY=1`. Optionally add a Linux CI job that runs `program-fuzz` with more seeds in a Release build with verification on (a patch for win).
+   - *Fix:* none can make ASan see emitted code. In phase 2:
+     - fuzz under `NEURA_TIER3=interp` with ASan, since the interpreter shares the IR and passes;
+     - fuzz `native` both with and without `NEURA_TIER3_VERIFY=1`;
+     - run an unsanitized differential campaign as well, because under ASan inline allocation never runs.
+
+     Optionally add a Linux x86-64 CI job that runs `program-fuzz` with more seeds in a Release build (a patch for win).
 6. **ASan is blind to a list's spare capacity.**
    - *Kind:* missing check.
    - *Location:* accesses in `[count, capacity)` of a list buffer and in old inline elements after a widening are addressable (section 2.1).
@@ -404,17 +436,20 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
    - *Kind:* missing test (CI).
    - *Location:*
      - the job is manual and not required to merge (ContinuousIntegration.md, Tier 2);
-     - it builds RelWithDebInfo, so the Tier 3 checkers are off;
+     - it builds RelWithDebInfo, so the Tier 3 checkers are off except in the entries that set `NEURA_TIER3_VERIFY=1`;
      - a skipped test does not fail it;
      - `backend-reference` has not finished within its limit;
      - whether any green sanitizer run exists on `6168fec2` or after is **U** (no remote access).
    - *Owner:* win (`.github/`).
-   - *Fix:* a patch that sets `NEURA_TIER3_VERIFY=1` in the shard environment and runs `check-test-report.py` with a list of skips the shards allow. The lead records the run ID of a green run on the release commit.
-8. **No ThreadSanitizer run, and no audit of `TierCache`.**
+   - *Fix:* a patch that runs `check-test-report.py` with a list of skips the shards allow. The lead records the run ID of a green run on the release commit. Setting `NEURA_TIER3_VERIFY=1` for the whole shard is **not** proposed: it would force full frames and stop the shards from running the release frame layout (section 2.4). A seventh shard could rerun only the Tier 3 entries with it set.
+8. **No ThreadSanitizer run, and no audit of shared C++ state across threads.**
    - *Kind:* argued only.
-   - *Location:* parallel workers share `TierCache` across OS threads (section 3.2), and its synchronization was spot-checked only.
-   - *Owner:* mine for the audit and tests; win for the CI patch.
-   - *Fix:* audit every `TierCache` member in phase 2, and add a patch for a TSan job over `concurrency-parallel*`, `backend-fleet` and `program-fuzz` with `--parallel-workers` modes.
+   - *Location:*
+     - parallel workers share `TierCache` across OS threads (section 3.2), and its synchronization was spot-checked only;
+     - the worker pool's queue is under a mutex and condition variable (`machine.cpp:1139-1147`, S);
+     - provider host threads (section 3.1) share provider state with the run's thread.
+   - *Owner:* mine for the `TierCache` and worker-pool audit and tests; the Net lanes for the provider threads (`tls_provider.cpp`, `http_fetch_provider.cpp`; `client_socket.cpp` is not on the stay-out list); win for the CI patch.
+   - *Fix:* audit every `TierCache` member in phase 2, and add a patch for a TSan job over `concurrency-parallel*`, `backend-fleet`, the TLS and fetch loopback suites, and `program-fuzz` with `--parallel-workers` modes.
 9. **Forged handles.**
    - *Kind:* definition.
    - *Location:* a hand-built image can name any live, compatible entry of its own execution from lanes (`machine.cpp:3537-3540`; `loader.cpp:958-966`, R). It stays inside a live allocation, but "authorized" in the reachability sense holds only for compiler output.
@@ -471,15 +506,11 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* the argument is in section 2.5.
     - *Owner:* mine.
     - *Fix:* a `backend-concurrency` case that forces a collection at every allocation while an overlapping request is pending.
-19. **Two documents contradict the code or each other.**
+19. **NVM.md contradicts itself about the collector.**
     - *Kind:* doc.
-    - *Location:*
-      - NVM.md:486 says "the collector moves and copies storage"; NVM.md:279 and the code say it is non-moving (widening and growth move element storage);
-      - Concurrency.md 10.4 (line 627) says the driver "starts no thread", while TLS connect, DNS and fetch providers start host threads (`tls_provider.cpp:517-545`; `client_socket.cpp:201-215`; `http_fetch_provider.cpp:1064-1129`, S).
-
-      Neither affects memory safety.
-    - *Owner:* mine (NVM.md; Concurrency.md 10.4 is outside the Pointer lane's 5.1, 5.4 and 8.1).
-    - *Fix:* reword both.
+    - *Location:* NVM.md:486 says "the collector moves and copies storage"; NVM.md:279 and the code say it is non-moving. It is widening and growth that move element storage. This does not affect memory safety. (Concurrency.md:627's "It starts no thread" is about the driver and is accurate; section 3.1 records the providers' own threads.)
+    - *Owner:* mine (NVM.md).
+    - *Fix:* reword line 486.
 20. **The C kernels are trusted to respect `.len` and `.cap`.**
     - *Kind:* argued only.
     - *Location:* section 2.6; `evaluate`'s `stack[16]` is bounded only by the generated table (S).
@@ -513,6 +544,18 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* `decode_names` accepts any index up to 2^20 per record and resizes for it (`names.cpp:55-84`, R). A section of n records can ask for about n × 2^20 strings. It is decoded for images with tasks at start-up (`machine.cpp:1879`, S) and for diagnostics.
     - *Owner:* mine (`src/nvr/names.cpp`).
     - *Fix:* bound each index by the image's own counts (functions, layouts, globals, fields per layout and slots per function) and drop the section otherwise. Test first, with a bounded probe that counts the requested size rather than allocating it. No allocation-bomb run on this Mac.
+
+27. **Region tokens are tracked at load time only through slots.**
+    - *Kind:* argued only.
+    - *Location:* `loader.cpp:1886-1915` (R in part, S): a token routed through lanes or a field escapes the load-time check (section 2.8). The run-time `region_index` and the frame-ownership check bound the effect (R, S).
+    - *Owner:* mine (`src/nvr/loader.cpp`).
+    - *Fix:* none needed for bounds. In phase 2, add assembled-image tests that launder a token through a lane and a field and expect `InvalidRegion`, and say in NVR.md that the run-time check is the rule.
+28. **Provider code whose bounds rest on an invariant (Net lanes' files).** The host survey listed these, and this lane read each line:
+    - **`same_datagram_address`** passes 16-byte buffers to `BIO_ADDR_rawaddress` after checking only that the families are equal (`tls_provider.cpp:392-398`, R). OpenSSL documents that the function does not bound its output by the length argument (U: not checked against the pinned OpenSSL source). An `AF_UNIX` address is longer than 16 bytes, so this is in bounds only because DTLS peers are UDP addresses. *Kind:* argued only. *Owner:* Net. *Fix:* the patch `net-dtls-address-family.patch` in this lane's directory, which compares only `AF_INET` and `AF_INET6`; it applies to `6168fec2`.
+    - **`tls.local_address`** reads `sin6_port` for any family other than `AF_INET` (`tls_provider.cpp:1144-1146`, R). The read stays inside `sockaddr_storage`, so it is in bounds; the port may be meaningless. *Owner:* Net. No change proposed.
+    - **The io_uring wait** points a timeout SQE at the stack `span` (`pending_requests.cpp:454-466`, R). The kernel reads it when the entry is submitted (I). If a later `enter` fails, the function returns with requests in flight, and a later call may reap their completions. Each completion's index is checked against `entries.size()` (`pending_requests.cpp:479`, R), so there is no out-of-bounds access. A stale completion could mark the wrong entry ready (I). *Kind:* argued only, Linux only. *Owner:* Net.
+    - **`console.read`'s pending operation** captures `this` and the raw descriptor (`providers.cpp:1236-1270`, R). Safety needs the services to outlive every pending operation; this lane did not check that order (U). *Owner:* Net.
+    - **Untriaged (S only):** `ServerExchange*` is not owned by the services (`app_provider.cpp:82`); `FileTransfer` holds the table's raw descriptor and validates it on each attempt (`socket_provider.cpp:1568-1572`); `unix.receive_from` parses addresses of either family into `sockaddr_storage` (`socket_provider.cpp:763-775,909`).
 
 **Questions for the lead.**
 
@@ -566,6 +609,7 @@ That is the case for the phase 2 fuzzer.
   - `backend-reference` has not finished within its limit (CHANGELOG, known issues);
   - a skipped test does not fail the job;
   - the job is manual and not required to merge;
-  - the JIT is on in the shards (`--jit=auto` is on for x86-64 Linux, `src/jit/jit.cpp:89-91`, R), so Tier 2 and Tier 3 machine code runs unsanitized there, and the Tier 3 checkers are off (section 2.4).
+  - the JIT is on in the shards (`--jit=auto` is on for x86-64 Linux, `src/jit/jit.cpp:89-91`, R), so Tier 2 and Tier 3 machine code runs unsanitized there;
+  - the Tier 3 checkers run only in the entries that set `NEURA_TIER3_VERIFY=1` themselves (section 2.4).
 - **Not in any shard:** ThreadSanitizer, MemorySanitizer, a sanitized macOS, arm64 or Windows build, and a sanitized fuzz of untrusted files.
 - **U:** this lane could not check whether, or when, a sanitizer run last passed.
