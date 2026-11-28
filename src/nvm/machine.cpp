@@ -1744,6 +1744,13 @@ private:
                 }
                 if (task.stashed) mark_typed(task.stash, task.stash_type);
             }
+            // An armed timer is reachable through the deadline set until it
+            // fires: collection then never removes a deadline, so it cannot
+            // change the schedule, and the timer's cells count against the
+            // heap limit while it is armed.
+            for (const auto& [deadline, entry] : scheduler_->deadlines) {
+                if (!entry.scope) mark(entry.id);
+            }
         }
         for (const auto handle : temporary_roots) {
             mark(handle);
@@ -3424,6 +3431,8 @@ private:
             remove_live_cells(channel_record_cells + found->second.buffer.size());
             scheduler_->channels.erase(found);
         } else if (const auto timed = scheduler_->timers.find(handle); timed != scheduler_->timers.end()) {
+            // An armed timer is a root (collect), so only an unarmed one is
+            // swept; the disarm is kept for safety.
             if (timed->second.armed) disarm(timed->second.deadline, false, handle);
             remove_live_cells(timer_record_cells);
             scheduler_->timers.erase(timed);

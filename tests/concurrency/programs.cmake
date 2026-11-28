@@ -594,4 +594,45 @@ foreach(quantum IN ITEMS 1 1024)
     endif()
 endforeach()
 
+# An armed timer is a root until it fires (Concurrency.md section 6), so
+# collection never removes a deadline. The same create-and-drop loop records
+# the same trace at a heap limit that makes the collector run often and at
+# one that leaves it nearly idle, in every tier; with long deadlines the
+# armed timers fill a small heap and trap with HeapLimit at the same step in
+# every tier.
+must("dropped-timers" build "${SOURCE_DIR}/tests/concurrency/dropped-timers.nra" -o dropped-timers.nvr)
+set(timer_tiers "--tier=0" "--tier=1" "--tier=2|--jit=off" "--tier=2|--jit=on")
+set(timer_reference "")
+foreach(tier IN LISTS timer_tiers)
+    string(REPLACE "|" ";" tier_options "${tier}")
+    foreach(limit IN ITEMS 1100 100000)
+        neura(dropped run --allow-clock --virtual-time ${tier_options} --max-heap-cells ${limit}
+              --record dropped-${limit}.trace dropped-timers.nvr -- 50 5)
+        if(NOT dropped_status STREQUAL "0" OR NOT dropped_stdout MATCHES "armed and dropped 50 timers\n$")
+            message(FATAL_ERROR "dropped-timers ${tier} ${limit}: status ${dropped_status}\n${dropped_stdout}\n"
+                                "${dropped_stderr}")
+        endif()
+        file(READ "${TEST_DIR}/dropped-${limit}.trace" dropped_trace)
+        if(timer_reference STREQUAL "")
+            set(timer_reference "${dropped_trace}")
+        elseif(NOT dropped_trace STREQUAL timer_reference)
+            message(FATAL_ERROR "dropped-timers ${tier} ${limit}: the trace depends on the heap limit or the tier")
+        endif()
+    endforeach()
+    neura(filled run --allow-clock --virtual-time ${tier_options} --max-heap-cells 3000 --stats dropped-timers.nvr
+          -- 2000 60000)
+    string(REGEX MATCH "trap: heap limit exceeded[^\n]*" filled_trap "${filled_stderr}")
+    string(REGEX MATCH "steps [0-9]+" filled_steps "${filled_stderr}")
+    if(NOT filled_status STREQUAL "137" OR filled_trap STREQUAL "")
+        message(FATAL_ERROR "dropped-timers ${tier}, long deadlines: expected HeapLimit (137), got ${filled_status}\n"
+                            "${filled_stderr}")
+    endif()
+    if(NOT DEFINED filled_reference)
+        set(filled_reference "${filled_steps} ${filled_trap}")
+    elseif(NOT "${filled_steps} ${filled_trap}" STREQUAL filled_reference)
+        message(FATAL_ERROR "dropped-timers ${tier}, long deadlines: ${filled_steps} ${filled_trap}, "
+                            "not ${filled_reference}")
+    endif()
+endforeach()
+
 message(STATUS "concurrency programs: ${fixture_count} fixtures, ${compared} quantum comparisons")
