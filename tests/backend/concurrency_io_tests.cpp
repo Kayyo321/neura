@@ -1092,6 +1092,11 @@ struct DriveSetting {
     jit::Mode jit = jit::Mode::Off;
     // Zero: no live background work, so the driver calls advance() only.
     std::uint64_t slice = 0;
+    // Regions only: no function programs and no tier 3, so a region of the
+    // hot loop is tier 2 region code, which --jit=on compiles. By default a
+    // platform with tier 3 machine code (Linux x86-64) forms function
+    // programs, and a task image runs those on the program interpreter.
+    bool regions_only = false;
 };
 
 std::optional<Driven> drive_scenario(const Environment& environment, const std::string& scenario,
@@ -1103,7 +1108,12 @@ std::optional<Driven> drive_scenario(const Environment& environment, const std::
     if (setting.slice != 0) world.state.background = &work;
     const auto bindings = world.bind(image);
     const auto modes = nvm::host_modes_for(image, bindings);
-    nvm::TierCache cache(image);
+    nvm::TierOptions options;
+    if (setting.regions_only) {
+        options.programs = nvm::TierOptions::Programs::Off;
+        options.tier3 = nvm::TierOptions::Tier3::Off;
+    }
+    nvm::TierCache cache(image, options);
     Driven driven;
     nvm::RunLimits limits;
     limits.host_modes = &modes;
@@ -1276,18 +1286,26 @@ NEURA_TEST(concurrency, slices_of_any_size_change_nothing_a_run_does) {
     struct Mode {
         std::uint8_t tier;
         jit::Mode jit;
+        // Regions only (DriveSetting): the task-image region code --jit=on
+        // compiles, on every platform.
+        bool regions_only = false;
     };
-    const std::vector<Mode> modes{{0, jit::Mode::Off}, {1, jit::Mode::Off}, {2, jit::Mode::Off}, {2, jit::Mode::On}};
+    const std::vector<Mode> modes{{0, jit::Mode::Off},
+                                  {1, jit::Mode::Off},
+                                  {2, jit::Mode::Off},
+                                  {2, jit::Mode::On},
+                                  {2, jit::Mode::On, true}};
     for (const auto* scenario : {"compute", "mixed", "order"}) {
         const auto reference = drive_scenario(environment, scenario, {0, jit::Mode::Off, 0});
         check(reference.has_value() && reference->completed, std::string(scenario) + ": the reference completes");
-        // The budget exits of native region code in a run that is not sliced.
-        const auto unsliced = drive_scenario(environment, scenario, {2, jit::Mode::On, 0});
-        const std::uint64_t reference_native_budget = unsliced ? unsliced->statistics.region_counts.budget : 0;
         for (const auto& mode : modes) {
+            // The budget exits of the same setting without slices.
+            const auto unsliced = drive_scenario(environment, scenario, {mode.tier, mode.jit, 0, mode.regions_only});
+            const std::uint64_t reference_budget = unsliced ? unsliced->statistics.region_counts.budget : 0;
             for (const std::uint64_t slice : {0ULL, 1ULL, 7ULL, 64ULL, 1'000ULL, 65'536ULL}) {
-                const auto label = std::string(scenario) + ", " + setting_label(mode.tier, mode.jit, slice);
-                const auto run = drive_scenario(environment, scenario, {mode.tier, mode.jit, slice});
+                const auto label = std::string(scenario) + ", " + setting_label(mode.tier, mode.jit, slice) +
+                                   (mode.regions_only ? ", regions only" : "");
+                const auto run = drive_scenario(environment, scenario, {mode.tier, mode.jit, slice, mode.regions_only});
                 if (!run) {
                     std::cout << label << ": skipped, no code generator here\n";
                     continue;
@@ -1298,17 +1316,32 @@ NEURA_TEST(concurrency, slices_of_any_size_change_nothing_a_run_does) {
                 check_equal(run->steps, reference->steps, label + ": the steps");
                 check(run->completed, label + ": completes");
                 if (slice != 0) check(run->background_runs > 0, label + ": the work ran between slices");
-                // Native region code in a task image stops at the slice's
-                // allowance: at slices 1 and 7 the hot loop's native entries
-                // end in budget exits far more often than without slices
-                // (on macOS arm64, 176,991 and 25,401 entries against 174).
+                // Region code in a task image stops at the slice's allowance:
+                // at slices 1 and 7 the hot loop's region entries end in
+                // budget exits far more often than without slices (on macOS
+                // arm64, regions only: 176,991 and 25,401 native entries
+                // against 174). With regions only the code is the tier 2
+                // JIT's on every platform. In the default setting a platform
+                // with tier 3 machine code forms function programs, which a
+                // task image runs on the program interpreter, without native
+                // code; there only the budget exits are required.
                 if (std::string(scenario) == "compute" && mode.jit == jit::Mode::On && thresholds_kept()) {
                     const auto& counts = run->statistics.region_counts;
-                    check(run->statistics.jit_compiled > 0 && counts.native > 0 && counts.budget > 0,
-                          label + ": native region code ran and stopped at budgets");
+                    const auto counted = " (compiled " + std::to_string(run->statistics.jit_compiled) +
+                                         ", native entries " + std::to_string(counts.native) + ", budget exits " +
+                                         std::to_string(counts.budget) + ", unsliced budget exits " +
+                                         std::to_string(reference_budget) + ")";
+                    if (mode.regions_only) {
+                        check(run->statistics.jit_compiled > 0,
+                              label + ": regions were compiled to native code" + counted);
+                        check(counts.native > 0, label + ": native region code was entered" + counted);
+                    } else {
+                        std::cout << label << ":" << counted << "\n";
+                    }
+                    check(counts.budget > 0, label + ": region code stopped at budgets" + counted);
                     if (slice == 1 || slice == 7) {
-                        check(counts.budget > 10 * reference_native_budget,
-                              label + ": native region code stopped at the slice's allowance");
+                        check(counts.budget > 10 * std::max<std::uint64_t>(reference_budget, 1),
+                              label + ": region code stopped at the slice's allowance" + counted);
                     }
                 }
             }
@@ -1317,6 +1350,8 @@ NEURA_TEST(concurrency, slices_of_any_size_change_nothing_a_run_does) {
     const auto reference = slice_compute(environment, 0, jit::Mode::Off, 0);
     check(reference.has_value() && reference->completed, "compute: the reference completes");
     for (const auto& mode : modes) {
+        // The image without tasks takes the platform's own tiers.
+        if (mode.regions_only) continue;
         for (const std::uint64_t slice : {0ULL, 1ULL, 7ULL, 64ULL, 65'536ULL}) {
             const auto label = "compute without tasks, " + setting_label(mode.tier, mode.jit, slice);
             const auto run = slice_compute(environment, mode.tier, mode.jit, slice);
