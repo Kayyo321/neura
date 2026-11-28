@@ -13,6 +13,7 @@ let messages = import:Std.Net.Http.Message;
 let meta = import:Std.Net.Rpc.Metadata;
 let optional = import:Std.Core.Optional;
 let.promote _ = import:Std.Core.Result;
+let semaphores = import:Std.Concurrent.Semaphore;
 let.promote _ = import:Std.Net.Service;
 let statuses = import:Std.Net.Rpc.Status;
 let socket_addr = import:Std.Net.Core.SocketAddr;
@@ -598,28 +599,70 @@ export let Grpc = module (
             Protocol.Http2 => {},
         }
         last listener = listeners.bind("", port)?;
-        last served = serve_on(listener, make_server, new h2.H2Settings(), 0);
+        last served = serve_on(listener, make_server, new ServeSettings(), 0);
         let _ = listener.close();
         return served;
     };
 
+    /// @brief The default of `ServeSettings.max_concurrent`.
+    .Since("0.3.1")
+    export const DefaultMaxConcurrent: int = 1024;
+
+    /// @brief How `serve_on` and `serve_tls_on` serve: each connection's HTTP/2 settings, and how many
+    /// connections are served at once.
+    .[Final, Immutable, Since("0.3.1")]
+    export let ServeSettings = class (
+        /// @brief The HTTP/2 settings of each connection.
+        export last connection: h2.H2Settings;
+        /// @brief The most connections served at once, each in a task of its own (1,024 by default). At the limit
+        /// the accept loop waits for a connection's task to end before it accepts again; the kernel's listen
+        /// backlog holds new connections meanwhile, and none is refused by the server.
+        export last max_concurrent: int;
+
+        /// @brief The defaults: `H2Settings`' own and 1,024 connections.
+        export let init = func {
+            connection = new h2.H2Settings();
+            max_concurrent = DefaultMaxConcurrent;
+        }
+        /// @brief Explicit values; a limit below 1 traps with "invalid argument: max_concurrent".
+        or func(settings: h2.H2Settings, concurrent: int) {
+            if (concurrent < 1) {
+                trap_with_message("invalid argument: max_concurrent");
+            }
+            connection = settings;
+            max_concurrent = concurrent;
+        };
+
+        /// @brief The fields by name.
+        export let.override to_string = func -> string => "ServeSettings{connection=" .. connection.to_string()
+            .. ", max_concurrent=" .. max_concurrent.to_string() .. "}";
+    );
+
     /// @brief Serves gRPC over h2c on `listener`: accepts `connections` connections (0 for no limit), serves each
     /// in a task of its own that adopts it and builds its server with `make_server`, and returns once every
-    /// connection's task has ended. A connection's own failure ends only that connection. Fails with the error of
-    /// an accept that fails.
+    /// connection's task has ended. At most `settings.max_concurrent` connections are served at once: at the
+    /// limit the loop accepts again only once a connection's task has ended. A connection's own failure ends only
+    /// that connection. Fails with the error of an accept that fails, and with an Io error of kind Cancelled when
+    /// the task's scope is cancelled while the loop waits for a connection to end.
     .[NoDiscard, Since("0.3.1")]
-    export let serve_on = func(listener: listeners.TcpListener, make_server: func() -> GrpcServer, settings: h2.H2Settings,
-        connections: int) -> Result<Unit> {
+    export let serve_on = func(listener: listeners.TcpListener, make_server: func() -> GrpcServer,
+        settings: ServeSettings, connections: int) -> Result<Unit> {
         let outcome: Result<Unit> = Result<Unit>.Ok(Unit.Value);
         let accepted_count = 0;
+        last permits = semaphores.create(settings.max_concurrent);
         scope {
             while (connections == 0 || accepted_count < connections) {
+                if (not take_permit(permits)) {
+                    outcome = Result<Unit>.Err(cancelled_wait());
+                    break;
+                }
                 match (listener.accept_handle()) {
                     Result.Ok(connection) => {
                         accepted_count++;
-                        spawn serve_tcp_connection(connection, make_server, settings);
+                        spawn serve_tcp_connection(connection, make_server, settings.connection, permits);
                     },
                     Result.Err(problem) => {
+                        permits.release();
                         outcome = Result<Unit>.Err(problem);
                         break;
                     },
@@ -636,25 +679,32 @@ export let Grpc = module (
     export let serve_tls = func(port: int, config: tls_config.TlsConfig, make_server: func() -> GrpcServer)
         -> Result<Unit> {
         last acceptor = acceptors.bind(socket_addr.parse("0.0.0.0:" .. port.to_string())?, config)?;
-        last served = serve_tls_on(acceptor, make_server, new h2.H2Settings(), 0);
+        last served = serve_tls_on(acceptor, make_server, new ServeSettings(), 0);
         let _ = acceptor.close();
         return served;
     };
 
-    /// @brief As `serve_on`, over TLS on `acceptor`.
+    /// @brief As `serve_on`, over TLS on `acceptor`; a connection's handshake runs in its task and counts
+    /// against `settings.max_concurrent`.
     .[NoDiscard, Since("0.3.1")]
     export let serve_tls_on = func(acceptor: acceptors.TlsAcceptor, make_server: func() -> GrpcServer,
-        settings: h2.H2Settings, connections: int) -> Result<Unit> {
+        settings: ServeSettings, connections: int) -> Result<Unit> {
         let outcome: Result<Unit> = Result<Unit>.Ok(Unit.Value);
         let accepted_count = 0;
+        last permits = semaphores.create(settings.max_concurrent);
         scope {
             while (connections == 0 || accepted_count < connections) {
+                if (not take_permit(permits)) {
+                    outcome = Result<Unit>.Err(cancelled_wait());
+                    break;
+                }
                 match (acceptor.accept_handle()) {
                     Result.Ok(connection) => {
                         accepted_count++;
-                        spawn serve_tls_connection(connection, make_server, settings);
+                        spawn serve_tls_connection(connection, make_server, settings.connection, permits);
                     },
                     Result.Err(problem) => {
+                        permits.release();
                         outcome = Result<Unit>.Err(problem);
                         break;
                     },
@@ -664,20 +714,32 @@ export let Grpc = module (
         return outcome;
     };
 
-    /// @brief One h2c connection's task.
+    /// @brief Takes a connection permit; false when the wait was cancelled.
+    let take_permit = func(permits: semaphores.Semaphore) -> bool => match (permits.acquire()) {
+        semaphores.AcquireOutcome.Acquired => true,
+        semaphores.AcquireOutcome.Cancelled => false,
+    };
+
+    /// @brief The error of an accept loop whose wait for a connection permit was cancelled.
+    let cancelled_wait = func -> errors.Error => errors.Error.Io { kind: errors.IoErrorKind.Cancelled,
+        message: "serving was cancelled while waiting for a connection to end", path: "" };
+
+    /// @brief One h2c connection's task; it returns its permit on every path.
     let serve_tcp_connection = func(connection: accepted.AcceptedConnection, make_server: func() -> GrpcServer,
-        settings: h2.H2Settings) {
+        settings: h2.H2Settings, permits: semaphores.Semaphore) {
         match (tcp_streams.adopt(connection)) {
             Result.Ok(stream) => {
                 let _ = make_server().serve_connection(new h2.TcpTransport(stream), settings);
+                let _ = stream.close();
             },
             Result.Err(_) => {},
         }
+        permits.release();
     };
 
-    /// @brief One TLS connection's task: the handshake, then the connection.
+    /// @brief One TLS connection's task: the handshake, then the connection; it returns its permit on every path.
     let serve_tls_connection = func(connection: accepted.AcceptedConnection, make_server: func() -> GrpcServer,
-        settings: h2.H2Settings) {
+        settings: h2.H2Settings, permits: semaphores.Semaphore) {
         match (tls_streams.adopt(connection)) {
             Result.Ok(stream) => {
                 let _ = make_server().serve_connection(stream, settings);
@@ -685,6 +747,7 @@ export let Grpc = module (
             },
             Result.Err(_) => {},
         }
+        permits.release();
     };
 
     /// @brief The typed Unsupported of HTTP/3, which waits for `Std.Net.Http.H3`'s client and server.
