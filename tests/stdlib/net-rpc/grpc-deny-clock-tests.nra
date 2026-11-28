@@ -1,0 +1,63 @@
+// test-options: --allow-net --deny-clock
+// host-dependent-counts: the client and the server exchange bytes over a real loopback socket
+let accepted = import:Std.Net.AcceptedConnection;
+let calls = import:Std.Net.Rpc.Call;
+let duration = import:Std.Time.Duration;
+let errors = import:Std.Core.Error;
+let grpc = import:Std.Net.Rpc.Grpc;
+let h2 = import:Std.Net.Http.H2;
+let listeners = import:Std.Net.TcpListener;
+let meta = import:Std.Net.Rpc.Metadata;
+let optional = import:Std.Core.Optional;
+let result = import:Std.Core.Result;
+let statuses = import:Std.Net.Rpc.Status;
+let streams = import:Std.Net.TcpStream;
+let test = import:Std.Test;
+let unit = import:Std.Core.Unit;
+
+// Without the clock, a call cannot tell whether its deadline passed: a server's CANCEL of a call with a timeout
+// is CANCELLED, as gRPC's HTTP/2 mapping has it (RULINGS-19 item 2).
+let GrpcDenyClockTests = module (
+    let cancel_all = func(stream: h2.H2ServerStream) -> result.Result<unit.Unit> {
+        stream.cancel();
+        return result.Result<unit.Unit>.Ok(unit.Unit.Value);
+    };
+
+    let serve = func(connection: accepted.AcceptedConnection) -> string {
+        match (streams.adopt(connection)) {
+            result.Result.Ok(stream) => {
+                last served = h2.serve_streams(new h2.TcpTransport(stream), cancel_all, new h2.H2Settings());
+                let _ = stream.close();
+                return match (served) {
+                    result.Result.Ok(_) => "served",
+                    result.Result.Err(problem) => "serve failed: " + problem.to_string(),
+                };
+            },
+            result.Result.Err(problem) => {
+                return "adopt failed: " + problem.to_string();
+            },
+        }
+    };
+
+    let connect = func(port: int) -> result.Result<h2.H2Client> =>
+        h2.connect_cleartext("127.0.0.1", port, duration.of_seconds(5), new h2.H2Settings());
+
+    export let test_server_cancel_without_the_clock = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        scope {
+            last client_task = spawn connect(listener.local_port);
+            last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
+            last server_task = spawn serve(connection);
+            last client = test.assert_ok<h2.H2Client>(client_task.join());
+            last channel = grpc.channel_over(client, "proto", 65536);
+            last call = test.assert_ok<grpc.ClientCall>(channel.open_call(new calls.MethodPath("raw", "Cancel"),
+                meta.empty(), optional.Optional<duration.Duration>.Some(duration.of_seconds(5))));
+            test.assert_ok<unit.Unit>(call.close_send());
+            last ended = test.assert_err<optional.Optional<uint8[list]>>(call.receive());
+            test.assert_equal<int>(1, statuses.number(statuses.of_error(ended).code));
+            let _ = client.close();
+            let _ = server_task.join();
+        }
+        let _ = listener.close();
+    };
+);

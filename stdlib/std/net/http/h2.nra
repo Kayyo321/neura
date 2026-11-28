@@ -897,6 +897,11 @@ export let H2 = module (
             connection.reset(state, session.Cancel);
         };
 
+        /// @brief The error code of the server's RST_STREAM on the stream (RFC 9113 section 7), or -1 when it sent
+        /// none.
+        .Since("0.3.1")
+        export let reset_code = func -> int => state.reset_code;
+
         /// @brief Whether the whole response arrived and the stream did not fail.
         export let response_complete = func -> bool => state.has_fields && state.ended && not state.optional_failed();
 

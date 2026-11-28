@@ -17,6 +17,7 @@ let.promote _ = import:Std.Net.Service;
 let statuses = import:Std.Net.Rpc.Status;
 let socket_addr = import:Std.Net.Core.SocketAddr;
 let strings = import:Std.Text.Strings;
+let system_clock = import:Std.Time.SystemClock;
 let tcp_streams = import:Std.Net.TcpStream;
 let tls_config = import:Std.Net.Tls.TlsConfig;
 let tls_streams = import:Std.Net.Tls.TlsStream;
@@ -629,9 +630,11 @@ export let Grpc = module (
         /// @brief Sends `request` and returns the response with its status.
         export let call = func(request: calls.RpcRequest) -> Result<calls.RpcResponse> {
             last wire = calls.encode_request(request, authority, scheme, subtype);
+            last started = started_at(request.timeout);
             return match (transport.call(wire)) {
                 Result.Ok(answer) => calls.decode_response(answer, max_message_size),
-                Result.Err(e) => Result<calls.RpcResponse>.Err(statuses.to_error(failure_status(e, request.timeout))),
+                Result.Err(e) => Result<calls.RpcResponse>.Err(statuses.to_error(failure_status(e, request.timeout,
+                    started))),
             };
         };
 
@@ -660,7 +663,8 @@ export let Grpc = module (
                         return Result<ClientCall>.Ok(new ClientCall(path, stream, timeout, max_message_size));
                     },
                     Result.Err(problem) => {
-                        return Result<ClientCall>.Err(statuses.to_error(failure_status(problem, timeout)));
+                        return Result<ClientCall>.Err(statuses.to_error(failure_status(problem, timeout,
+                            optional.Optional<Duration>.None)));
                     },
                 }
             }
@@ -797,6 +801,8 @@ export let Grpc = module (
         last call_metadata: meta.Metadata;
         /// @brief The timeout sent as `grpc-timeout`.
         export last timeout: optional.Optional<Duration>;
+        /// @brief The clock's monotonic reading when the call started, for a call with a timeout and the clock.
+        last started: optional.Optional<Duration>;
         /// @brief The largest response message accepted.
         last max_message_size: int;
         /// @brief Queued requests of a whole-body call.
@@ -823,6 +829,7 @@ export let Grpc = module (
             caller = optional.Optional<func(calls.RpcRequest) -> Result<calls.RpcResponse>>.None;
             call_metadata = meta.empty();
             timeout = budget;
+            started = started_at(budget);
             max_message_size = max_size;
             decoder = new framing.MessageDecoder(max_size, false);
         }
@@ -834,6 +841,7 @@ export let Grpc = module (
             caller = optional.Optional<func(calls.RpcRequest) -> Result<calls.RpcResponse>>.Some(run);
             call_metadata = request_metadata;
             timeout = budget;
+            started = started_at(budget);
             max_message_size = max_size;
             decoder = new framing.MessageDecoder(max_size, false);
         };
@@ -1110,12 +1118,12 @@ export let Grpc = module (
 
         /// @brief Ends the call after a failure of its stream or connection, and resets the stream.
         let fail = func(problem: errors.Error) -> statuses.RpcStatus {
-            last status = failure_status(problem, timeout);
             match (live) {
                 optional.Optional.Some(stream) => {
-                    return abandon(stream, status);
+                    return abandon(stream, failure_status(with_reset(problem, stream), timeout, started));
                 },
                 optional.Optional.None => {
+                    last status = failure_status(problem, timeout, started);
                     outcome = optional.Optional<statuses.RpcStatus>.Some(status);
                     return status;
                 },
@@ -1130,12 +1138,13 @@ export let Grpc = module (
 
     /// @brief The status of a call whose stream or connection failed: DEADLINE_EXCEEDED for a read that timed
     /// out in a call with a timeout, or a wait cancelled once the task's deadline passed; CANCELLED for a wait
-    /// cancelled otherwise; for a stream the server reset, the status RST_STREAM's code maps to (CANCEL is
+    /// cancelled otherwise. For a stream the server reset, the status its RST_STREAM error code maps to: CANCEL is
     /// CANCELLED, REFUSED_STREAM UNAVAILABLE, ENHANCE_YOUR_CALM RESOURCE_EXHAUSTED, INADEQUATE_SECURITY
-    /// PERMISSION_DENIED, the others INTERNAL), except that CANCEL in a call with a timeout is DEADLINE_EXCEEDED,
-    /// as a server cancels a call whose `grpc-timeout` passed (grpc-go does) and this end keeps no clock of its
-    /// own; otherwise `as_status_error`'s.
-    let failure_status = func(problem: errors.Error, timeout: optional.Optional<Duration>) -> statuses.RpcStatus {
+    /// PERMISSION_DENIED, the others INTERNAL; but a CANCEL once the call's deadline has passed on the clock is
+    /// DEADLINE_EXCEEDED, as a server cancels a call whose `grpc-timeout` passed. Without the clock that is never
+    /// known, and a CANCEL is CANCELLED. Otherwise `as_status_error`'s.
+    let failure_status = func(problem: errors.Error, timeout: optional.Optional<Duration>,
+        started: optional.Optional<Duration>) -> statuses.RpcStatus {
         if (is_wait(problem, errors.IoErrorKind.TimedOut) && optional.is_some<Duration>(timeout)) {
             return statuses.of(statuses.Code.DeadlineExceeded, "deadline exceeded: a wait for the server passed "
                 .. timeouts.format(optional.expect<Duration>(timeout, "the timeout")));
@@ -1150,22 +1159,95 @@ export let Grpc = module (
         }
         match (problem) {
             errors.Error.Custom(detail) => {
-                if (detail.code() == "http.h2_reset") {
-                    last text = detail.message();
-                    if (strings.ends_with(text, "CANCEL") && optional.is_some<Duration>(timeout)) {
-                        return statuses.of(statuses.Code.DeadlineExceeded, "deadline exceeded: the server cancelled the call");
+                if (detail is reset: PeerReset) {
+                    last code = reset.error_code;
+                    if (code == 8 && deadline_passed(timeout, started)) {
+                        return statuses.of(statuses.Code.DeadlineExceeded,
+                            "deadline exceeded: the server cancelled the call after its deadline");
                     }
-                    return statuses.of(strings.ends_with(text, "CANCEL") ? statuses.Code.Cancelled
-                        : strings.ends_with(text, "REFUSED_STREAM") ? statuses.Code.Unavailable
-                        : strings.ends_with(text, "ENHANCE_YOUR_CALM") ? statuses.Code.ResourceExhausted
-                        : strings.ends_with(text, "INADEQUATE_SECURITY") ? statuses.Code.PermissionDenied
-                        : statuses.Code.Internal, text);
+                    return statuses.of(code == 8 ? statuses.Code.Cancelled : code == 7 ? statuses.Code.Unavailable
+                        : code == 11 ? statuses.Code.ResourceExhausted : code == 12 ? statuses.Code.PermissionDenied
+                        : statuses.Code.Internal, reset.text);
                 }
             },
             _ => {},
         }
         return statuses.of_error(as_status_error(problem));
     };
+
+    /// @brief The clock's monotonic reading for a call with a timeout, or `None` without one or without the clock.
+    let started_at = func(timeout: optional.Optional<Duration>) -> optional.Optional<Duration> {
+        if (not optional.is_some<Duration>(timeout)) {
+            return optional.Optional<Duration>.None;
+        }
+        return match (system_clock.create().monotonic()) {
+            Result.Ok(now) => optional.Optional<Duration>.Some(now),
+            Result.Err(_) => optional.Optional<Duration>.None,
+        };
+    };
+
+    /// @brief Whether a call that started at `started` is past its `timeout` now, on the clock; false when either
+    /// is unknown or the clock cannot be read.
+    let deadline_passed = func(timeout: optional.Optional<Duration>, started: optional.Optional<Duration>) -> bool {
+        match (timeout) {
+            optional.Optional.Some(span) => {
+                match (started) {
+                    optional.Optional.Some(at) => {
+                        return match (system_clock.create().monotonic()) {
+                            Result.Ok(now) => now.minus(at).to_nanos() >= span.to_nanos(),
+                            Result.Err(_) => false,
+                        };
+                    },
+                    optional.Optional.None => {
+                        return false;
+                    },
+                }
+            },
+            optional.Optional.None => {
+                return false;
+            },
+        }
+    };
+
+    /// @brief The failure of a stream the peer reset, with RST_STREAM's error code as data.
+    .Final
+    let PeerReset = class:errors.ErrorDetail (
+        /// @brief The RST_STREAM error code.
+        export last error_code: int;
+        /// @brief The engine's message.
+        export last text: string;
+
+        /// @brief A reset with `code` and `message`.
+        export let init = func(code: int, message: string) {
+            super.init();
+            error_code = code;
+            text = message;
+        };
+
+        /// @brief `http.h2_reset`, as the engine's reset error.
+        export let.override code = func -> string => "http.h2_reset";
+
+        /// @brief The engine's message.
+        export let.override message = func -> string => text;
+
+        /// @brief Equal when the codes and messages are.
+        export let.override equals = func(other: class) -> bool {
+            if (other is not that: PeerReset) {
+                return false;
+            }
+            return that.error_code == error_code && that.text == text;
+        };
+
+        /// @brief The message's hash.
+        export let.override hash_code = func -> uint32 => strings.hash(text);
+
+        /// @brief `http.h2_reset CODE: message`.
+        export let.override to_string = func -> string => "http.h2_reset " .. error_code.to_string() .. ": " .. text;
+    );
+
+    /// @brief `problem` with the RST_STREAM error code of `stream`, when the peer reset it.
+    let with_reset = func(problem: errors.Error, stream: h2.H2Stream) -> errors.Error => stream.reset_code() < 0
+        ? problem : errors.Error.Custom(new PeerReset(stream.reset_code(), errors.message(problem)));
 
     /// @brief A typed unary call through `codec`s for the request and response.
     .NoDiscard
@@ -1240,7 +1322,7 @@ export let Grpc = module (
                 },
                 Result.Err(problem) => {
                     stream.abandon();
-                    return Result<calls.WireResponse>.Err(problem);
+                    return Result<calls.WireResponse>.Err(with_reset(problem, stream));
                 },
             }
         };

@@ -215,6 +215,8 @@ export let H2Session = module (
         export let incremental: bool = false;
         /// @brief Whether the peer reset the stream.
         export let reset_by_peer: bool = false;
+        /// @brief The error code of the peer's RST_STREAM, or -1.
+        export let reset_code: int = -1;
         /// @brief Whether the stream was granted the initial 65,535 octets because this end's lower stream window
         /// was not acknowledged yet; the acknowledgment then lowers its window as the peer lowers it.
         export let granted_before_ack: bool = false;
@@ -1297,6 +1299,7 @@ export let H2Session = module (
             match (find(frame.stream)) {
                 Optional.Some(stream) => {
                     stream.reset_by_peer = true;
+                    stream.reset_code = code;
                     if (not stream.complete()) {
                         stream.failure = Optional<Error>.Some(custom(code == RefusedStream ? NotProcessedCode : ResetCode,
                             "the peer reset the stream with " .. error_name(code)));
