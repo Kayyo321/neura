@@ -1795,6 +1795,79 @@ NEURA_TEST(tier3, a_folded_component_word_is_covered_by_the_check_of_a_single_va
     }
 }
 
+// V10 (docs/design/MemorySafety031.md, gap 31): an op that may change an
+// entry's length (a helper here) between a bounds check and the element
+// access it covers separates them, in the block and across blocks.
+NEURA_TEST(tier3, an_op_that_may_change_a_length_separates_a_bounds_check_from_its_access) {
+    for (const int where : {0, 1, 2}) {
+        const std::string label = where == 0 ? "nothing between" : where == 1 ? "a helper in the block" : "a helper in a block between";
+        Ir ir(2, 64);
+        const auto head = ir.block(1);
+        const auto middle = ir.block(2);
+        const auto entry = ir.entry(1, head);
+        const auto state = ir.state(1, entry.counter);
+        t3::TypeTest list;
+        list.kind = static_cast<std::uint8_t>(nvm::EntryKind::List);
+        ir.f.type_tests.push_back(list);
+        t3::Inst lookup;
+        lookup.op = t3::Op::Lookup;
+        lookup.type = {t3::Type::Ptr, 0};
+        lookup.operands[0] = entry.slot[0];
+        lookup.flags = t3::Checked;
+        lookup.state = state;
+        const auto found = ir.add(head, lookup);
+        t3::Inst kind;
+        kind.op = t3::Op::CheckKind;
+        kind.operands[0] = found;
+        kind.flags = t3::Checked;
+        kind.state = state;
+        ir.add(head, kind);
+        t3::Inst count;
+        count.op = t3::Op::LoadLength;
+        count.type = {t3::Type::Int, 64};
+        count.operands[0] = found;
+        const auto length = ir.add(head, count);
+        t3::Inst bounds;
+        bounds.op = t3::Op::CheckIndex;
+        bounds.operands[0] = entry.slot[1];
+        bounds.operands[1] = length;
+        bounds.flags = t3::Checked;
+        bounds.state = state;
+        const auto check_id = ir.add(head, bounds);
+        if (where == 1) ir.effect(head, t3::Op::Helper, state, entry.counter);
+        ir.jump(head, middle);
+        if (where == 2) ir.effect(middle, t3::Op::Helper, ir.state(2, entry.counter), entry.counter);
+        const auto access_block = ir.block(3);
+        ir.jump(middle, access_block);
+        const auto read = [&](t3::Op op, t3::ValueType type) {
+            t3::Inst in;
+            in.op = op;
+            in.type = type;
+            in.operands[0] = found;
+            return ir.add(access_block, in);
+        };
+        const auto data = read(t3::Op::LoadData, {t3::Type::Ptr, 0});
+        const auto storage = read(t3::Op::LoadStorage, {t3::Type::Int, 8});
+        t3::Inst access;
+        access.op = t3::Op::LoadElement;
+        access.type = {t3::Type::Int, 64};
+        access.operands[0] = data;
+        access.operands[1] = entry.slot[1];
+        access.operands[2] = storage;
+        access.imm = 8;
+        access.guard = check_id;
+        ir.add(access_block, access);
+        ir.deopt(access_block, entry.counter, ir.state(3, entry.counter));
+        ir.finish();
+        const auto violations = ir.violations();
+        const bool separated = std::ranges::any_of(violations, [](const auto& v) {
+            return v.starts_with("V10:") && v.find("may change the entry's length") != std::string::npos;
+        });
+        check_equal(separated, where != 0, label + ": whether V10 reports the access as separated from its check");
+        if (where == 0) ir.expect_valid(label);
+    }
+}
+
 NEURA_TEST(tier3, direct_heap_bounds_require_a_dominating_upper_bound_and_respect_back_off) {
     check_heap_bound(false, true, false);
     check_heap_bound(false, false, false);

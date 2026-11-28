@@ -1372,7 +1372,8 @@ private:
     // bounds an index by that entry's length, or carries BoundsProven: the range pass removed the
     // check that covered it, which it does only for a check that covers every access naming it.
     // An op whose checked arithmetic a guard replaced names that Guard. The check or guard
-    // dominates the op.
+    // dominates the op, and no path from it to an element access passes an op that may change
+    // the entry's length (detail::changes_lengths).
 
     void guards() {
         for (std::uint32_t id = 0; id < f_.insts.size(); ++id) {
@@ -1403,8 +1404,49 @@ private:
             }
             if (!available(in.guard, block_of_[id], position_[id])) {
                 fail("V10", at(id) + " is not dominated by the guard that covers it");
+                continue;
+            }
+            if (element) {
+                const auto change = length_change_between(in.guard, id);
+                if (change != none) {
+                    fail("V10", at(id) + " is reached from its check %" + std::to_string(in.guard) + " through %" +
+                                    std::to_string(change) + ", which may change the entry's length");
+                }
             }
         }
+    }
+
+    // The first op on some path from `from` to `to` (which `from` dominates)
+    // that may change an entry's length (detail::changes_lengths), or none.
+    // A path that returns to `from`'s block passes `from` again, so within
+    // one block only the ops between the two count.
+    std::uint32_t length_change_between(std::uint32_t from, std::uint32_t to) const {
+        const auto from_block = block_of_[from];
+        const auto to_block = block_of_[to];
+        const auto scan = [&](std::uint32_t b, std::size_t begin, std::size_t end) -> std::uint32_t {
+            const auto& insts = f_.blocks[b].insts;
+            for (auto k = begin; k < end && k < insts.size(); ++k) {
+                if (detail::changes_lengths(f_.insts[insts[k]])) return insts[k];
+            }
+            return none;
+        };
+        if (from_block == to_block) return scan(to_block, position_[from] + 1, position_[to]);
+        if (const auto hit = scan(to_block, 0, position_[to]); hit != none) return hit;
+        std::vector<std::uint8_t> seen(f_.blocks.size(), 0);
+        std::vector<std::uint32_t> work(f_.blocks[to_block].preds.begin(), f_.blocks[to_block].preds.end());
+        while (!work.empty()) {
+            const auto b = work.back();
+            work.pop_back();
+            if (b >= seen.size() || seen[b] || !reachable(b)) continue;
+            seen[b] = 1;
+            if (b == from_block) {
+                if (const auto hit = scan(b, position_[from] + 1, f_.blocks[b].insts.size()); hit != none) return hit;
+                continue;
+            }
+            if (const auto hit = scan(b, 0, f_.blocks[b].insts.size()); hit != none) return hit;
+            work.insert(work.end(), f_.blocks[b].preds.begin(), f_.blocks[b].preds.end());
+        }
+        return none;
     }
 
     // --- V11: storage regions (NVR 1.7) ------------------------------------------------------

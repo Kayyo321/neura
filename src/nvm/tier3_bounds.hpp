@@ -52,13 +52,30 @@ inline bool single_word(const Function& f, std::uint32_t v, std::uint64_t& out, 
     return any;
 }
 
-// Two entries are the same heap entry: one value, or two lookups of one handle.
-inline bool same_entry(const Function& f, std::uint32_t a, std::uint32_t b) {
-    if (a == none || b == none) return false;
-    if (a == b) return true;
-    const auto& x = f.insts[a];
-    const auto& y = f.insts[b];
-    return x.op == Op::Lookup && y.op == Op::Lookup && same_value(f, x.operands[0], y.operands[0]);
+// Two entries are the same heap entry read at the same time: one value. Two
+// lookups of one handle are not: value numbering keeps them apart exactly
+// when an op between them may free the entry or change its length
+// (tier3_passes.cpp, Memory: a Lookup depends on the `entries` class), so a
+// check against one lookup's length says nothing about the other's
+// (docs/design/MemorySafety031.md, gap 31).
+inline bool same_entry(const Function&, std::uint32_t a, std::uint32_t b) {
+    return a != none && a == b;
+}
+
+// An op that may change an entry's length or move its element data between
+// a bounds check and the access it covers: what value numbering treats as
+// writing every alias class (tier3_passes.cpp, Memory::writes `all`). A
+// Widen moves element data too, but leaves the length; V6 keeps a data
+// pointer from living across one.
+inline bool changes_lengths(const Inst& in) {
+    switch (in.op) {
+    case Op::Helper:
+    case Op::Call:
+    case Op::AllocObject:
+    case Op::Append: return true;
+    case Op::StateCall: return (in.flags & CheckReference) == 0;
+    default: return false;
+    }
 }
 
 // The entry whose length the value `length` reads: a LoadLength, or for a

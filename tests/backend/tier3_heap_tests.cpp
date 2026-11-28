@@ -382,6 +382,52 @@ NEURA_TEST(tier3, a_value_wider_than_a_narrow_collection_widens_it_and_the_widen
     in_each_mode([&] { a_value_wider_than_a_narrow_collection_widens_it_and_the_widened_storage_is_read_inline(environment); });
 }
 
+// A loop that removes from a list it indexes (docs/design/MemorySafety031.md,
+// gap 31): every case matches tier 0 (the live-length sieve runs to the
+// end, the stale-length cases trap at the same read or write), and where
+// the index is compared with a length read before the removal, no element
+// access is proved or guarded: each names its own bounds check.
+void a_loop_that_removes_from_the_list_it_indexes_keeps_its_checks(const Environment& environment) {
+    const auto image = build_program({backend_dir(environment) / "tier3" / "remove-while-indexing.nra"});
+    for (const std::string kind : {"sieve", "stale", "stale-call", "stale-write"}) {
+        nvm::TierCache cache(image, heap_options());
+        const auto reference = same_as_tier_0(image, cache, kind, {kind, "40"});
+        if (kind == "sieve") {
+            check(reference.result.completed && reference.output == "sieve 202024\n", kind + ": runs to the end at tier 0");
+        } else {
+            check(!reference.result.completed && reference.result.trap.kind == nvm::TrapKind::IndexOutOfBounds,
+                  kind + ": traps index out of bounds at tier 0");
+        }
+        same_as_tier_0(image, cache, kind + " again", {kind, "40"});
+        std::size_t accesses = 0;
+        std::size_t stale_accesses = 0;
+        for (const auto* ir : native_functions(image, cache)) {
+            for (const auto& block : ir->blocks) {
+                for (const auto id : block.insts) {
+                    const auto& in = ir->insts[id];
+                    if (in.op != t3::Op::LoadElement && in.op != t3::Op::StoreElement && in.op != t3::Op::Widen) continue;
+                    ++accesses;
+                    // The function whose read or write traps at tier 0: its loop's.
+                    if (kind == "sieve" || ir->function != reference.result.trap.function) continue;
+                    ++stale_accesses;
+                    check(in.guard != t3::none && ir->insts[in.guard].op == t3::Op::CheckIndex && (in.flags & t3::BoundsProven) == 0,
+                          kind + ": element access %" + std::to_string(id) + " of function " + std::to_string(ir->function) +
+                              " names its own bounds check");
+                }
+            }
+            const auto violations = t3::verify(image, *ir);
+            check(violations.empty(), kind + ": the IR verifies" + (violations.empty() ? "" : ": " + violations.front()));
+        }
+        check(accesses > 0, kind + ": native programs index the list inline");
+        if (kind != "sieve") check(stale_accesses > 0, kind + ": the loop that traps indexes the list inline");
+        check(cache.statistics().native.entered > 0, kind + ": native code ran");
+    }
+}
+
+NEURA_TEST(tier3, a_loop_that_removes_from_the_list_it_indexes_keeps_its_checks) {
+    in_each_mode([&] { a_loop_that_removes_from_the_list_it_indexes_keeps_its_checks(environment); });
+}
+
 // --- Fast paths: the heap the reference leaves, word for word (A-3) -----------------------
 
 // The heap a run of `image` leaves: Heap::snapshot (every handle, page, entry

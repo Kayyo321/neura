@@ -356,7 +356,7 @@ The argument has two halves, one for tasks and one for parallel workers. Neither
    - **Tier 3 never runs with a scheduler**: `tier3_ready()` is `tier3_ && !scheduler_` (`tier3_steps.inc:27-32`, R).
 
    So every fact compiled code has proved or hoisted, such as a length, an entry pointer or a preheader guard, is gone before another task runs. On re-entry it is checked again (OSR passes through the preheader, NVM.md:132).
-4. **Transfers are checked at run time as well.** The compiler's rules decide which values may cross a spawn or a channel (Concurrency.md 5.1). The runtime walks every object reachable from a transferred value (`check_transferred`, `machine.cpp:2232-2275`, R in part). It traps `InvalidTaskOperation` on a mutable collection or a layout missing from `TRNS`, and validates the boxes of retained Cells (`TRNS` 1.11). Concurrency.md 8.1 states the same.
+4. **Transfers are checked at run time as well.** The compiler's rules decide which values may cross a spawn or a channel (Concurrency.md 5.1). The runtime walks every object reachable from a transferred value (`check_transferred`, `machine.cpp:2232-2275`, R in part). It traps `InvalidTaskOperation` on a mutable collection or a layout missing from `TRNS`, and validates the boxes of retained Cells (`TRNS` 1.11). Concurrency.md 8.1 states the same. The run-time walk is what holds when the compile-time rule misses a case. Lane lang's finding F1 is one: the task analysis accepts at a spawn a closure that captures an enum able to hold a list. It caches a provisional `true` for the members of a type cycle (`task_analysis.cpp:279-363` at the lane base). At run time `check_transferred` traps 132 "transferred handle has an unmarked layout" in every tier, so nothing is shared (gap 32).
 5. **The visibility edges of 5.4** (@2d54fe4b: spawn, join, send and receive, close, cancel, `AtomicInt64`, `Guarded<T>.with`, synchronized calls) are orderings among events on that one thread. They need no fence for memory safety.
 
 What the Pointer lane's commits add, by hash and not yet in integration/0.3.1. The lead's rulings behind them are in the Pointer lane's notes (plain text: `lanes/pointer/RULINGS-01.md` Q1 and Q2, `RULINGS-02.md`, and `RULINGS-03.md` with probes p1 to p10):
@@ -583,6 +583,31 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* lane lang's finding F3 (probe p14, in lane lang's build tree). The program builds and traps `released storage accessed` at run time (section 1.3).
     - *Owner:* lane lang (the storage and borrow rules).
     - *Fix:* reject at compile time; this lane adds the probe to the regression corpus once the rejection lands.
+
+31. **Can an entry's length or data move between a bounds check and the access it covers?**
+    - *Kind:* argued, and now checked by V10. Closed in this phase.
+    - *The ops that can.*
+      - A list's length changes at an inline `Append`, and at any `Helper`, `Call` or `StateCall` that is not a reference check: the removal, the reference append, `append-run`, and anything a call does. A `clear` is library code built on removal.
+      - `Append` and `Widen` reallocate a list's element data. `Widen` leaves the length as it is.
+      - `AllocObject` can collect but moves nothing (the collector is non-moving); it counts as a kill anyway.
+      - `StoreElement` changes neither the length nor the data. An array's length never changes.
+    - *Where value numbering and the range pass respect them.*
+      - In value numbering, `Lookup` and `LoadLength` depend on the `entries` class, which every one of the ops above kills (`Memory::writes`, `kill(all)`). `LoadData` and `LoadStorage` depend on the `storage` class, which `Widen` also kills (`tier3_passes.cpp:723-805`, R).
+      - A `CheckIndex` depends on its operands only. So a later check merges with an earlier one only where its `LoadLength`, and hence its `Lookup`, already merged, that is, where nothing between them changed the length.
+      - The range pass's `index_below` compares only the same count value ("an append between them, inline or not, keeps them apart", `tier3_range.cpp:594-597`).
+      - `guard_heap_bounds` requires a loop with no effect but `StoreElement` (`stable_length`).
+      - LICM's preflight requires the same, plus no safepoint and no `Widen` (`tier3_licm.cpp:297-371`).
+    - *Hardening (`tier3_bounds.hpp`, `tier3_verify.cpp`).*
+      - `same_entry` no longer treats two lookups of one handle as one entry. They must be one value, because value numbering keeps two lookups apart exactly when an op between them may free the entry or change its length.
+      - V10 rejects an element access that some path reaches from its check or guard through such an op. A `Widen` between `LoadData` and the access is V6's case (no pointer lives across a `Widen`).
+      - `BoundsProven` accesses carry no check to measure from. Their proof is about the length value the access's own check read (gap 2).
+    - *Tests.*
+      - `backend-tier3` `a_loop_that_removes_from_the_list_it_indexes_keeps_its_checks` (`tests/backend/tier3/remove-while-indexing.nra`), in the interpreter and native modes. A live-length sieve runs to the end. Three loops index against a length read before they remove, directly, through a call, and with a write after the removal; each traps index out of bounds at the same point as tier 0. Every element access of the loop that traps names its own `CheckIndex`, and the IR verifies.
+      - `an_op_that_may_change_a_length_separates_a_bounds_check_from_its_access`: V10 reports a helper between a check and its access, in the access's block and in a block between.
+32. **The compile-time transfer rule misses a type cycle (lane lang F1).**
+    - *Kind:* missing compile-time rejection; memory-safe at run time (section 3.1, point 4).
+    - *Location:* `TaskAnalysis::transferable_in` and `class_transferable` (`task_analysis.cpp:279-363` at the lane base, Pointer lane's file). The probe is `c01-class-cycle.nra` in lane lang's build tree.
+    - *Owner:* the Pointer lane, applying lane lang's patch. This lane cites the commit when it lands.
 
 **Questions for the lead.**
 
