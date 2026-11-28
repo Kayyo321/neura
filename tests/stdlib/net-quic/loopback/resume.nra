@@ -7,8 +7,8 @@
 //    the server's NewSessionTicket and names the server and the ALPN.
 // 2. A second connection with that ticket resumes, on both sides.
 // 3. A connection by the name "localhost" resolves it, tries its addresses
-//    in the resolver's order under one deadline for the whole call (an
-//    address where nothing listens gets only its share), verifies that name
+//    in the resolver's order with the handshake timeout split among them (an
+//    address where nothing listens uses only its allotment), verifies that name
 //    (the configuration has none), resumes with the same ticket, and finishes
 //    within one handshake timeout.
 // 4. Both sides report the peer's address.
@@ -214,9 +214,10 @@ export let Main = module:program.Entry (
         last target = new socket_addr.SocketAddr(ip.IpAddr.V4(ipv4.localhost()), port);
         last named = quic_config(tls_settings(false, certificate, "", "localhost", 5));
         // "localhost" may resolve to ::1 first, where nothing listens. The
-        // 4-second handshake timeout bounds the whole call: the ::1 attempt
-        // gets half of it, so 127.0.0.1 is reached well inside one timeout.
-        // Resolved the other way round, the first attempt connects at once.
+        // 4-second handshake timeout is split between the two addresses ahead
+        // of time: the ::1 attempt is allotted half of it, so 127.0.0.1 is
+        // reached well inside one timeout. Resolved the other way round, the
+        // first attempt connects at once.
         last unnamed = quic_config(tls_settings(false, certificate, "", "", 4));
         let [to_root, from_server, closer] = channels.open<string>(4);
         scope {

@@ -13,7 +13,6 @@ let.promote _ = import:Std.Core.Result;
 let.promote _ = import:Std.Net.Quic.SessionTicket;
 let.promote _ = import:Std.Net.Core.SocketAddr;
 let stream_ids = import:Std.Net.Quic.StreamId;
-let system_clock = import:Std.Time.SystemClock;
 let tickets = import:Std.Net.Quic.SessionTicket;
 let support = import:Std.Net.Socket.Internal.Support;
 let.promote _ = import:Std.Core.Unit;
@@ -232,11 +231,13 @@ export let QuicConnection = module (
     /// address (an invalid argument, a rejected certificate or name, a missing capability, a cancellation) stops
     /// at once, and any other moves on to the next. The server name verified is the configuration's, or `host_name`
     /// when the configuration has none. The TLS handshake timeout bounds the handshake of an address, and for a
-    /// name the whole call, resolution included: each attempt gets the time that remains divided by the addresses
-    /// left, but at least one second, or what remains when that is less, and the call fails with `TimedOut` when
-    /// nothing remains. That deadline is read on the monotonic clock, so a call by name with a handshake timeout
-    /// needs the clock capability (granted by default; under `--virtual-time` the virtual clock). Later waiting
-    /// operations use the configuration's `read_timeout`. With a ticket from `session_ticket` the handshake
+    /// name it is split among the addresses ahead of time, without reading a clock: each attempt is allotted the
+    /// timeout divided by the number of addresses, but at least one second; attempts are made in order while the
+    /// allotments given so far total no more than the timeout, and the call fails with `TimedOut` when the next
+    /// allotment would pass it (the first attempt always runs, within the timeout if that is under one second).
+    /// The sum of the allotments bounds the handshakes; the resolver's own limit bounds the resolution. A zero
+    /// timeout waits without limit at every address. Later waiting operations use the configuration's
+    /// `read_timeout`. With a ticket from `session_ticket` the handshake
     /// resumes that session when the server accepts it (`resumed()`), and falls back to a full handshake when it
     /// does not; a ticket issued for another server name fails with `quic.ticket`. 0-RTT bytes, or a
     /// configuration the pinned stack cannot honour (see the module documentation), fail with `Unsupported`
@@ -255,30 +256,29 @@ export let QuicConnection = module (
             Result.Err(_) => {},
         }
         check_before_host(config, server_name, ticket, early_bytes)?;
-        // One deadline for the whole call: zero waits without limit.
-        last total = support.timeout_nanos(config.tls_config.handshake_timeout);
-        let started: int64 = 0;
-        if (total > 0) {
-            started = (system_clock.create().monotonic()?).to_nanos();
-        }
         last addresses = resolver.resolve(host_name, resolver.AnyFamily)?;
         if (addresses.length == 0) {
             return Result<QuicConnection>.Err(errors.Error.Io { kind: errors.IoErrorKind.NotFound,
                 message: "QUIC connect failed: the name has no address", path: host_name });
         }
+        // The handshake timeout split ahead of time: zero waits without limit.
+        last total = support.timeout_nanos(config.tls_config.handshake_timeout);
+        last share = attempt_nanos(total, addresses.length as int64);
+        let given: int64 = 0;
         let outcome = Result<QuicConnection>.Err(errors.Error.Io { kind: errors.IoErrorKind.NotFound,
             message: "QUIC connect failed: the name has no address", path: host_name });
         let index = 0;
         while (index < addresses.length) {
-            let nanos = total;
+            let nanos = share;
             if (total > 0) {
-                last remaining = total - ((system_clock.create().monotonic()?).to_nanos() - started);
-                if (remaining <= 0) {
+                if (index == 0 && share > total) {
+                    nanos = total;
+                } else if (given + share > total) {
                     return Result<QuicConnection>.Err(errors.Error.Io { kind: errors.IoErrorKind.TimedOut,
-                        message: "QUIC connect failed: the handshake timeout passed before an address answered",
+                        message: "QUIC connect failed: the handshake timeout is spent before the next address",
                         path: host_name });
                 }
-                nanos = attempt_nanos(remaining, (addresses.length - index) as int64);
+                given = given + nanos;
             }
             outcome = open_within(new SocketAddr(addresses[index], port), config, server_name, ticket, early_bytes,
                 nanos);
@@ -297,16 +297,16 @@ export let QuicConnection = module (
         return outcome;
     };
 
-    /// @brief One attempt's share of `remaining` nanoseconds with `left` addresses to try: an equal share, but at
-    /// least one second, and never more than what remains.
+    /// @brief Each address's allotment of a `total` nanosecond handshake timeout split among `count`
+    /// addresses: an equal share, but at least one second. Zero (no limit) stays zero.
     .Pure
-    let attempt_nanos = func(remaining: int64, left: int64) -> int64 {
+    let attempt_nanos = func(total: int64, count: int64) -> int64 {
         last floor: int64 = 1000000000;
-        last share = remaining / left;
-        if (share >= floor) {
-            return share;
+        if (total == 0) {
+            return 0;
         }
-        return remaining < floor ? remaining : floor;
+        last share = total / count;
+        return share >= floor ? share : floor;
     };
 
     /// @brief A connection to one numeric address, verifying `server_name`, within the handshake timeout.
