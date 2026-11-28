@@ -524,7 +524,7 @@ public:
         // Paired with response_written(), which the connection calls once
         // this response has been written or has failed.
         ++in_flight_;
-        const auto deadline = head_deadline - 50ms;
+        const auto deadline = head_deadline - http::host_deadline_margin;
         if (draining.load() || !admit(deadline)) {
             count_response(503);
             ++metrics_.rejected;

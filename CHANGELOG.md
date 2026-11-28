@@ -87,6 +87,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 - A DTLS read whose deadline passed while a peer datagram was on its way returns the packets that datagram produced, such as an ACK or the reply to a KeyUpdate, with `TimedOut`, instead of draining and dropping them, so the peer's KeyUpdate still completes.
 - Native fetch bounds the total framing of a chunked response to 64 KiB or eight times the body received so far, whichever is larger, and returns `TooLarge` past it, so one-byte chunks with 16 KiB extensions can no longer cost thousands of times the body in parsing.
 - TLS credential files could not be read under a restricted `--allow-fs` on macOS: the provider opened them with `O_NOFOLLOW | O_NOFOLLOW_ANY`, which macOS 26 rejects with `EINVAL`, so every load returned `InvalidInput`. It now passes `O_NOFOLLOW_ANY` alone on macOS, which refuses a symbolic link in any component of the resolved name, and `O_NOFOLLOW` elsewhere. A link met by that open under prefixes returns `CapabilityDenied`, as on Linux.
+- `neura-server-host` answers an HTTP/2 request past its S-8 deadline with 504, as it does on HTTP/1.1. On a loaded machine the host's 504 could miss the 50 ms margin before the stream's deadline, and the stream was then reset with RST_STREAM INTERNAL_ERROR. A response that starts within that margin, or after it, now gets its own one-second write window on both protocols.
 
 ### Known limitations
 

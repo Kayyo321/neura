@@ -8,6 +8,11 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#ifdef NEURA_SERVER_HTTP2_ENABLED
+#include "server/http2_connection.hpp"
+
+#include <nghttp2/nghttp2.h>
+#endif
 #ifdef _WIN32
 #include "platform/socket.hpp"
 #include "platform/windows.hpp"
@@ -320,6 +325,100 @@ void timeouts() {
           "a response started past the deadline did not reach the client: " + reply);
 }
 
+#ifdef NEURA_SERVER_HTTP2_ENABLED
+// The frames of an HTTP/2 connection's server side, as a client reads them.
+struct Http2Frame {
+    std::uint8_t type = 0;
+    std::uint8_t flags = 0;
+    std::uint32_t stream = 0;
+    string payload;
+};
+
+Http2Frame next_frame(const Loopback& client) {
+    const auto header = client.receive(9);
+    Http2Frame frame;
+    const auto byte = [&](std::size_t i) { return static_cast<std::uint8_t>(header[i]); };
+    const std::size_t length = (std::size_t{byte(0)} << 16) | (std::size_t{byte(1)} << 8) | byte(2);
+    frame.type = byte(3);
+    frame.flags = byte(4);
+    frame.stream = ((std::uint32_t{byte(5)} & 0x7f) << 24) | (std::uint32_t{byte(6)} << 16) |
+                   (std::uint32_t{byte(7)} << 8) | byte(8);
+    if (length > 0) frame.payload = client.receive(length);
+    return frame;
+}
+
+// The :status of a response header block, through nghttp2's own HPACK inflater.
+string status_of(string_view block) {
+    nghttp2_hd_inflater* inflater = nullptr;
+    check(nghttp2_hd_inflate_new(&inflater) == 0, "no HPACK inflater");
+    string status;
+    auto input = reinterpret_cast<const std::uint8_t*>(block.data());
+    auto left = block.size();
+    for (;;) {
+        nghttp2_nv field{};
+        int flags = 0;
+        const auto used = nghttp2_hd_inflate_hd3(inflater, &field, &flags, input, left, 1);
+        check(used >= 0, "response header block does not decode");
+        input += used;
+        left -= static_cast<std::size_t>(used);
+        if (flags & NGHTTP2_HD_INFLATE_EMIT) {
+            const string_view name(reinterpret_cast<const char*>(field.name), field.namelen);
+            if (name == ":status") status.assign(reinterpret_cast<const char*>(field.value), field.valuelen);
+        }
+        if (flags & NGHTTP2_HD_INFLATE_FINAL) break;
+        if (used == 0 && left == 0) break;
+    }
+    nghttp2_hd_inflate_end_headers(inflater);
+    nghttp2_hd_inflate_del(inflater);
+    return status;
+}
+
+// The HTTP/2 counterpart of the late 504 in `timeouts`: the server host's
+// answer for a request past S-8 starts after the stream's deadline when the
+// host is slow to see its own (host_deadline_margin earlier). It must reach
+// the client as HEADERS and DATA, not as RST_STREAM INTERNAL_ERROR (PR 60,
+// server-host-h2c test_limits).
+void http2_late_answer() {
+    const Responder late = [](const RequestHead&, RequestBody&, ResponseWriter& writer,
+                              ConnectionClock::time_point deadline) {
+        std::this_thread::sleep_until(deadline + 100ms);
+        const string answer = "{\"error\":\"timeout\"}";
+        if (writer.start(504, {}, answer.size()) != StreamStatus::Ready) return;
+        if (writer.write(answer) != StreamStatus::Ready) return;
+        (void)writer.finish();
+    };
+    ConnectionLimits limits;
+    limits.http2.cleartext = true;
+    limits.request_timeout = 50ms;
+    Loopback client(late, limits);
+    // The preface, an empty SETTINGS, and HEADERS for stream 1 (END_STREAM |
+    // END_HEADERS): GET http://example.test/ from static-table indices and
+    // one literal (RFC 7541 appendix A).
+    const string block = string("\x82\x86\x84\x01\x0c", 5) + "example.test";
+    string request(http2_client_preface);
+    request += string("\x00\x00\x00\x04\x00\x00\x00\x00\x00", 9);
+    request += string{static_cast<char>(0), static_cast<char>(0), static_cast<char>(block.size()), '\x01', '\x05',
+                      '\x00', '\x00', '\x00', '\x01'};
+    request += block;
+    client.send(request);
+    string status;
+    string body;
+    for (bool ended = false; !ended;) {
+        const auto frame = next_frame(client);
+        if (frame.type == 4 && !(frame.flags & 1)) {
+            client.send(string("\x00\x00\x00\x04\x01\x00\x00\x00\x00", 9)); // SETTINGS ACK
+        }
+        if (frame.stream != 1) continue;
+        check(frame.type != 3, "the late 504 became RST_STREAM");
+        if (frame.type == 1) status = status_of(frame.payload);
+        if (frame.type == 0) body += frame.payload;
+        ended = (frame.type == 0 || frame.type == 1) && (frame.flags & 1);
+    }
+    check(status == "504", "the late answer's status is " + status);
+    check(body == "{\"error\":\"timeout\"}", "the late answer's body is " + body);
+}
+#endif
+
 void response_limit() {
     const string large(256 * 1024, 'x');
     const auto responder = [&](const RequestHead&, string_view) { return BufferedResponse{200, large}; };
@@ -349,6 +448,9 @@ int main() {
         {"truncation", truncated},
         {"deadlines", timeouts},
         {"response limit", response_limit},
+#ifdef NEURA_SERVER_HTTP2_ENABLED
+        {"HTTP/2 late answer", http2_late_answer},
+#endif
     };
     for (const auto& [name, run] : suites) {
         try {
