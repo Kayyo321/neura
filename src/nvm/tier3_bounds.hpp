@@ -26,6 +26,32 @@ inline bool constant_of(const Function& f, std::uint32_t v, std::uint64_t& out) 
     return true;
 }
 
+// The one word `v` can hold: a constant, or a phi whose inputs (other than
+// itself) all hold that one word. The range pass folds a single-valued
+// arithmetic op into a constant in place but leaves phis, so an element
+// index that is a phi of equal constants can meet a word that was folded.
+inline bool single_word(const Function& f, std::uint32_t v, std::uint64_t& out, unsigned depth = 0) {
+    if (v == none || depth > 8) return false;
+    const auto& in = f.insts[v];
+    if (in.op == Op::Const) {
+        out = in.imm;
+        return true;
+    }
+    if (in.op != Op::Phi || in.count == 0) return false;
+    bool any = false;
+    std::uint64_t word = 0;
+    for (std::uint32_t i = 0; i < in.count; ++i) {
+        const auto input = f.extras[in.extra + i];
+        if (input == v) continue;
+        std::uint64_t w = 0;
+        if (!single_word(f, input, w, depth + 1) || (any && w != word)) return false;
+        word = w;
+        any = true;
+    }
+    out = word;
+    return any;
+}
+
 // Two entries are the same heap entry: one value, or two lookups of one handle.
 inline bool same_entry(const Function& f, std::uint32_t a, std::uint32_t b) {
     if (a == none || b == none) return false;
@@ -60,7 +86,7 @@ inline bool component_word(const Function& f, std::uint32_t word, std::uint32_t 
     if (component >= per) return false;
     std::uint64_t w = 0;
     std::uint64_t i = 0;
-    if (constant_of(f, word, w) && constant_of(f, index, i)) {
+    if (constant_of(f, word, w) && single_word(f, index, i)) {
         return i <= (UINT64_MAX - component) / per && w == i * per + component;
     }
     const auto product = [&](std::uint32_t v) {

@@ -1715,6 +1715,86 @@ NEURA_TEST(tier3, the_range_pass_keeps_a_bounds_check_that_another_index_names) 
     }
 }
 
+// An aggregate component whose element index is single-valued only as a phi
+// of equal constants, while the range pass folded the word it reads into a
+// constant: the check still covers the access when the word is
+// index * k + component, and does not when it is another word.
+NEURA_TEST(tier3, a_folded_component_word_is_covered_by_the_check_of_a_single_valued_index) {
+    for (const std::uint64_t word : {std::uint64_t{3}, std::uint64_t{4}}) {
+        const bool covered = word == 3;
+        const std::string label = covered ? "word 1 * 2 + 1" : "word 4, not 1 * 2 + 1";
+        Ir ir(2, 64);
+        const auto head = ir.block(1);
+        const auto left = ir.block(2);
+        const auto right = ir.block(3);
+        const auto join = ir.block(4);
+        const auto entry = ir.entry(1, head);
+        const auto state = ir.state(1, entry.counter);
+        const auto cond = ir.lift(head, Opcode::Less, false, entry.slot[1], entry.slot[0]);
+        ir.branch(head, cond, left, right);
+        const auto one_left = ir.konst(left, 1);
+        ir.jump(left, join);
+        const auto one_right = ir.konst(right, 1);
+        ir.jump(right, join);
+        const auto index = ir.phi(join, 64, 2);
+        ir.set_phi(index, 0, one_left);
+        ir.set_phi(index, 1, one_right);
+        const auto join_state = ir.state(4, entry.counter);
+        t3::TypeTest list;
+        list.kind = static_cast<std::uint8_t>(nvm::EntryKind::List);
+        ir.f.type_tests.push_back(list);
+        t3::Inst lookup;
+        lookup.op = t3::Op::Lookup;
+        lookup.type = {t3::Type::Ptr, 0};
+        lookup.operands[0] = entry.slot[0];
+        lookup.flags = t3::Checked;
+        lookup.state = join_state;
+        const auto found = ir.add(join, lookup);
+        t3::Inst kind;
+        kind.op = t3::Op::CheckKind;
+        kind.operands[0] = found;
+        kind.flags = t3::Checked;
+        kind.state = join_state;
+        ir.add(join, kind);
+        const auto read = [&](t3::Op op, t3::ValueType type) {
+            t3::Inst in;
+            in.op = op;
+            in.type = type;
+            in.operands[0] = found;
+            return ir.add(join, in);
+        };
+        const auto words = read(t3::Op::LoadLength, {t3::Type::Int, 64});
+        const auto elements = ir.lift(join, Opcode::Divide, false, words, ir.konst(join, 2), true, join_state);
+        t3::Inst bounds;
+        bounds.op = t3::Op::CheckIndex;
+        bounds.operands[0] = index;
+        bounds.operands[1] = elements;
+        bounds.flags = t3::Checked;
+        bounds.state = join_state;
+        const auto check_id = ir.add(join, bounds);
+        const auto data = read(t3::Op::LoadData, {t3::Type::Ptr, 0});
+        const auto storage = read(t3::Op::LoadStorage, {t3::Type::Int, 8});
+        t3::Inst access;
+        access.op = t3::Op::LoadElement;
+        access.type = {t3::Type::Int, 64};
+        access.operands[0] = data;
+        access.operands[1] = ir.konst(join, word);
+        access.operands[2] = storage;
+        access.imm = 8;
+        access.aux = 1;
+        access.guard = check_id;
+        ir.add(join, access);
+        ir.deopt(join, entry.counter, join_state);
+        (void)state;
+        ir.finish();
+        const auto violations = ir.violations();
+        const bool v10 = std::ranges::any_of(violations, [](const auto& v) { return v.starts_with("V10:"); });
+        check_equal(v10, !covered, label + ": whether V10 rejects the access");
+        check(std::ranges::none_of(violations, [](const auto& v) { return !v.starts_with("V10:"); }),
+              label + ": nothing else is wrong" + (violations.empty() ? "" : ": " + violations.front()));
+    }
+}
+
 NEURA_TEST(tier3, direct_heap_bounds_require_a_dominating_upper_bound_and_respect_back_off) {
     check_heap_bound(false, true, false);
     check_heap_bound(false, false, false);
