@@ -178,6 +178,8 @@ Direct TLS uses OpenSSL 4.1.0. Windows needs runtime verification for Winsock TL
 - 0-RTT early data.
 - Initial stream limits other than the stack's default of 100.
 
+One behaviour of the stack is documented, not refused: when a peer stops processing its connection, a pending `QuicStream.finish` (or another waiting call) can end with the peer-close error (`quic.connection_closed`, application error 0) rather than `TimedOut`. The lane's servicing control showed it; the cause inside OpenSSL was not investigated.
+
 
 ## Windows native build
 
