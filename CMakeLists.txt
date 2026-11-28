@@ -2416,9 +2416,20 @@ if(BUILD_TESTING AND NEURA_SDK)
         # The test files that run as entries of their own, stdlib-<area>-<file>:
         # without the JIT, one entry of the whole area ran for hours, alone at
         # the end of the slower targets' suites.
+        # The files chosen are the largest by step count in a Linux CI log
+        # (docs/ContinuousIntegration.md, "Test inventories").
         set(split_files)
         if(area STREQUAL "crypto-pqc")
             set(split_files slh-dsa-sign-fast-tests slh-dsa-sign-sha2-small-tests slh-dsa-sign-shake-small-tests)
+        endif()
+        if(area STREQUAL "crypto-asymmetric")
+            set(split_files rsa-tests ecdsa-tests hpke-p-tests hpke-x-tests)
+        endif()
+        if(area STREQUAL "crypto-advanced")
+            set(split_files oprf-suites-tests bulletproofs-wide-tests bulletproofs-aggregate-tests)
+        endif()
+        if(area STREQUAL "character")
+            set(split_files names-tests exhaustive-tests)
         endif()
         if(area STREQUAL "crypto-core")
             set(split_files lock-tests generic-lock-tests)
@@ -2691,14 +2702,18 @@ if(BUILD_TESTING)
     neura_scale_test_timeouts()
     # The longest tests start first under ctest --parallel, so they overlap
     # the many short ones instead of running alone at the end. The costs are
-    # their seconds on the x86_64 Linux CI runner (release trial 16).
+    # their seconds on the x86_64 Linux CI runner (release trial 16); a
+    # split area's parts share its cost by their step counts.
     set(neura_test_costs
         stdlib-crypto-pqc 300 stdlib-crypto-pqc-slh-dsa-sign-shake-small 400
         stdlib-crypto-pqc-slh-dsa-sign-sha2-small 300 stdlib-crypto-pqc-slh-dsa-sign-fast 200
         decompiler-behavior-trace-replay 290 decompiler-behavior-scalar-equivalence 112
-        stdlib-crypto-asymmetric 480 app-ui-reconcile 450 stdlib-character 390 backend-tier3 380
+        stdlib-crypto-asymmetric-rsa 150 stdlib-crypto-asymmetric-ecdsa 130 stdlib-crypto-asymmetric-hpke-p 110
+        stdlib-crypto-asymmetric 70 app-ui-reconcile 450 stdlib-character-names 230 stdlib-character-exhaustive 160
+        backend-tier3 380
         program-fuzz 370 lifecycle-update 360 decompiler-lift 350 stdlib-crypto-pki 330
-        expressions-equivalence 300 stdlib-crypto-advanced 290 lift-corpus 260 stdlib-crypto-token 250
+        expressions-equivalence 300 stdlib-crypto-advanced-oprf-suites 110 stdlib-crypto-advanced 90
+        lift-corpus 260 stdlib-crypto-token 250
         backend-placement 240 ir-optimization-behavior 220 lift-floats 175 backend-fleet 150
         stdlib-crypto-enclave 150)
     while(neura_test_costs)

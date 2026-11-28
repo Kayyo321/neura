@@ -103,7 +103,7 @@ jobs:
             exclude: "^server-sql-postgres$"
           - architecture: x86-64
             runner: macos-15-intel
-            exclude: "^(server-sql-postgres|stdlib-crypto-advanced|stdlib-crypto-asymmetric|stdlib-crypto-pqc(-.*)?)$"
+            exclude: "^(server-sql-postgres|stdlib-crypto-(advanced|asymmetric|pqc)(-.*)?)$"
     env:
       NEURA_LIBCLANG_REQUIRED: "1"
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -341,7 +341,7 @@ jobs:
         run: >
           ctest --test-dir build-${{ matrix.preset }} --parallel 6 --no-tests=error
           --output-on-failure --output-junit ctest-junit.xml
-          -E "^(stdlib-crypto-advanced|stdlib-crypto-asymmetric|stdlib-crypto-pqc(-.*)?)$"
+          -E "^(stdlib-crypto-(advanced|asymmetric|pqc)(-.*)?)$"
       - name: Require every registered test to have run
         if: ${{ !cancelled() }}
         run: python scripts/check-test-report.py build-${{ matrix.preset }}/ctest-junit.xml --minimum 321

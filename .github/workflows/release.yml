@@ -120,13 +120,13 @@ jobs:
           # The Intel runner runs the crypto suites five to six times slower than the arm one
           # (release trial 21), and its suite reaches the 360-minute job limit: the pure-Neura
           # suites stdlib-crypto-advanced, stdlib-crypto-asymmetric and stdlib-crypto-pqc with
-          # its parts (hours each without the JIT) run on the other three targets, including arm macOS with
+          # their parts (hours each without the JIT) run on the other three targets, including arm macOS with
           # the same compiler, library and interpreter without the JIT
           # (docs/ContinuousIntegration.md, "Tests that run on fewer targets").
           - triple: x86_64-apple-darwin
             runner: macos-15-intel
             minimum: 174
-            exclude: "^(server-sql-postgres|stdlib-crypto-advanced|stdlib-crypto-asymmetric|stdlib-crypto-pqc(-.*)?)$"
+            exclude: "^(server-sql-postgres|stdlib-crypto-(advanced|asymmetric|pqc)(-.*)?)$"
             timeout-scale: 12
           # Windows runs the interpreter. Tests for the deferred server
           # transports and PostgreSQL are not registered; the PE launcher's
@@ -136,7 +136,7 @@ jobs:
           - triple: x86_64-windows-msvc
             runner: windows-2022
             minimum: 321
-            exclude: "^(stdlib-crypto-advanced|stdlib-crypto-asymmetric|stdlib-crypto-pqc(-.*)?)$"
+            exclude: "^(stdlib-crypto-(advanced|asymmetric|pqc)(-.*)?)$"
             timeout-scale: 12
     env:
       NEURA_LIBCLANG_REQUIRED: "1"
