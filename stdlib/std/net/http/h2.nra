@@ -16,6 +16,7 @@ let.promote _ = import:Std.Core.Optional;
 let session = import:Std.Net.Http.Internal.H2Session;
 let socket = import:Std.Net.Internal.Socket;
 let.promote _ = import:Std.Net.Core.SocketAddr;
+let.promote _ = import:Std.Net.Socket.StreamSocket;
 let tcp = import:Std.Net.TcpStream;
 let tls_stream = import:Std.Net.Tls.TlsStream;
 let.promote _ = import:Std.Net.Transport;
@@ -1146,9 +1147,18 @@ export let H2 = module (
             }
         };
 
-        /// @brief Sends GOAWAY and closes the connection. Closing again does nothing.
+        /// @brief Sends GOAWAY, ends this end's writing side, reads and discards what the server still sends until it
+        /// closes too, for at most `connection_buffer` octets and one second, then closes the connection. So frames
+        /// left unread, such as a RST_STREAM after a complete answer, do not make this end's system reset the
+        /// connection under the server. Closing again does nothing.
         .NoDiscard
-        export let close = func -> Result<Unit> => connection.close();
+        export let close = func -> Result<Unit> {
+            return bytes.ok() unless not connection.closed;
+            connection.goaway();
+            last wire = connection.transport();
+            drain(wire, connection.limits.connection_buffer);
+            return wire.close();
+        };
 
         /// @brief "H2Client(SCHEME://AUTHORITY)".
         export let.override to_string = func -> string => "H2Client(" .. scheme .. "://" .. authority .. ")";
@@ -1703,6 +1713,59 @@ export let H2 = module (
     let closed_by_client = func(problem: error.Error) -> bool => match (problem) {
         error.Error.Custom(detail) => detail.code() == session.ClosedCode,
         _ => false,
+    };
+
+    /// @brief Half-closes `wire` when it is a `TcpTransport` or a `TlsStream`, then reads and discards until the peer
+    /// closes, `limit` octets were read, a read fails, or one second passed (each read waits at most one second when
+    /// the clock cannot be read).
+    let drain = func(wire: Transport<uint8[list], uint8[list]>, limit: int) {
+        if (wire is tcp_wire: TcpTransport) {
+            if (is_err(tcp_wire.stream.shutdown_write())) {
+                return;
+            }
+        } else if (wire is tls_wire: tls_stream.TlsStream) {
+            if (is_err(tls_wire.shutdown(Shutdown.Write))) {
+                return;
+            }
+        } else {
+            return;
+        }
+        last budget: int64 = 1000000000;
+        last started = system_clock.create().monotonic();
+        let octets = 0;
+        while (octets < limit) {
+            let left = budget;
+            match (started) {
+                Result.Ok(at) => {
+                    match (system_clock.create().monotonic()) {
+                        Result.Ok(now) => {
+                            left = budget - now.minus(at).to_nanos();
+                        },
+                        Result.Err(_) => {},
+                    }
+                },
+                Result.Err(_) => {},
+            }
+            if (left <= 0) {
+                return;
+            }
+            set_wait(wire, duration.of_nanos(left));
+            match (wire.receive()) {
+                Result.Ok(chunk) => {
+                    match (chunk) {
+                        Optional.Some(piece) => {
+                            octets += piece.length;
+                        },
+                        Optional.None => {
+                            return;
+                        },
+                    }
+                },
+                Result.Err(_) => {
+                    return;
+                },
+            }
+        }
     };
 
     /// @brief A nonnegative wait, or the trap of a negative one.

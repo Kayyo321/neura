@@ -576,11 +576,20 @@ export let H2Session = module (
         .NoDiscard
         export let close = func -> Result<Unit> {
             return bytes.ok() unless not closed;
+            goaway();
+            return wire.close();
+        };
+
+        /// @brief Sends GOAWAY with NO_ERROR and ends the session, leaving the transport open for its owner to drain
+        /// and close. Does nothing once the session is closed.
+        export let goaway = func {
+            if (closed) {
+                return;
+            }
             closed = true;
             last out: uint8[list] = new;
             append_frame(out, Goaway, 0, 0, goaway_payload(highest_peer, NoError));
             let _ = wire.send(out);
-            return wire.close();
         };
 
         /// @brief Ends the connection with GOAWAY `code` and returns the Custom error of the connection error.

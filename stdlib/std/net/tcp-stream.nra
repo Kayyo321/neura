@@ -44,6 +44,8 @@ export let TcpStream = module (
     let write_socket = func(socket: int64, data: uint8[list]) -> CountOutcome host("neura.net.write", 2);
     /// @brief Requests that the provider release the socket handle.
     let close_socket = func(socket: int64) -> DoneOutcome host("neura.net.close", 1);
+    /// @brief Half-closes or shuts down a connected stream (0 read, 1 write, 2 both).
+    let shutdown_socket = func(socket: int64, how: int) -> DoneOutcome host("neura.net.shutdown", 1);
 
     /// @brief Owns a connected TCP socket with an independently configured read timeout.
     .[Final, NoDiscard(reason: "a stream must be closed"), NotThreadSafe]
@@ -117,6 +119,17 @@ export let TcpStream = module (
                 }
             }
             return bytes.ok();
+        };
+
+        /// @brief Ends the writing side: the peer reads the end of the stream, and this end can still read. A closed
+        /// stream fails with Closed.
+        .[NoDiscard, Since("0.3.1")]
+        export let shutdown_write = func -> Result<Unit> {
+            return Result<Unit>.Err(bytes.closed("stream", handle.address)) unless open_now;
+            return match (shutdown_socket(handle.id, 1)) {
+                DoneOutcome.Ok => bytes.ok(),
+                DoneOutcome.Error(code) => Result<Unit>.Err(host_error.io(code, "stream shutdown failed", handle.address)),
+            };
         };
 
         /// @brief Releases the connection. Closing again does nothing and returns Ok; the stream is closed even

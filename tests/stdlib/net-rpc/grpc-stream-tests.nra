@@ -167,9 +167,8 @@ let GrpcStreamTests = module (
             last client = test.assert_ok<h2.H2Client>(client_task.join());
             last channel = grpc.channel_over(client, "proto", 65536);
             body(channel, client);
-            // A last unary call, which the server answers once the request ended, so that no frame of the earlier
-            // calls (such as a RST_STREAM NO_ERROR after a complete answer) is left unread when the client closes.
-            test.assert_ok<uint8[list]>(channel.unary(path("Ping"), strings.to_bytes("bye"), meta.empty(), none()));
+            // Frames of the calls may be left unread here, such as a RST_STREAM NO_ERROR after a complete answer:
+            // closing drains them, so the server sees a clean end and not a reset (RULINGS-19 answer 3).
             let _ = client.close();
             outcome = server_task.join();
         }
@@ -492,7 +491,7 @@ let GrpcStreamTests = module (
             outcome = server_task.join();
         }
         let _ = listener.close();
-        test.assert(strings.starts_with(outcome, "serve"));
+        test.assert_equal_string("served", outcome);
     };
 
     // RULINGS-19 answer 4: a connection idle past the server's idle timeout is ended by the server.
@@ -664,9 +663,7 @@ let GrpcStreamTests = module (
             outcome = server_task.join();
         }
         let _ = listener.close();
-        // The server's RST_STREAM NO_ERROR after the gzip answer may be unread when the client closes, so the
-        // server may see the connection reset; either way it served.
-        test.assert(strings.starts_with(outcome, "serve"));
+        test.assert_equal_string("served", outcome);
     };
 
     // Over an in-memory transport a ClientCall is whole-body: the first receive ends the requests.
