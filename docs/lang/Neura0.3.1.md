@@ -273,7 +273,7 @@ They must not be implemented as ordinary wrappers if doing so would weaken their
 
 # 2. Pointer Types
 
-## 2.1 Pointer<escape><T></escape>
+## 2.1 `Pointer<T>`
 
 ### Purpose
 
@@ -336,7 +336,7 @@ For reference-valued `T`, `read()` follows Neura's ordinary value semantics: it 
 
 ---
 
-## 2.2 ConstPointer<escape><T></escape>
+## 2.2 `ConstPointer<T>`
 
 ### Purpose
 
@@ -404,7 +404,7 @@ The library must not introduce an ordinary mutable object reference as a substit
 
 ---
 
-## 2.3 ListPointer<escape><T></escape>
+## 2.3 `ListPointer<T>`
 
 ### Purpose
 
@@ -511,7 +511,7 @@ None of them is a parallel item (E0602) or a `const` global that a parallel work
 
 ---
 
-## 2.4 UniquePointer<escape><T></escape>
+## 2.4 `UniquePointer<T>`
 
 ### Purpose
 
@@ -594,7 +594,7 @@ The library must not simulate exclusive ownership solely through runtime referen
 
 ---
 
-## 2.5 SharedPointer<escape><T></escape>
+## 2.5 `SharedPointer<T>`
 
 ### Purpose
 
@@ -687,7 +687,7 @@ When cross-task sharing is required, use an immutable target, `AtomicPointer<T>`
 
 ---
 
-## 2.6 WeakPointer<escape><T></escape>
+## 2.6 `WeakPointer<T>`
 
 ### Purpose
 
@@ -749,7 +749,7 @@ The result never contains an invalid or partially destroyed object.
 
 ---
 
-## 2.7 SoftPointer<escape><T></escape>
+## 2.7 `SoftPointer<T>`
 
 ### Purpose
 
@@ -826,7 +826,7 @@ Memory-pressure heuristics are runtime policy, not part of the language's determ
 
 ---
 
-## 2.8 AtomicPointer<escape><T></escape>
+## 2.8 `AtomicPointer<T>`
 
 ### Purpose
 
@@ -919,7 +919,7 @@ An optimization must not introduce observable data races or invalid reference st
 
 ---
 
-## 2.9 LockedPointer<escape><T></escape>
+## 2.9 `LockedPointer<T>`
 
 ### Purpose
 
