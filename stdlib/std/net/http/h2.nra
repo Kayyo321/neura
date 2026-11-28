@@ -1541,6 +1541,7 @@ export let H2 = module (
     export let serve_streams = func(transport: Transport<uint8[list], uint8[list]>,
         handler: func(H2ServerStream) -> Result<Unit>, settings: H2Settings) -> Result<Unit> {
         last connection = new session.Session(transport, true, limits_of(settings));
+        connection.hold_queued = true;
         connection.start()?;
         while (true) {
             match (opened_stream(connection)) {

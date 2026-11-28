@@ -432,6 +432,68 @@ let GrpcStreamTests = module (
         test.assert_equal<int>(4, code);
     };
 
+    // RULINGS-19 item 1: requests queued behind a live call must not fill the connection buffer and get the live
+    // call reset. Three requests open behind a client-streaming call and push 512 KiB each; then the live call
+    // sends its next message, which fits its window, and must still be answered.
+    let serve_with = func(connection: accepted.AcceptedConnection, settings: h2.H2Settings) -> string {
+        match (streams.adopt(connection)) {
+            result.Result.Ok(stream) => {
+                last served = make_server().serve_connection(new h2.TcpTransport(stream), settings);
+                let _ = stream.close();
+                return match (served) {
+                    result.Result.Ok(_) => "served",
+                    result.Result.Err(problem) => "serve failed: " + problem.to_string(),
+                };
+            },
+            result.Result.Err(problem) => {
+                return "adopt failed: " + problem.to_string();
+            },
+        }
+    };
+
+    export let test_queued_requests_leave_the_live_call_alone = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        // Four streams of 65,535-octet windows, a 1 MiB body limit and a 1 MiB connection buffer.
+        last settings = new h2.H2Settings(16384, 4, 65535, 1048576, 1048576);
+        let outcome = "";
+        scope {
+            last client_task = spawn connect(listener.local_port);
+            last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
+            last server_task = spawn serve_with(connection, settings);
+            last client = test.assert_ok<h2.H2Client>(client_task.join());
+            last channel = grpc.channel_over(client, "proto", 65536);
+            last live = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Sum"), meta.empty(), none()));
+            test.assert_ok<unit.Unit>(live.send(filled(1000, 1)));
+            last queued: h2.H2Stream[list] = new;
+            for (let i = 0; i < 3; i++) {
+                last fields: [string, string][list] = new;
+                fields.append([":method", "POST"]);
+                fields.append([":scheme", "http"]);
+                fields.append([":path", "/test.v1.Stream/Sum"]);
+                fields.append([":authority", client.authority]);
+                fields.append(["content-type", "application/grpc"]);
+                fields.append(["te", "trailers"]);
+                last stream = test.assert_ok<h2.H2Stream>(client.open_streaming(fields, false));
+                // A send past the window waits for WINDOW_UPDATE: bounded, so a server that grants none ends it.
+                stream.set_read_timeout(duration.of_millis(300));
+                let _ = stream.send(filled(524288, 2), false);
+                queued.append(stream);
+            }
+            test.assert_ok<unit.Unit>(live.send(filled(1000, 3)));
+            test.assert_ok<unit.Unit>(live.close_send());
+            last reply = live.receive();
+            for (let stream in queued) {
+                stream.cancel();
+            }
+            test.assert_equal_string("2 2000", strings.from_bytes_lossy(optional.expect<uint8[list]>(
+                test.assert_ok<optional.Optional<uint8[list]>>(reply), "the sum")));
+            let _ = client.close();
+            outcome = server_task.join();
+        }
+        let _ = listener.close();
+        test.assert(strings.starts_with(outcome, "serve"));
+    };
+
     // The longest grpc-timeout there is, on both ends: the client's own wait and the server's parse saturate at the
     // largest duration, and the call runs normally.
     export let test_largest_timeout = func() -> void {

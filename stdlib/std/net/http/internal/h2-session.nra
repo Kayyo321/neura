@@ -311,6 +311,10 @@ export let H2Session = module (
         export let peer_settings_received: bool = false;
         /// @brief Whether the peer allows extended CONNECT (SETTINGS_ENABLE_CONNECT_PROTOCOL, RFC 8441).
         export let peer_connect_protocol: bool = false;
+        /// @brief Whether a stream whose handler has not started keeps only its initial window (a server of
+        /// `serve_streams`): then the streams queued behind a running handler buffer at most a window each, which
+        /// `stream_window` × `max_streams` ≤ `connection_buffer` bounds, and never crowd out a live stream.
+        export let hold_queued: bool = false;
         /// @brief Whether the peer acknowledged this end's SETTINGS: until then a stream window this end lowered
         /// still allows the initial 65,535 octets (section 6.5.3).
         let settings_acked: bool = false;
@@ -925,7 +929,8 @@ export let H2Session = module (
                     }
                     // The window comes back as data arrives while the connection can still buffer, and otherwise as it
                     // is taken (take_data): so a client blocked in send_data keeps granting window.
-                    if (not stream.incremental && stream.receive_window * 2 <= (limits.stream_window as int64)
+                    if (not stream.incremental && not (hold_queued && not stream.handled)
+                        && stream.receive_window * 2 <= (limits.stream_window as int64)
                         && buffered < (limits.connection_buffer as int64) && stream.received < (stream.max_body as int64)) {
                         last increment = (limits.stream_window as int64) - stream.receive_window;
                         stream.receive_window += increment;
