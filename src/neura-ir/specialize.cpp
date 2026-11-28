@@ -1209,8 +1209,19 @@ private:
             node.symbol < program_.symbols.size() && program_.symbols[node.symbol].parameters.size() == 1 &&
             node.operands.size() == 1)
             require_fresh(node.operands.front(), body, pointer_class(program_, node.type.symbol));
+        if (node.op == IrOp::Loop) loops_.push_back(&node);
         for (const auto* region : {&node.operands, &node.body, &node.alternative})
             for (const auto& child : *region) visit(child, body);
+        if (node.op == IrOp::Loop) loops_.pop_back();
+    }
+
+    // Whether `local` is initialized somewhere inside `scope`.
+    static bool defines(const IrNode& scope, SymbolId local) {
+        if (scope.op == IrOp::Initialize && scope.symbol == local) return true;
+        for (const auto* region : {&scope.operands, &scope.body, &scope.alternative})
+            for (const auto& child : *region)
+                if (defines(child, local)) return true;
+        return false;
     }
 
     // The constructor of a new object does not store its receiver anywhere
@@ -1266,6 +1277,14 @@ private:
             const IrNode* initializer = nullptr;
             for (const auto& node : body.instructions) count(node, argument.symbol, definitions, loads, initializer);
             fresh = definitions == 1 && loads == 1 && initializer && fresh_value(*initializer, why);
+            // The construction runs once per iteration of the innermost loop
+            // around it, so its target must be defined in that loop too:
+            // otherwise each iteration would take the same object again.
+            if (fresh && !loops_.empty() && !defines(*loops_.back(), argument.symbol)) {
+                fresh = false;
+                why = "the pointer is made in every iteration of a loop, but '" +
+                      program_.symbols[argument.symbol].name + "' is defined outside it";
+            }
             if (!fresh && why.empty())
                 why = loads > 1 ? "'" + program_.symbols[argument.symbol].name + "' is used again elsewhere"
                                 : "'" + program_.symbols[argument.symbol].name +
@@ -1286,6 +1305,8 @@ private:
 
     const IrProgram& program_;
     std::optional<PurityAnalysis> purity_;
+    // The loops around the node being visited, innermost last.
+    std::vector<const IrNode*> loops_;
 };
 
 } // namespace
