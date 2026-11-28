@@ -718,11 +718,12 @@ export let H2 = module (
         /// clock it bounds each read, and the preface may take at most 16 reads.
         .Since("0.3.1")
         export last preface_timeout: duration.Duration;
-        /// @brief How long a server's connection may stay idle once the preface is done (5 minutes by default), on a
+        /// @brief How long a connection may stay idle once the preface is done (5 minutes by default), on a
         /// `TcpTransport` or a `TlsStream`: the time counts from when the connection last had no stream open and
         /// only while it has none, as grpc-go's MaxConnectionIdle, so PINGs and SETTINGS do not reset it, and a
-        /// stream that stays open is a long call, which `max_concurrent` bounds, not an idle connection. Past it the
-        /// server ends the connection with GOAWAY NO_ERROR. Without the clock it bounds each read made while no
+        /// stream that stays open is a long call, which `max_concurrent` bounds, not an idle connection. Past it a
+        /// server ends the connection with GOAWAY NO_ERROR, and a client's read fails with TimedOut; a client's
+        /// quiet stream, such as a WebSocket or a watch, is never ended by it. Without the clock it bounds each read made while no
         /// stream is open. Zero waits without limit, which only an explicit `with_timeouts` sets: it lets a silent
         /// peer hold the connection forever, so it suits only a peer that is trusted. A stream's own read timeout
         /// also bounds the reads made for it.
@@ -1217,7 +1218,7 @@ export let H2 = module (
     export let client_over = func(transport: Transport<uint8[list], uint8[list]>, authority: string, scheme: string,
         settings: H2Settings) -> Result<H2Client> {
         last opened = new session.Session(transport, false, limits_of(settings));
-        opened.guard = Optional<session.ReadGuard>.Some(new WaitGuard(transport, settings, false, false));
+        opened.guard = Optional<session.ReadGuard>.Some(new WaitGuard(transport, settings, false, true));
         opened.start()?;
         return Result<H2Client>.Ok(new H2Client(Seal.Value, opened, authority, scheme));
     };

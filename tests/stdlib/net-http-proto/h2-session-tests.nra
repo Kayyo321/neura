@@ -11,6 +11,7 @@ let.promote _ = import:Std.Core.Result;
 let strings = import:Std.Text.Strings;
 let streams = import:Std.Net.TcpStream;
 let test = import:Std.Test;
+let timers = import:Std.Concurrent.Timer;
 let durations = import:Std.Time.Duration;
 let errors = import:Std.Core.Error;
 let accepted = import:Std.Net.AcceptedConnection;
@@ -414,5 +415,165 @@ let H2SessionTests = module (
         }
         let _ = listener.close();
         test.assert_equal_string("served", outcome);
+    };
+
+    // RULINGS-20 item 2: on a client the idle timeout applies only while no stream is open. A WebSocket over h2c
+    // whose stream stays silent past the limit stays up; a connection with no stream still times out.
+    let pause_for = func(millis: int64) {
+        match (timers.after(durations.of_millis(millis))) {
+            Result.Ok(timer) => {
+                let _ = timer.wait();
+            },
+            Result.Err(_) => {},
+        }
+    };
+
+    // Allows extended CONNECT, answers the CONNECT with 200, stays silent 600 ms, then sends a text frame "hi".
+    let slow_websocket_server = func(listener: listeners.TcpListener) -> string {
+        match (listener.accept()) {
+            Result.Err(problem) => {
+                return "accept failed";
+            },
+            Result.Ok(stream) => {
+                stream.read_timeout = durations.of_seconds(3);
+                let _ = stream.write(frame_bytes(4, 0, 0, new([0, 8, 0, 0, 0, 1])));
+                last got: uint8[list] = new;
+                while (not has_frame(got, 1)) {
+                    match (stream.read(16384)) {
+                        Result.Ok(chunk) => {
+                            if (chunk.length == 0) {
+                                let _ = stream.close();
+                                return "eof early";
+                            }
+                            for (let b in chunk) {
+                                got.append(b);
+                            }
+                        },
+                        Result.Err(_) => {
+                            let _ = stream.close();
+                            return "timeout early";
+                        },
+                    }
+                }
+                let _ = stream.write(frame_bytes(1, 4, 1, new([136])));
+                pause_for(600);
+                let _ = stream.write(frame_bytes(0, 0, 1, new([129, 2, 'h', 'i'])));
+                while (true) {
+                    match (stream.read(16384)) {
+                        Result.Ok(chunk) => {
+                            if (chunk.length == 0) {
+                                let _ = stream.close();
+                                return "eof";
+                            }
+                        },
+                        Result.Err(_) => {
+                            let _ = stream.close();
+                            return "timeout";
+                        },
+                    }
+                }
+            },
+        }
+    };
+
+    let quiet_client = func(port: int) -> string {
+        last settings = new h2.H2Settings().with_timeouts(durations.of_seconds(10), durations.of_millis(200));
+        match (h2.connect_cleartext("127.0.0.1", port, durations.of_seconds(5), settings)) {
+            Result.Ok(client) => {
+                let outcome = "";
+                match (extended.connect_http2_on(client, "/chat", new, random.seeded(5), options())) {
+                    Result.Ok(socket) => {
+                        outcome = match (socket.receive()) {
+                            Result.Ok(found) => match (found) {
+                                Optional.Some(message) => message.to_string(),
+                                Optional.None => "ended",
+                            },
+                            Result.Err(problem) => "error " + problem.to_string(),
+                        };
+                    },
+                    Result.Err(problem) => {
+                        outcome = "connect failed " + problem.to_string();
+                    },
+                }
+                let _ = client.close();
+                return outcome;
+            },
+            Result.Err(problem) => {
+                return "connect failed " + problem.to_string();
+            },
+        }
+    };
+
+    export let test_client_idle_spares_an_open_stream = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let client_outcome = "";
+        let server_outcome = "";
+        scope {
+            last client = spawn quiet_client(listener.local_port);
+            server_outcome = slow_websocket_server(listener);
+            client_outcome = client.join();
+        }
+        let _ = listener.close();
+        test.assert(strings.contains(client_outcome, "hi"));
+        test.assert_equal_string("eof", server_outcome);
+    };
+
+    // A server that never sends anything: the client's wait for its SETTINGS has no stream open, so it times out.
+    let mute_server = func(listener: listeners.TcpListener) -> string {
+        match (listener.accept()) {
+            Result.Ok(stream) => {
+                stream.read_timeout = durations.of_seconds(3);
+                while (true) {
+                    match (stream.read(16384)) {
+                        Result.Ok(chunk) => {
+                            if (chunk.length == 0) {
+                                let _ = stream.close();
+                                return "eof";
+                            }
+                        },
+                        Result.Err(_) => {
+                            let _ = stream.close();
+                            return "timeout";
+                        },
+                    }
+                }
+            },
+            Result.Err(_) => {
+                return "accept failed";
+            },
+        }
+    };
+
+    let waiting_client = func(port: int) -> string {
+        last settings = new h2.H2Settings().with_timeouts(durations.of_seconds(10), durations.of_millis(200));
+        match (h2.connect_cleartext("127.0.0.1", port, durations.of_seconds(5), settings)) {
+            Result.Ok(client) => {
+                last waited = client.await_settings();
+                let _ = client.close();
+                return match (waited) {
+                    Result.Ok(_) => "settings",
+                    Result.Err(problem) => match (problem) {
+                        errors.Error.Io { kind, message: _, path: _ } => kind == errors.IoErrorKind.TimedOut
+                            ? "timed out" : "io",
+                        _ => "other",
+                    },
+                };
+            },
+            Result.Err(problem) => {
+                return "connect failed";
+            },
+        }
+    };
+
+    export let test_client_idle_ends_a_connection_without_streams = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let client_outcome = "";
+        scope {
+            last client = spawn waiting_client(listener.local_port);
+            let _ = mute_server(listener);
+            client_outcome = client.join();
+        }
+        let _ = listener.close();
+        test.assert_equal_string("timed out", client_outcome);
     };
 );
