@@ -37,8 +37,10 @@ let wait_for = func(tag: int) -> result.Result<int> {
 // Releases `tag` by closing the fake socket of that number.
 let release = func(tag: int) {
     match (open_fake(tag)) {
-        result.Result.Ok(stream) => { stream.close(); },
-        result.Result.Err(_) => { },
+        result.Result.Ok(stream) => {
+            stream.close();
+        },
+        result.Result.Err(_) => {},
     }
 };
 
@@ -102,9 +104,15 @@ let producer = func(tag: int, out: channels.Sender<int>) {
 
 let received = func(label: string, rx: channels.Receiver<int>) {
     match (rx.receive()) {
-        channels.Received.Value(value) => { console.print_line(label + " " + value.to_string()); },
-        channels.Received.Closed => { console.print_line(label + " closed"); },
-        channels.Received.Cancelled => { console.print_line(label + " cancelled"); },
+        channels.Received.Value(value) => {
+            console.print_line(label + " " + value.to_string());
+        },
+        channels.Received.Closed => {
+            console.print_line(label + " closed");
+        },
+        channels.Received.Cancelled => {
+            console.print_line(label + " cancelled");
+        },
     }
 };
 
@@ -138,13 +146,17 @@ let outcome_text = func(outcome: result.Result<int>) -> string {
 
 let with_connection_cases = func {
     console.print_line("ok body, close fails: " + outcome_text(net.with_connection<int>("fake", 66,
-        func(stream: net.TcpStream) -> result.Result<int> { return result.Result<int>.Ok(5); })));
+        func(stream: net.TcpStream) -> result.Result<int> {
+            return result.Result<int>.Ok(5);
+        })));
     console.print_line("err body, close fails: " + outcome_text(net.with_connection<int>("fake", 66,
         func(stream: net.TcpStream) -> result.Result<int> {
             return result.Result<int>.Err(errors.custom("test.failed", "the body failed"));
         })));
     console.print_line("ok body, close works: " + outcome_text(net.with_connection<int>("fake", 7,
-        func(stream: net.TcpStream) -> result.Result<int> { return result.Result<int>.Ok(6); })));
+        func(stream: net.TcpStream) -> result.Result<int> {
+            return result.Result<int>.Ok(6);
+        })));
     console.print_line("err body, close works: " + outcome_text(net.with_connection<int>("fake", 7,
         func(stream: net.TcpStream) -> result.Result<int> {
             return result.Result<int>.Err(errors.custom("test.failed", "the body failed"));
@@ -156,7 +168,7 @@ let with_connection_cases = func {
         })));
 };
 
-export let Main = module : program.Entry (
+export let Main = module:program.Entry (
     export let.override main = func(args: string[]) -> program.ExitCode {
         let which = args[0];
         if (which == "order") {
