@@ -96,12 +96,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # server-sql-postgres starts its servers in Docker, which the macOS
+          # runners lack; it is left out as in release.yml.
           - architecture: arm64
             runner: macos-15
-            exclude: "^$"
+            exclude: "^server-sql-postgres$"
           - architecture: x86-64
             runner: macos-15-intel
-            exclude: "^(stdlib-crypto-advanced|stdlib-crypto-asymmetric|stdlib-crypto-pqc(-.*)?)$"
+            exclude: "^(server-sql-postgres|stdlib-crypto-advanced|stdlib-crypto-asymmetric|stdlib-crypto-pqc(-.*)?)$"
     env:
       NEURA_LIBCLANG_REQUIRED: "1"
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -115,8 +117,26 @@ jobs:
 
       - name: Install the build dependencies
         run: |
-          brew install libffi pkgconf gnu-tar
+          brew install libffi pkgconf gnu-tar gnupg
           echo "PKG_CONFIG_PATH=$(brew --prefix libffi)/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      # The server components of the release archives (TLS, HTTP/2 and the
+      # PostgreSQL provider), as in tier1.yml's Linux job, so the macOS HTTPS,
+      # HTTP/2, TLS-material and PostgreSQL tests run in this job. Without
+      # them, macOS-only TLS and HTTP/2 failures reached no CI job
+      # (lanes/net-b RETURN-01, BF1 to BF3). The built libraries are cached
+      # under a key of the runner, the component lock and the script that
+      # builds them; release.yml rebuilds them from verified sources every time.
+      - name: Restore the server components
+        id: server-components
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/server-components
+          key: server-components-${{ runner.os }}-${{ runner.arch }}-${{ matrix.runner }}-${{ hashFiles('packaging/server-components.lock.toml', 'packaging/build-server-components.sh', 'packaging/server-component-keys/*.asc') }}
+
+      - name: Build the server components
+        if: ${{ steps.server-components.outputs.cache-hit != 'true' }}
+        run: sh packaging/build-server-components.sh --jobs "$(sysctl -n hw.ncpu)" "$HOME/server-components"
 
       - name: Describe the machine
         run: |
@@ -127,7 +147,15 @@ jobs:
           xcode-select --print-path
 
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNEURA_TEST_TIMEOUT_SCALE=12 -DNEURA_TEST_FRAME_HOOKS=ON
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNEURA_TEST_TIMEOUT_SCALE=12 -DNEURA_TEST_FRAME_HOOKS=ON
+          -DNEURA_ENABLE_SERVER_TLS=ON "-DOPENSSL_ROOT_DIR=$HOME/server-components/openssl"
+          "-DOPENSSL_INCLUDE_DIR=$HOME/server-components/openssl/include"
+          -DNEURA_ENABLE_SERVER_HTTP2=ON "-DNEURA_NGHTTP2_ROOT=$HOME/server-components/nghttp2"
+          -DNEURA_ENABLE_POSTGRES=ON "-DNEURA_LIBPQ_SOURCE=$HOME/server-components/postgresql"
+          "-DNEURA_LIBPQ_BUILD=$HOME/server-components/postgresql"
+          "-DNEURA_COMPONENT_LICENSES=$HOME/server-components/licenses"
+          "-DNEURA_SERVER_TEST_OPENSSL=$HOME/server-components/openssl/bin/openssl"
 
       # The configured CTest inventory, for the expected-inventory check
       # (docs/ContinuousIntegration.md, "Test inventories").
