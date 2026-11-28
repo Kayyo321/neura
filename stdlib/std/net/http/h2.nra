@@ -712,6 +712,17 @@ export let H2 = module (
         /// its stream: with REFUSED_STREAM on a server, before the handler runs, so the client may retry; with
         /// CANCEL on a client.
         export last connection_buffer: int;
+        /// @brief How long a server waits for each read of the client's preface and first SETTINGS (10 seconds by
+        /// default), so a client that sends nothing gives its connection up.
+        .Since("0.3.1")
+        export last preface_timeout: duration.Duration;
+        /// @brief How long a connection's reads wait once the preface is done (5 minutes by default), on a
+        /// `TcpTransport` or a `TlsStream`; a read that waits longer fails, and a server then ends the connection.
+        /// Zero waits without limit, which only an explicit `with_timeouts` sets: it lets a silent peer hold the
+        /// connection forever, so it suits only a peer that is trusted. A stream's own read timeout replaces it
+        /// while that stream waits.
+        .Since("0.3.1")
+        export last idle_timeout: duration.Duration;
 
         /// @brief The defaults.
         export let init = func {
@@ -720,6 +731,8 @@ export let H2 = module (
             stream_window = 65535;
             max_body = 1048576;
             connection_buffer = 8388608;
+            preface_timeout = duration.of_seconds(10);
+            idle_timeout = duration.of_minutes(5);
         }
         /// @brief Explicit values, with the connection buffer derived. A header-list limit outside 1 through
         /// `MaxHeaderListLimit`, streams below 1, a window outside 1 through 2^31-1 or a negative body limit traps
@@ -732,6 +745,8 @@ export let H2 = module (
             stream_window = window;
             max_body = body;
             connection_buffer = derived_buffer(body, window, streams);
+            preface_timeout = duration.of_seconds(10);
+            idle_timeout = duration.of_minutes(5);
         }
         /// @brief Explicit values, the connection buffer included; one outside 1 through `MaxConnectionBuffer`, or
         /// smaller than `body` or than `window` × `streams`, traps too.
@@ -742,12 +757,36 @@ export let H2 = module (
             stream_window = window;
             max_body = body;
             connection_buffer = buffer;
+            preface_timeout = duration.of_seconds(10);
+            idle_timeout = duration.of_minutes(5);
+        }
+        /// @brief Every value, the timeouts included. A preface timeout that is not positive, or a negative idle
+        /// timeout, traps with "invalid argument: h2 settings", as the other values do.
+        or func(list_limit: int, streams: int, window: int, body: int, buffer: int, preface: duration.Duration,
+            idle: duration.Duration) {
+            check_settings(list_limit, streams, window, body, buffer);
+            if (preface.is_zero() || preface.is_negative() || idle.is_negative()) {
+                trap_with_message("invalid argument: h2 settings");
+            }
+            header_list_limit = list_limit;
+            max_streams = streams;
+            stream_window = window;
+            max_body = body;
+            connection_buffer = buffer;
+            preface_timeout = preface;
+            idle_timeout = idle;
         };
+
+        /// @brief These settings with the preface and idle timeouts given; zero `idle` waits without limit.
+        .[NoDiscard, Since("0.3.1")]
+        export let with_timeouts = func(preface: duration.Duration, idle: duration.Duration) -> H2Settings =>
+            new H2Settings(header_list_limit, max_streams, stream_window, max_body, connection_buffer, preface, idle);
 
         /// @brief The fields by name.
         export let.override to_string = func -> string => "H2Settings{header_list_limit=" .. header_list_limit.to_string()
             .. ", max_streams=" .. max_streams.to_string() .. ", stream_window=" .. stream_window.to_string()
-            .. ", max_body=" .. max_body.to_string() .. ", connection_buffer=" .. connection_buffer.to_string() .. "}";
+            .. ", max_body=" .. max_body.to_string() .. ", connection_buffer=" .. connection_buffer.to_string()
+            .. ", preface_timeout=" .. preface_timeout.to_string() .. ", idle_timeout=" .. idle_timeout.to_string() .. "}";
     );
 
     let check_settings = func(list_limit: int, streams: int, window: int, body: int, buffer: int) {
@@ -1163,6 +1202,7 @@ export let H2 = module (
     .[NoDiscard, Since("0.3.1")]
     export let client_over = func(transport: Transport<uint8[list], uint8[list]>, authority: string, scheme: string,
         settings: H2Settings) -> Result<H2Client> {
+        set_wait(transport, settings.idle_timeout);
         last opened = new session.Session(transport, false, limits_of(settings));
         opened.start()?;
         return Result<H2Client>.Ok(new H2Client(Seal.Value, opened, authority, scheme));
@@ -1295,7 +1335,9 @@ export let H2 = module (
         handler: func(messages.HttpRequest<uint8[list]>) -> Result<messages.HttpResponse<uint8[list]>>,
         settings: H2Settings) -> Result<Unit> {
         last connection = new session.Session(transport, true, limits_of(settings));
-        connection.start()?;
+        if (not begin_serving(connection, transport, settings)?) {
+            return bytes.ok();
+        }
         while (true) {
             match (ready_stream(connection)) {
                 Optional.Some(stream) => {
@@ -1308,6 +1350,37 @@ export let H2 = module (
                     }
                 },
             }
+        }
+    };
+
+    /// @brief Reads the client's preface and first SETTINGS, each read waiting at most `settings.preface_timeout`,
+    /// then sets the idle timeout for the reads after; false when the client closed first.
+    let begin_serving = func(connection: session.Session, transport: Transport<uint8[list], uint8[list]>,
+        settings: H2Settings) -> Result<bool> {
+        set_wait(transport, settings.preface_timeout);
+        match (connection.start()) {
+            Result.Ok(_) => {},
+            Result.Err(problem) => {
+                return Result<bool>.Err(connection.end_after(problem));
+            },
+        }
+        while (not connection.peer_settings_received) {
+            if (not pump_or_end(connection)?) {
+                return Result<bool>.Ok(false);
+            }
+        }
+        set_wait(transport, settings.idle_timeout);
+        return Result<bool>.Ok(true);
+    };
+
+    /// @brief Sets the read timeout of a `TcpTransport` or a `TlsStream` to `timeout`, zero waiting without limit;
+    /// other transports keep their own.
+    let set_wait = func(transport: Transport<uint8[list], uint8[list]>, timeout: duration.Duration) {
+        if (transport is tcp_wire: TcpTransport) {
+            tcp_wire.stream.read_timeout = timeout;
+        } else if (transport is tls_wire: tls_stream.TlsStream) {
+            // Zero means 30 seconds to a TLS stream; the largest timeout is no limit to the provider.
+            tls_wire.set_read_timeout(timeout.is_zero() ? duration.of_nanos(9223372036854775807) : timeout);
         }
     };
 
@@ -1547,7 +1620,9 @@ export let H2 = module (
         handler: func(H2ServerStream) -> Result<Unit>, settings: H2Settings) -> Result<Unit> {
         last connection = new session.Session(transport, true, limits_of(settings));
         connection.hold_queued = true;
-        connection.start()?;
+        if (not begin_serving(connection, transport, settings)?) {
+            return bytes.ok();
+        }
         while (true) {
             match (opened_stream(connection)) {
                 Optional.Some(stream) => {

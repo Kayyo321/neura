@@ -494,6 +494,27 @@ let GrpcStreamTests = module (
         test.assert(strings.starts_with(outcome, "serve"));
     };
 
+    // RULINGS-19 answer 4: a connection idle past the server's idle timeout is ended by the server.
+    export let test_idle_timeout = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        last settings = server_settings().with_timeouts(duration.of_seconds(10), duration.of_millis(300));
+        let outcome = "";
+        scope {
+            last client_task = spawn connect(listener.local_port);
+            last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
+            last server_task = spawn serve_with(connection, settings);
+            last client = test.assert_ok<h2.H2Client>(client_task.join());
+            last channel = grpc.channel_over(client, "proto", 65536);
+            test.assert_ok<uint8[list]>(channel.unary(path("Ping"), strings.to_bytes("one"), meta.empty(), none()));
+            pause(700);
+            test.assert_err<uint8[list]>(channel.unary(path("Ping"), strings.to_bytes("two"), meta.empty(), within(2000)));
+            let _ = client.close();
+            outcome = server_task.join();
+        }
+        let _ = listener.close();
+        test.assert(strings.contains(outcome, "TimedOut"));
+    };
+
     // The longest grpc-timeout there is, on both ends: the client's own wait and the server's parse saturate at the
     // largest duration, and the call runs normally.
     export let test_largest_timeout = func() -> void {

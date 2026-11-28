@@ -236,6 +236,64 @@ let GrpcH2Tests = module (
         test.assert(strings.starts_with(outcome, "HOLD;HOLD;WAIT after "));
     };
 
+    // RULINGS-19 item 3: a client that never sends its preface gives its connection up after the preface timeout,
+    // so with one connection served at a time the next client is still served.
+    let silent = func(port: int, ready: channels.Sender<int>, done: channels.Receiver<bool>) -> string {
+        match (streams.connect("127.0.0.1", port, duration.of_seconds(5))) {
+            result.Result.Ok(stream) => {
+                let _ = ready.send(1);
+                let _ = done.receive();
+                let _ = stream.close();
+                return "closed";
+            },
+            result.Result.Err(problem) => {
+                let _ = ready.send(1);
+                return "connect failed " + problem.to_string();
+            },
+        }
+    };
+
+    let after_silent = func(port: int, ready: channels.Receiver<int>, done: channels.Sender<bool>) -> string {
+        let _ = ready.receive();
+        let outcome = "";
+        match (grpc.connect("127.0.0.1:" + port.to_string(), grpc.Protocol.Http2, false, "proto")) {
+            result.Result.Ok(channel) => {
+                match (channel.unary(echo_path(), strings.to_bytes("next"), meta.empty(),
+                    optional.Optional<duration.Duration>.Some(duration.of_seconds(3)))) {
+                    result.Result.Ok(reply) => {
+                        outcome = strings.from_bytes_lossy(reply);
+                    },
+                    result.Result.Err(problem) => {
+                        outcome = "error " + problem.to_string();
+                    },
+                }
+                let _ = channel.close();
+            },
+            result.Result.Err(problem) => {
+                outcome = "connect failed " + problem.to_string();
+            },
+        }
+        let _ = done.send(true);
+        return outcome;
+    };
+
+    export let test_preface_timeout = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        last connection_settings = new h2.H2Settings().with_timeouts(duration.of_millis(200), duration.of_minutes(5));
+        let [ready_out, ready_in, ready_closer] = channels.open<int>(1);
+        let [done_out, done_in, done_closer] = channels.open<bool>(1);
+        let outcome = "";
+        scope {
+            last quiet = spawn silent(listener.local_port, ready_out, done_in);
+            last caller = spawn after_silent(listener.local_port, ready_in, done_out);
+            test.assert_ok<unit.Unit>(grpc.serve_on(listener, make_echo_server,
+                new grpc.ServeSettings(connection_settings, 1), 2));
+            outcome = caller.join() + ";" + quiet.join();
+        }
+        let _ = listener.close();
+        test.assert_equal_string("NEXT;closed", outcome);
+    };
+
     export let test_http3_is_unsupported = func() -> void {
         last connected = test.assert_err<grpc.GrpcChannel>(grpc.connect("127.0.0.1:1", grpc.Protocol.Http3, true, "proto"));
         test.assert(match (connected) {
