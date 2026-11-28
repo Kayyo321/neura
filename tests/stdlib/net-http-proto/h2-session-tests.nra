@@ -353,15 +353,19 @@ let H2SessionTests = module (
     };
 
     export let test_connect_http2_parses_bracketed_ipv6 = func() -> void {
-        // "[::1]" is host ::1 on port 80, so the failure is the connection's, not a parse error.
+        // "[::1]" is host ::1 on port 80, so the failure is the connection's, not a parse error. Which connection
+        // error it is depends on the system (an Io error on macOS and Linux, another error on Windows), so the test
+        // asserts only that it is not the authority's parse failure.
         match (extended.connect_http2(false, "[::1]", "/chat", new, random.seeded(5), options())) {
             Result.Ok(_) => {
                 test.fail("something answered HTTP/2 extended CONNECT on [::1]:80");
             },
             Result.Err(problem) => {
                 test.assert(match (problem) {
-                    errors.Error.Io { kind: _, message: _, path: _ } => true,
-                    _ => false,
+                    errors.Error.Custom(detail) => detail.code() != "h2.authority"
+                        && not strings.contains(detail.message(), "bracket")
+                        && not strings.contains(detail.message(), "an invalid port"),
+                    _ => true,
                 });
             },
         }
