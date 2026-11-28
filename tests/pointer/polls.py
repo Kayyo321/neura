@@ -181,7 +181,8 @@ class Walk:
         if POLLED.match(node.head) and kind != "loop":
             self.polls.append(position)
         inner = earliest(control, reads) if kind in ("branch", "select_value") else control
-        for section in ("body", "alternative"):
+        # The listing names a branch's second arm "else".
+        for section in ("body", "else"):
             for child in node.section(section):
                 self.visit(child, inner)
         if kind == "loop" and POLLED.match(node.head):
