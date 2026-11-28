@@ -46,7 +46,7 @@ endfunction()
 # (empty: standard error must be empty). Extra arguments are run options.
 set(fixtures fan-out values detached child-trap child-exit task-limit
     channel-order backpressure select-rotation cancellation tasks-helpers worker-group
-    collect-parked queued-limit deadlock deadline spawn-sites)
+    collect-parked queued-limit deadlock deadline spawn-sites select-timer-default)
 set(status_fan-out 0)
 set(status_values 0)
 set(status_detached 0)
@@ -55,7 +55,7 @@ set(stderr_child-trap "child-trap.nvr: trap: source arithmetic failure \\(trap r
 set(status_child-exit 7)
 set(status_task-limit 0)
 foreach(phase2 IN ITEMS channel-order backpressure select-rotation cancellation tasks-helpers worker-group
-        collect-parked queued-limit deadline spawn-sites)
+        collect-parked queued-limit deadline spawn-sites select-timer-default)
     set(status_${phase2} 0)
 endforeach()
 # A deadlock ends the run with status 134 (Abort), the diagnostic, the wait chain, and a task dump (10.5).
@@ -63,6 +63,8 @@ set(status_deadlock 134)
 set(stderr_deadlock "^[^\n]*deadlock.nvr: trap: deadlock: all tasks are parked\nwait chain: task 0 \\(parked: join of task 1\\) -> task 1 \\(parked: receive on channel 1 \\(0 of 0 queued, 0 senders waiting\\)\\)\ntask 0  root  parked: join of task 1\n")
 # Timers and deadlines read the monotonic clock; the output never contains a duration.
 set(options_deadline --allow-clock)
+# Virtual time makes the ticks before a select's timer arm fires exact.
+set(options_select-timer-default --allow-clock --virtual-time)
 
 file(GLOB found "${programs}/*.nra")
 list(LENGTH found found_count)
@@ -570,6 +572,25 @@ foreach(quantum IN ITEMS 1 1024)
     neura(busy run --max-steps 2000000000 --task-quantum ${quantum} busy-deadline.nvr)
     if(NOT busy_status STREQUAL "0" OR NOT busy_stdout STREQUAL "busy task stopped: true\n" OR NOT busy_stderr STREQUAL "")
         message(FATAL_ERROR "busy-deadline, quantum ${quantum}: status ${busy_status}\n${busy_stdout}\n${busy_stderr}")
+    endif()
+endforeach()
+
+# A select that keeps taking `_` arms its timer arm, so the arm fires although
+# the task never parks (Concurrency.md section 6). The program spawns, so its
+# loop has polls. A recorded run replays to the same output.
+foreach(quantum IN ITEMS 1 1024)
+    must("busy-select-timer" build "${SOURCE_DIR}/tests/concurrency/busy-select-timer.nra" -o busy-select-timer.nvr)
+    neura(selecting run --allow-clock --task-quantum ${quantum} --record busy-select-${quantum}.trace
+          busy-select-timer.nvr)
+    if(NOT selecting_status STREQUAL "0" OR NOT selecting_stdout STREQUAL "timer arm fired: true\n" OR
+       NOT selecting_stderr STREQUAL "")
+        message(FATAL_ERROR "busy-select-timer, quantum ${quantum}: status ${selecting_status}\n${selecting_stdout}\n"
+                            "${selecting_stderr}")
+    endif()
+    neura(replayed run --deny-all --replay busy-select-${quantum}.trace busy-select-timer.nvr)
+    if(NOT replayed_status STREQUAL "0" OR NOT replayed_stdout STREQUAL selecting_stdout)
+        message(FATAL_ERROR "busy-select-timer, quantum ${quantum}: the replay differs (status ${replayed_status})\n"
+                            "${replayed_stdout}\n${replayed_stderr}")
     endif()
 endforeach()
 

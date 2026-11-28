@@ -3296,8 +3296,15 @@ private:
             }
             if (!committed && (exit.target & 1U) != 0) {
                 // Nothing was ready and the select has a default arm, whose
-                // index follows the listed ones.
+                // index follows the listed ones. Its timer arms are armed as
+                // parking would arm them, once each (arm_timer does nothing
+                // for an armed or fired timer): the deadline is then
+                // outstanding, a later poll can read the clock, and the arm
+                // becomes ready in a select that keeps taking `_`.
                 committed = {count, Outcome::Done};
+                for (const auto& arm : arms) {
+                    if (arm.kind == nvr::SelectArm::Timer) arm_timer(arm.handle, timer(arm.handle));
+                }
             }
             if (!committed && cancelled(task.context)) {
                 for (std::size_t offset = 0; offset < count && !committed; ++offset) {
