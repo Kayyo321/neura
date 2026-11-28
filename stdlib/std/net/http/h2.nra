@@ -705,8 +705,10 @@ export let H2 = module (
         /// @brief The largest request body a server buffers per stream (1 MiB); past it the stream is reset.
         export last max_body: int;
         /// @brief The most body octets a connection buffers and has not handed on, over all its streams: 4 MiB by
-        /// default, four times `max_body` (at least 65,535) in the four-value form, at most `MaxConnectionBuffer`.
-        /// DATA that would pass it resets its stream with REFUSED_STREAM, which the client may retry.
+        /// default, four times `max_body` (at least 65,535) in the four-value form, at most `MaxConnectionBuffer`,
+        /// and never less than `max_body`, so that one whole request always fits. DATA that would pass it resets
+        /// its stream: with REFUSED_STREAM on a server, before the handler runs, so the client may retry; with
+        /// CANCEL on a client.
         export last connection_buffer: int;
 
         /// @brief The defaults.
@@ -719,17 +721,17 @@ export let H2 = module (
         }
         /// @brief Explicit values, with the connection buffer derived from `body`. A header-list limit outside 1
         /// through `MaxHeaderListLimit`, streams below 1, a window outside 1 through 2^31-1 or a negative body
-        /// limit traps with "invalid argument: h2 settings".
+        /// limit traps with "invalid argument: h2 settings", as does a body limit above `MaxConnectionBuffer`.
         or func(list_limit: int, streams: int, window: int, body: int) {
-            check_settings(list_limit, streams, window, body, 1);
+            check_settings(list_limit, streams, window, body, derived_buffer(body));
             header_list_limit = list_limit;
             max_streams = streams;
             stream_window = window;
             max_body = body;
             connection_buffer = derived_buffer(body);
         }
-        /// @brief Explicit values, the connection buffer included; one outside 1 through `MaxConnectionBuffer`
-        /// traps too.
+        /// @brief Explicit values, the connection buffer included; one outside 1 through `MaxConnectionBuffer`, or
+        /// smaller than `body`, traps too.
         or func(list_limit: int, streams: int, window: int, body: int, buffer: int) {
             check_settings(list_limit, streams, window, body, buffer);
             header_list_limit = list_limit;
@@ -747,7 +749,7 @@ export let H2 = module (
 
     let check_settings = func(list_limit: int, streams: int, window: int, body: int, buffer: int) {
         if (list_limit < 1 || list_limit > session.HardHeaderListLimit || streams < 1 || window < 1 || body < 0
-            || buffer < 1 || buffer > session.MaxConnectionBuffer) {
+            || buffer < 1 || buffer > session.MaxConnectionBuffer || buffer < body) {
             trap_with_message("invalid argument: h2 settings");
         }
     };
@@ -895,10 +897,18 @@ export let H2 = module (
         /// @brief The stream.
         export last stream: H2Stream;
         let ended_here: bool = false;
+        /// @brief The connection to close with the stream, when the stream is all it carries.
+        last owner: Optional<H2Client>;
 
         /// @brief Wraps `opened`.
         export let init = func(opened: H2Stream) {
             stream = opened;
+            owner = Optional<H2Client>.None;
+        }
+        /// @brief Wraps `opened`, the only stream of `connection`, which `close` closes too.
+        or func(opened: H2Stream, connection: H2Client) {
+            stream = opened;
+            owner = Optional<H2Client>.Some(connection);
         };
 
         /// @brief The next received DATA, or `None` once the peer ended the stream; fields and trailers are skipped.
@@ -919,11 +929,24 @@ export let H2 = module (
         /// @brief Sends `data` as DATA.
         export let send = func(data: uint8[list]) -> Result<Unit> => stream.send(data, false);
 
-        /// @brief Ends this end's side with an empty END_STREAM. Closing again does nothing.
+        /// @brief Ends this end's side with an empty END_STREAM, and closes the connection when the transport owns
+        /// it. Closing again does nothing.
         export let close = func -> Result<Unit> {
             return bytes.ok() unless not ended_here;
             ended_here = true;
-            return stream.send(new, true);
+            last ended = stream.send(new, true);
+            match (owner) {
+                Optional.Some(connection) => {
+                    last closed = connection.close();
+                    return match (ended) {
+                        Result.Ok(_) => closed,
+                        Result.Err(_) => ended,
+                    };
+                },
+                Optional.None => {
+                    return ended;
+                },
+            }
         };
 
         /// @brief "H2StreamTransport(STREAM)".

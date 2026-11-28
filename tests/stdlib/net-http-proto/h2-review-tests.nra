@@ -377,26 +377,27 @@ let H2ReviewTests = module (
     };
 
     // Fix 6: a client stream's window is refilled as its data is read, not as it arrives.
+    // At the connection buffer, a stream's window comes back only as its data is taken.
     export let test_windows_refill_as_data_is_read = func() -> void {
         last first: uint8[list] = new;
         frame(first, 4, 0, 0, new);
         frame(first, 1, 4, 1, new([136]));
-        for (let i = 0; i < 3; i++) {
-            frame(first, 0, 0, 1, zeros(16384));
-        }
+        frame(first, 0, 0, 1, zeros(16384));
+        frame(first, 0, 0, 1, zeros(16384));
         frame(first, 1, 5, 3, new([136]));
         last peer = new Scripted(one(first), false);
-        last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
+        last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https",
+            new h2.H2Settings(16384, 100, 65535, 32768, 32768)));
         last stream = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 1000000));
         last other = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 1000));
-        // Reading stream 3 processes stream 1's frames, whose data nobody takes yet.
+        // Reading stream 3 processes stream 1's frames: the connection then buffers 32,768 octets, its limit.
         test.assert_equal_string("", drain(other));
         test.assert_equal<int>(0, count(peer.sent, 8, 1));
         test.assert_equal_string("", drain_fields_only(stream));
         test.assert_equal<int>(1, count(peer.sent, 8, 1));
     };
 
-    // Reads `stream`'s fields and its first piece of data, which must be 49,152 octets; "" when it is.
+    // Reads `stream`'s fields and its first piece of data, which must be 32,768 octets; "" when it is.
     let drain_fields_only = func(stream: h2.H2Stream) -> string {
         match (test.assert_ok<h2.StreamEvent>(stream.next())) {
             h2.StreamEvent.Fields(_) => {},
@@ -405,7 +406,7 @@ let H2ReviewTests = module (
             },
         }
         return match (test.assert_ok<h2.StreamEvent>(stream.next())) {
-            h2.StreamEvent.Data(piece) => piece.length == 49152 ? "" : "data of " .. piece.length.to_string(),
+            h2.StreamEvent.Data(piece) => piece.length == 32768 ? "" : "data of " .. piece.length.to_string(),
             _ => "no data",
         };
     };
@@ -417,8 +418,8 @@ let H2ReviewTests = module (
         frame(script, 1, 4, 3, request_block());
         frame(script, 0, 0, 3, zeros(16000));
         last peer = new Scripted(one(script), false);
-        // Body limit 1 MiB, but 20,000 buffered octets per connection.
-        test.assert_equal_string("ok", serve(peer, new h2.H2Settings(16384, 100, 65535, 1048576, 20000)));
+        // A body limit of 20,000, and 20,000 buffered octets per connection.
+        test.assert_equal_string("ok", serve(peer, new h2.H2Settings(16384, 100, 65535, 20000, 20000)));
         test.assert_equal<int>(-1, code(peer.sent, 3, 1));
         test.assert_equal<int>(7, code(peer.sent, 3, 3));
     };
@@ -578,5 +579,237 @@ let H2ReviewTests = module (
             new ws.WebSocketOptions(65536, 65536, 65536)));
         test.assert_equal_string("ws.handshake", code_name(refused));
         test.assert_equal<int>(0, count(refusing.sent, 1, 1));
+    };
+
+    // RULINGS-15 item 1: WINDOW_UPDATEs that unblock this end's DATA are progress, not a flood.
+    let big_handler = func(request: messages.HttpRequest<uint8[list]>)
+        -> Result<messages.HttpResponse<uint8[list]>> => Result<messages.HttpResponse<uint8[list]>>.Ok(
+        new messages.HttpResponse<uint8[list]>(200, new headers.Headers(), zeros(33600), messages.Version.Http2));
+
+    export let test_window_updates_that_unblock_a_download = func() -> void {
+        last script = strings.to_bytes(h2.Preface);
+        // A client window of 16 octets per stream, refilled 2,100 times: a 33,600-octet response.
+        frame(script, 4, 0, 0, new([0, 4, 0, 0, 0, 16]));
+        frame(script, 1, 5, 1, request_block());
+        for (let i = 0; i < 2100; i++) {
+            frame(script, 8, 0, 1, new([0, 0, 0, 16]));
+        }
+        last peer = new Scripted(one(script), false);
+        last outcome = match (h2.serve_connection(peer, big_handler, new h2.H2Settings())) {
+            Result.Ok(_) => "ok",
+            Result.Err(problem) => code_name(problem),
+        };
+        test.assert_equal_string("ok", outcome);
+        let sent = 0;
+        for (let f in frames_of(peer.sent)) {
+            let [kind, _, id, length, _] = f;
+            if (kind == 0 && id == 1) {
+                sent += length;
+            }
+        }
+        test.assert_equal<int>(33600, sent);
+    };
+
+    export let test_window_updates_that_unblock_an_upload = func() -> void {
+        last first: uint8[list] = new;
+        frame(first, 4, 0, 0, new([0, 4, 0, 0, 0, 16]));
+        last second: uint8[list] = new;
+        for (let i = 0; i < 2100; i++) {
+            frame(second, 8, 0, 1, new([0, 0, 0, 16]));
+        }
+        frame(second, 1, 5, 1, new([136]));
+        last parts: uint8[list][list] = new;
+        parts.append(first);
+        parts.append(second);
+        last peer = new Scripted(parts, false);
+        last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
+        test.assert_ok<Unit>(client.await_settings());
+        last upload = new messages.HttpRequest<uint8[list]>(methods.HttpMethod.Post, "/", new headers.Headers(),
+            zeros(33600), messages.Version.Http2);
+        test.assert_equal<int>(200, test.assert_ok<messages.HttpResponse<uint8[list]>>(client.exchange(upload, 100)).status);
+        test.assert_equal<int>(-1, code(peer.sent, 7, 0));
+    };
+
+    // While this end waits for the connection window, stream WINDOW_UPDATEs that let nothing out yet are still
+    // progress on the stream it waits on.
+    export let test_window_updates_while_waiting_on_the_connection = func() -> void {
+        last first: uint8[list] = new;
+        frame(first, 4, 0, 0, new);
+        last second: uint8[list] = new;
+        for (let i = 0; i < 1500; i++) {
+            frame(second, 8, 0, 1, new([0, 0, 0, 1]));
+        }
+        frame(second, 8, 0, 0, new([0, 1, 134, 160]));
+        frame(second, 1, 5, 1, new([136]));
+        last parts: uint8[list][list] = new;
+        parts.append(first);
+        parts.append(second);
+        last peer = new Scripted(parts, false);
+        last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
+        test.assert_ok<Unit>(client.await_settings());
+        // 65,535 octets use both windows up; the rest waits for the connection's.
+        last upload = new messages.HttpRequest<uint8[list]>(methods.HttpMethod.Post, "/", new headers.Headers(),
+            zeros(66000), messages.Version.Http2);
+        test.assert_equal<int>(200, test.assert_ok<messages.HttpResponse<uint8[list]>>(client.exchange(upload, 100)).status);
+        test.assert_equal<int>(-1, code(peer.sent, 7, 0));
+    };
+
+    // Item 2: late DATA within the window outstanding at the reset is not a flood.
+    export let test_late_small_frames_after_a_cancel = func() -> void {
+        last first: uint8[list] = new;
+        frame(first, 4, 0, 0, new);
+        frame(first, 1, 4, 1, new([136]));
+        last second: uint8[list] = new;
+        for (let i = 0; i < 2000; i++) {
+            frame(second, 0, 0, 1, new([7]));
+        }
+        frame(second, 1, 5, 3, new([136]));
+        last parts: uint8[list][list] = new;
+        parts.append(first);
+        parts.append(second);
+        last peer = new Scripted(parts, false);
+        last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
+        last one_stream = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 1000000));
+        last three = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 1000));
+        match (test.assert_ok<h2.StreamEvent>(one_stream.next())) {
+            h2.StreamEvent.Fields(_) => {},
+            _ => {},
+        }
+        one_stream.cancel();
+        test.assert_equal_string("", drain(three));
+        test.assert_equal<int>(-1, code(peer.sent, 7, 0));
+    };
+
+    // Item 3: a client blocked in send_data keeps granting window while it can buffer, so an echoing server
+    // does not deadlock it.
+    .[Final, NotThreadSafe]
+    let Gated = class implements Transport<uint8[list], uint8[list]> (
+        let chunks: uint8[list][list] = new;
+        let next: int = 0;
+        export let sent: uint8[list] = new;
+
+        // The second chunk arrives only once a WINDOW_UPDATE for stream 1 was sent; until then, the end.
+        export let init = func(parts: uint8[list][list]) {
+            chunks = parts;
+        };
+
+        export let receive = func -> Result<Optional<uint8[list]>> {
+            if (next >= chunks.length || (next == 1 && count(sent, 8, 1) == 0)) {
+                return Result<Optional<uint8[list]>>.Ok(Optional<uint8[list]>.None);
+            }
+            next++;
+            return Result<Optional<uint8[list]>>.Ok(Optional<uint8[list]>.Some(chunks[next - 1]));
+        };
+
+        export let send = func(data: uint8[list]) -> Result<Unit> {
+            for (let b in data) {
+                sent.append(b);
+            }
+            return Result<Unit>.Ok(Unit.Value);
+        };
+
+        export let close = func -> Result<Unit> => Result<Unit>.Ok(Unit.Value);
+    );
+
+    export let test_an_echoing_server_does_not_deadlock_an_upload = func() -> void {
+        last first: uint8[list] = new;
+        frame(first, 4, 0, 0, new);
+        frame(first, 1, 4, 1, new([136]));
+        // The echo fills the client's 65,535-octet stream window.
+        frame(first, 0, 0, 1, zeros(16384));
+        frame(first, 0, 0, 1, zeros(16384));
+        frame(first, 0, 0, 1, zeros(16384));
+        frame(first, 0, 0, 1, zeros(16383));
+        last second: uint8[list] = new;
+        frame(second, 8, 0, 1, new([0, 3, 13, 64]));
+        frame(second, 8, 0, 0, new([0, 3, 13, 64]));
+        frame(second, 0, 1, 1, new);
+        last parts: uint8[list][list] = new;
+        parts.append(first);
+        parts.append(second);
+        last peer = new Gated(parts);
+        last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
+        last stream = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("POST"), false, 1000000));
+        test.assert_ok<Unit>(stream.send(zeros(200000), true));
+        test.assert_equal<int>(65535, drain(stream).byte_length);
+    };
+
+    export let test_client_streams_over_the_cap_are_cancelled = func() -> void {
+        last first: uint8[list] = new;
+        frame(first, 4, 0, 0, new);
+        frame(first, 1, 4, 1, new([136]));
+        frame(first, 1, 4, 3, new([136]));
+        frame(first, 0, 0, 3, zeros(16000));
+        frame(first, 0, 0, 1, zeros(16000));
+        last peer = new Scripted(one(first), false);
+        last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https",
+            new h2.H2Settings(16384, 100, 65535, 10000, 20000)));
+        last one_stream = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 100000));
+        last three = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 100000));
+        test.assert(drain(one_stream).starts_with("error"));
+        test.assert_equal<int>(8, code(peer.sent, 3, 1));
+        test.assert_equal<int>(-1, code(peer.sent, 3, 3));
+    };
+
+    export let test_unread_client_streams_under_the_cap = func() -> void {
+        last first: uint8[list] = new;
+        frame(first, 4, 0, 0, new);
+        for (let i = 0; i < 100; i++) {
+            frame(first, 1, 4, 2 * i + 1, new([136]));
+            frame(first, 0, 0, 2 * i + 1, zeros(15000));
+            frame(first, 0, 1, 2 * i + 1, zeros(15000));
+        }
+        last peer = new Scripted(one(first), false);
+        last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
+        last opened: h2.H2Stream[list] = new;
+        for (let i = 0; i < 100; i++) {
+            opened.append(test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("GET"), true, 100000)));
+        }
+        // Reading the last stream processes every other stream's frames first; none is reset.
+        test.assert_equal<int>(30000, drain(opened[99]).byte_length);
+        for (let i = 0; i < 100; i++) {
+            test.assert_equal<int>(-1, code(peer.sent, 3, 2 * i + 1));
+        }
+        test.assert_equal<int>(30000, drain(opened[0]).byte_length);
+    };
+
+    // Item 4: a reset record that overflowed does not end the connection.
+    export let test_three_hundred_cancelled_calls = func() -> void {
+        last first: uint8[list] = new;
+        frame(first, 4, 0, 0, new);
+        last trailer: uint8[list] = new([64, 11]);
+        for (let b in strings.to_bytes("grpc-status")) {
+            trailer.append(b);
+        }
+        trailer.append(1);
+        trailer.append('0');
+        for (let i = 0; i < 300; i++) {
+            frame(first, 1, 5, 2 * i + 1, trailer);
+        }
+        frame(first, 1, 5, 601, new([136, 190]));
+        last peer = new Scripted(one(first), false);
+        last client = test.assert_ok<h2.H2Client>(h2.client_over(peer, "example.org", "https", new h2.H2Settings()));
+        last cancelled: h2.H2Stream[list] = new;
+        for (let i = 0; i < 300; i++) {
+            cancelled.append(test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("POST"), true, 1000)));
+        }
+        last last_stream = test.assert_ok<h2.H2Stream>(client.open_stream(request_fields("POST"), true, 1000));
+        for (let stream in cancelled) {
+            stream.cancel();
+        }
+        test.assert_equal_string("", drain(last_stream));
+        test.assert_equal<int>(-1, code(peer.sent, 7, 0));
+    };
+
+    export let test_headers_on_a_finished_stream_reset_it = func() -> void {
+        last script = client_start();
+        frame(script, 1, 5, 1, request_block());
+        frame(script, 1, 5, 1, request_block());
+        frame(script, 1, 5, 3, request_block());
+        last peer = new Scripted(one(script), false);
+        test.assert_equal_string("ok", serve(peer, new h2.H2Settings()));
+        test.assert_equal<int>(5, code(peer.sent, 3, 1));
+        test.assert_equal<int>(1, count(peer.sent, 1, 3));
+        test.assert_equal<int>(-1, code(peer.sent, 7, 0));
     };
 );

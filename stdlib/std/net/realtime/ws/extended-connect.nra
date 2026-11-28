@@ -164,29 +164,64 @@ export let ExtendedConnect = module (
         return Result<handshake.ServerAcceptance>.Ok(new handshake.ServerAcceptance(protocol, extensions));
     };
 
-    /// @brief Opens a WebSocket on a new HTTP/2 connection to `authority` (a host and an optional port), with
-    /// extended CONNECT: TLS with ALPN h2 and system trust when `secure` (wss), h2c with prior knowledge
-    /// otherwise (ws), with a thirty-second TCP connect. The connection carries only this WebSocket. Needs the
-    /// net capability, and the clock for TLS.
+    /// @brief Opens a WebSocket on a new HTTP/2 connection to `authority` (a host and an optional port; an IPv6
+    /// address in brackets, as in `[::1]:8080`), with extended CONNECT: TLS with ALPN h2 and system trust when
+    /// `secure` (wss), h2c with prior knowledge otherwise (ws), with a thirty-second TCP connect. The port defaults
+    /// to 443 or 80. The connection carries only this WebSocket and belongs to it: it is closed on every failure,
+    /// and when the WebSocket closes. Needs the net capability, and the clock for TLS.
     .[NoDiscard, Since("0.3.1")]
     export let connect_http2 = func(secure: bool, authority: string, path: string, protocols: string[list],
         random: Random, options: ws.WebSocketOptions) -> Result<ws.WebSocket> {
-        if (secure) {
-            return connect_http2_on(h2.connect_client(authority, new h2.H2Settings())?, path, protocols, random,
-                options);
+        last client = secure ? h2.connect_client(authority, new h2.H2Settings())? : open_cleartext(authority)?;
+        match (open_on(client, path, protocols, random, options, true)) {
+            Result.Ok(socket) => {
+                return Result<ws.WebSocket>.Ok(socket);
+            },
+            Result.Err(problem) => {
+                let _ = client.close();
+                return Result<ws.WebSocket>.Err(problem);
+            },
         }
-        last colon = strings.last_index_of(authority, ":");
-        last host = colon < 0 ? authority : authority.slice(0, colon);
-        last port = colon < 0 ? 80 : int32.parse(authority.slice(colon + 1, authority.byte_length))?;
-        return connect_http2_on(h2.connect_cleartext(host, port, duration.of_seconds(30), new h2.H2Settings())?, path,
-            protocols, random, options);
+    };
+
+    /// @brief An h2c connection to `authority`: `host`, `host:port` or `[ipv6]` with an optional `:port`.
+    let open_cleartext = func(authority: string) -> Result<h2.H2Client> {
+        let host = authority;
+        let port_text = "";
+        if (authority.byte_length > 0 && authority.byte_at(0) == '[') {
+            last close = strings.index_of(authority, "]");
+            if (close < 0) {
+                return fail<h2.H2Client>("an IPv6 authority without its closing bracket: " .. authority);
+            }
+            host = authority.slice(1, close);
+            last rest = authority.slice(close + 1, authority.byte_length);
+            if (rest.byte_length > 0) {
+                if (rest.byte_at(0) != ':') {
+                    return fail<h2.H2Client>("text after an IPv6 authority's bracket: " .. authority);
+                }
+                port_text = rest.slice(1, rest.byte_length);
+            }
+        } else {
+            last colon = strings.last_index_of(authority, ":");
+            if (colon >= 0) {
+                host = authority.slice(0, colon);
+                port_text = authority.slice(colon + 1, authority.byte_length);
+            }
+        }
+        last port = port_text.byte_length == 0 ? 80 : int32.parse(port_text)?;
+        return h2.connect_cleartext(host, port, duration.of_seconds(30), new h2.H2Settings());
     };
 
     /// @brief Opens a WebSocket on a new stream of `client` with extended CONNECT (RFC 8441 section 4). Fails with
-    /// `ws.handshake`, sending nothing, when the server's SETTINGS did not allow extended CONNECT.
+    /// `ws.handshake`, sending nothing, when the server's SETTINGS did not allow extended CONNECT. The caller keeps
+    /// the connection: it stays open on failure and when the WebSocket closes.
     .[NoDiscard, Since("0.3.1")]
     export let connect_http2_on = func(client: h2.H2Client, path: string, protocols: string[list], random: Random,
-        options: ws.WebSocketOptions) -> Result<ws.WebSocket> {
+        options: ws.WebSocketOptions) -> Result<ws.WebSocket> => open_on(client, path, protocols, random, options, false);
+
+    /// @brief The extended CONNECT; when `owns`, the WebSocket's close also closes `client`.
+    let open_on = func(client: h2.H2Client, path: string, protocols: string[list], random: Random,
+        options: ws.WebSocketOptions, owns: bool) -> Result<ws.WebSocket> {
         client.await_settings()?;
         if (not client.extended_connect()) {
             return fail<ws.WebSocket>("the server does not allow extended CONNECT (SETTINGS_ENABLE_CONNECT_PROTOCOL)");
@@ -205,8 +240,9 @@ export let ExtendedConnect = module (
                 }
                 match (validate_response(protocols, "", received)) {
                     Result.Ok(acceptance) => {
-                        return Result<ws.WebSocket>.Ok(ws.over_upgraded(new h2.H2StreamTransport(stream),
-                            frames.Role.Client, random, options, acceptance.protocol));
+                        last transport = owns ? new h2.H2StreamTransport(stream, client) : new h2.H2StreamTransport(stream);
+                        return Result<ws.WebSocket>.Ok(ws.over_upgraded(transport, frames.Role.Client, random, options,
+                            acceptance.protocol));
                     },
                     Result.Err(problem) => {
                         stream.abandon();

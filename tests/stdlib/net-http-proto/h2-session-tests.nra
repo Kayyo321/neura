@@ -14,6 +14,9 @@ let test = import:Std.Test;
 let durations = import:Std.Time.Duration;
 let errors = import:Std.Core.Error;
 let accepted = import:Std.Net.AcceptedConnection;
+let extended = import:Std.Net.Realtime.Ws.ExtendedConnect;
+let random = import:Std.Random.Random;
+let ws = import:Std.Net.Realtime.Ws.WebSocket;
 
 // An HTTP/2 client and server of Std.Net.Http.H2 talking h2c over loopback: a task serves the
 // connection it adopted while the test's task is the client.
@@ -217,5 +220,195 @@ let H2SessionTests = module (
         test.assert_equal<int>(65536, h2.MaxHeaderListLimit);
         last widest = new h2.H2Settings(65536, 1, 1, 0);
         test.assert_equal<int>(65536, widest.header_list_limit);
+    };
+
+    // RULINGS-15 item 5: connect_http2 owns its connection. A fake server speaks raw frames on loopback and
+    // reports whether the client closed the connection ("eof") or left it open until a timeout.
+    let frame_bytes = func(kind: int, flags: int, stream: int, payload: uint8[list]) -> uint8[list] {
+        last out: uint8[list] = new;
+        last length = payload.length;
+        out.append((length >> 16) as uint8);
+        out.append(((length >> 8) & 255) as uint8);
+        out.append((length & 255) as uint8);
+        out.append(kind as uint8);
+        out.append(flags as uint8);
+        out.append(((stream >> 24) & 127) as uint8);
+        out.append(((stream >> 16) & 255) as uint8);
+        out.append(((stream >> 8) & 255) as uint8);
+        out.append((stream & 255) as uint8);
+        for (let b in payload) {
+            out.append(b);
+        }
+        return out;
+    };
+
+    // Whether `data`, past the 24-octet preface, holds a frame of `kind` on stream 1.
+    let has_frame = func(data: uint8[list], kind: int) -> bool {
+        let at = 24;
+        while (at + 9 <= data.length) {
+            last length = ((data[at] as int) << 16) | ((data[at + 1] as int) << 8) | (data[at + 2] as int);
+            if ((data[at + 3] as int) == kind && (data[at + 8] as int) == 1) {
+                return true;
+            }
+            at += 9 + length;
+        }
+        return false;
+    };
+
+    // Reads until `kind` arrives on stream 1 (0 for none), then until the end or a timeout.
+    let fake_server = func(listener: listeners.TcpListener, settings: uint8[list], wait_for: int,
+        answer: uint8[list]) -> string {
+        match (listener.accept()) {
+            Result.Err(problem) => {
+                return "accept failed";
+            },
+            Result.Ok(stream) => {
+                stream.read_timeout = durations.of_seconds(3);
+                let _ = stream.write(frame_bytes(4, 0, 0, settings));
+                last got: uint8[list] = new;
+                let answered = wait_for == 0;
+                if (answered) {
+                    let _ = stream.write(answer);
+                }
+                while (true) {
+                    match (stream.read(16384)) {
+                        Result.Ok(chunk) => {
+                            if (chunk.length == 0) {
+                                let _ = stream.close();
+                                return "eof";
+                            }
+                            for (let b in chunk) {
+                                got.append(b);
+                            }
+                            if (not answered && has_frame(got, wait_for)) {
+                                answered = true;
+                                let _ = stream.write(answer);
+                            }
+                        },
+                        Result.Err(_) => {
+                            let _ = stream.close();
+                            return "timeout";
+                        },
+                    }
+                }
+            },
+        }
+    };
+
+    let options = func -> ws.WebSocketOptions => new ws.WebSocketOptions(65536, 65536, 65536);
+
+    // connect_http2 to `port`: "open" (then closed when `close_after`), or the error's code.
+    let client_side = func(port: int, close_after: bool) -> string {
+        match (extended.connect_http2(false, "127.0.0.1:" .. port.to_string(), "/chat", new, random.seeded(5),
+            options())) {
+            Result.Ok(socket) => {
+                if (close_after) {
+                    let _ = socket.close();
+                }
+                return "open";
+            },
+            Result.Err(problem) => {
+                return match (problem) {
+                    errors.Error.Custom(detail) => detail.code(),
+                    _ => "other",
+                };
+            },
+        }
+    };
+
+    // Runs connect_http2 against a fake server; [client outcome, server report].
+    let against = func(settings: uint8[list], wait_for: int, answer: uint8[list], close_after: bool) -> [string, string] {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let client_outcome = "";
+        let server_outcome = "";
+        scope {
+            last client = spawn client_side(listener.local_port, close_after);
+            server_outcome = fake_server(listener, settings, wait_for, answer);
+            client_outcome = client.join();
+        }
+        let _ = listener.close();
+        return [client_outcome, server_outcome];
+    };
+
+    export let test_connect_http2_closes_its_connection = func() -> void {
+        // No SETTINGS_ENABLE_CONNECT_PROTOCOL: refused, and the connection is closed.
+        let [refused, refused_server] = against(new, 0, new, false);
+        test.assert_equal_string("ws.handshake", refused);
+        test.assert_equal_string("eof", refused_server);
+        // A 400 answer: refused by validate_response, and closed.
+        last enabled: uint8[list] = new([0, 8, 0, 0, 0, 1]);
+        last bad = frame_bytes(1, 5, 1, new([8, 3, '4', '0', '0']));
+        let [rejected, rejected_server] = against(enabled, 1, bad, false);
+        test.assert_equal_string("ws.handshake", rejected);
+        test.assert_equal_string("eof", rejected_server);
+        // A 200: the WebSocket opens; closing it closes the connection. The fake server ends the stream when
+        // the client's close frame arrives, as a WebSocket peer answers it.
+        last ok_then_end = frame_bytes(1, 4, 1, new([136]));
+        for (let b in frame_bytes(0, 1, 1, new)) {
+            ok_then_end.append(b);
+        }
+        let [opened, opened_server] = against(enabled, 1, ok_then_end, true);
+        test.assert_equal_string("open", opened);
+        test.assert_equal_string("eof", opened_server);
+    };
+
+    export let test_connect_http2_parses_bracketed_ipv6 = func() -> void {
+        // "[::1]" is host ::1 on port 80, so the failure is the connection's, not a parse error.
+        match (extended.connect_http2(false, "[::1]", "/chat", new, random.seeded(5), options())) {
+            Result.Ok(_) => {
+                test.fail("something answered HTTP/2 extended CONNECT on [::1]:80");
+            },
+            Result.Err(problem) => {
+                test.assert(match (problem) {
+                    errors.Error.Io { kind: _, message: _, path: _ } => true,
+                    _ => false,
+                });
+            },
+        }
+    };
+
+    // RULINGS-15 item 1: a long transfer is not a flood. Stream windows of 512 octets make a 512 KiB body produce
+    // as many WINDOW_UPDATEs (about 2,000 each way, refilled at half the window) as a 64 MiB body does with 64 KiB
+    // windows, without holding 64 MiB lists: each byte of a list costs a heap cell.
+    let small_windows = func -> h2.H2Settings => new h2.H2Settings(16384, 100, 512, 4194304);
+
+    let serve_small = func(connection: accepted.AcceptedConnection) -> string {
+        match (streams.adopt(connection)) {
+            Result.Ok(stream) => {
+                return match (h2.serve_connection(new h2.TcpTransport(stream), handle, small_windows())) {
+                    Result.Ok(_) => "served",
+                    Result.Err(problem) => "serve failed: " .. problem.to_string(),
+                };
+            },
+            Result.Err(problem) => {
+                return "adopt failed: " .. problem.to_string();
+            },
+        }
+    };
+
+    let connect_small = func(port: int) -> Result<h2.H2Client> =>
+        h2.connect_cleartext("127.0.0.1", port, durations.of_seconds(5), small_windows());
+
+    export let test_long_transfers_are_not_a_flood = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let outcome = "";
+        scope {
+            last client_task = spawn connect_small(listener.local_port);
+            last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
+            last server_task = spawn serve_small(connection);
+            last client = test.assert_ok<h2.H2Client>(client_task.join());
+            last body: uint8[list] = new;
+            for (let i = 0; i < 524288; i++) {
+                body.append((i % 251) as uint8);
+            }
+            // A 512 KiB upload and its echo: both ends wait for window again and again.
+            last echoed = test.assert_ok<messages.HttpResponse<uint8[list]>>(
+                client.exchange(request(methods.HttpMethod.Post, "/echo", body), 1000000));
+            test.assert_equal<int>(524288, echoed.body.length);
+            let _ = client.close();
+            outcome = server_task.join();
+        }
+        let _ = listener.close();
+        test.assert_equal_string("served", outcome);
     };
 );
