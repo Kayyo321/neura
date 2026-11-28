@@ -501,6 +501,42 @@ let GrpcH2Tests = module (
         test.assert_equal_string("LATE", outcome);
     };
 
+    // RULINGS-20 item 5: the accept retry backs off, doubling up to a second, and stops after 100 Other errors
+    // in a row.
+    export let test_accept_backoff = func() -> void {
+        last backoff = new serving.AcceptBackoff();
+        last limit = errors.custom("net.unadopted_limit", "full");
+        last other = errors.Error.Io { kind: errors.IoErrorKind.Other, message: "EMFILE", path: "" };
+        last pauses: int64[list] = new;
+        for (let i = 0; i < 9; i++) {
+            pauses.append(backoff.next_pause(limit));
+        }
+        test.assert_equal_string("10 20 40 80 160 320 640 1000 1000", strings.join(map_text(pauses), " "));
+        backoff.succeeded();
+        test.assert_equal<int64>(10, backoff.next_pause(limit));
+        // A closed listener stops at once.
+        test.assert_equal<int64>(-1, backoff.next_pause(errors.Error.Io { kind: errors.IoErrorKind.Closed,
+            message: "listener is closed", path: "" }));
+        last others = new serving.AcceptBackoff();
+        for (let i = 0; i < 99; i++) {
+            test.assert(others.next_pause(other) > 0);
+        }
+        test.assert_equal<int64>(-1, others.next_pause(other));
+        // Another error between them starts the count again.
+        last mixed = new serving.AcceptBackoff();
+        for (let i = 0; i < 150; i++) {
+            test.assert(mixed.next_pause(i % 50 == 49 ? limit : other) > 0);
+        }
+    };
+
+    let map_text = func(values: int64[list]) -> string[list] {
+        last out: string[list] = new;
+        for (let v in values) {
+            out.append(v.to_string());
+        }
+        return out;
+    };
+
     export let test_http3_is_unsupported = func() -> void {
         last connected = test.assert_err<grpc.GrpcChannel>(grpc.connect("127.0.0.1:1", grpc.Protocol.Http3, true, "proto"));
         test.assert(match (connected) {

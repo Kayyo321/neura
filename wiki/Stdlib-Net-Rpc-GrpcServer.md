@@ -34,10 +34,20 @@ The following public declarations are taken from the module source; each links t
   The fields by name.
 - **GrpcServer** · [`export let serve_on = func(listener: listeners.TcpListener, make_server: func() -> grpc.GrpcServer, settings: ServeSettings, connections: int) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-server.nra#L86)
   Serves gRPC over h2c on `listener`: accepts `connections` connections (0 for no limit), serves each in a task of its own that adopts it and builds its server with `make_server`, and returns once every connection's task has ended. At most `settings.max_concurrent` connections are served at once: at the limit the loop accepts again only once a connection's task has ended. A connection's own failure ends only that connection. Fails with the error of an accept that fails, and with an Io error of kind Cancelled when the task's scope is cancelled while the loop waits for a connection to end. Tagged `#NoDiscard`. Since 0.3.1.
-- **GrpcServer** · [`export let serve_tls = func(port: int, config: tls_config.TlsConfig, make_server: func() -> grpc.GrpcServer) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-server.nra#L119)
+- **GrpcServer** · [`export let serve_tls = func(port: int, config: tls_config.TlsConfig, make_server: func() -> grpc.GrpcServer) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-server.nra#L121)
   Serves gRPC over TLS with ALPN h2 on every interface at `port`, as `serve` does. `config` is a server configuration that offers h2; each connection's handshake runs in its own task, within the configuration's handshake timeout. Needs the net and fs capabilities. Tagged `#NoDiscard`. Since 0.3.1.
-- **GrpcServer** · [`export let serve_tls_on = func(acceptor: acceptors.TlsAcceptor, make_server: func() -> grpc.GrpcServer, settings: ServeSettings, connections: int) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-server.nra#L130)
+- **GrpcServer** · [`export let serve_tls_on = func(acceptor: acceptors.TlsAcceptor, make_server: func() -> grpc.GrpcServer, settings: ServeSettings, connections: int) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-server.nra#L132)
   As `serve_on`, over TLS on `acceptor`; a connection's handshake runs in its task and counts against `settings.max_concurrent`. Tagged `#NoDiscard`. Since 0.3.1.
+- **GrpcServer** · [`export let AcceptBackoff = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-server.nra#L172)
+  The pauses of an accept loop after accepts that failed (RULINGS-20 item 5). Retried, after a pause that starts at 10 ms for the listener's limit of unadopted connections (a connection's task has yet to adopt its connection) and at 100 ms for the transient errors ConnectionReset, ConnectionRefused, Interrupted, TimedOut and Other (which covers running out of descriptors), and doubles for each failure in a row up to one second. 100 Other errors in a row end serving. So does any other failure: a closed listener, a cancelled wait, a denied capability, invalid input, Unsupported. An accept that succeeds starts over. Tagged `#Final`, `#NotThreadSafe`. Since 0.3.1.
+- **GrpcServer.AcceptBackoff** · [`export let init = func`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-server.nra#L177)
+  A backoff that has seen no failure.
+- **GrpcServer.AcceptBackoff** · [`export let next_pause = func(problem: errors.Error) -> int64`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-server.nra#L181)
+  The pause in milliseconds before accepting again after `problem`, or -1 when serving ends. Tagged `#NoDiscard`.
+- **GrpcServer.AcceptBackoff** · [`export let succeeded = func`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-server.nra#L211)
+  Starts over after an accept that succeeded.
+- **GrpcServer.AcceptBackoff** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc-server.nra#L217)
+  The current pause.
 <!-- END SOURCE API -->
 
 ## Detailed contracts

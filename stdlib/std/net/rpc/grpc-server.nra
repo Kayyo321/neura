@@ -88,6 +88,7 @@ export let GrpcServer = module (
         let outcome: Result<Unit> = Result<Unit>.Ok(Unit.Value);
         let accepted_count = 0;
         last permits = semaphores.create(settings.max_concurrent);
+        last backoff = new AcceptBackoff();
         scope {
             while (connections == 0 || accepted_count < connections) {
                 if (not take_permit(permits)) {
@@ -97,11 +98,12 @@ export let GrpcServer = module (
                 match (listener.accept_handle()) {
                     Result.Ok(connection) => {
                         accepted_count++;
+                        backoff.succeeded();
                         spawn serve_tcp_connection(connection, make_server, settings.connection, permits);
                     },
                     Result.Err(problem) => {
                         permits.release();
-                        if (not wait_to_retry(problem)) {
+                        if (not wait_to_retry(backoff.next_pause(problem))) {
                             outcome = Result<Unit>.Err(problem);
                             break;
                         }
@@ -132,6 +134,7 @@ export let GrpcServer = module (
         let outcome: Result<Unit> = Result<Unit>.Ok(Unit.Value);
         let accepted_count = 0;
         last permits = semaphores.create(settings.max_concurrent);
+        last backoff = new AcceptBackoff();
         scope {
             while (connections == 0 || accepted_count < connections) {
                 if (not take_permit(permits)) {
@@ -141,11 +144,12 @@ export let GrpcServer = module (
                 match (acceptor.accept_handle()) {
                     Result.Ok(connection) => {
                         accepted_count++;
+                        backoff.succeeded();
                         spawn serve_tls_connection(connection, make_server, settings.connection, permits);
                     },
                     Result.Err(problem) => {
                         permits.release();
-                        if (not wait_to_retry(problem)) {
+                        if (not wait_to_retry(backoff.next_pause(problem))) {
                             outcome = Result<Unit>.Err(problem);
                             break;
                         }
@@ -156,32 +160,69 @@ export let GrpcServer = module (
         return outcome;
     };
 
-    /// @brief After an accept that failed, waits before the next when the failure can pass, and says so: the
-    /// listener's limit of unadopted connections (10 ms, for a connection's task to adopt its connection), and the
-    /// transient errors ConnectionReset, ConnectionRefused, Interrupted, TimedOut and Other, which covers running out
-    /// of descriptors (100 ms). Any other failure ends serving: a closed listener, a cancelled wait, a denied
-    /// capability, invalid input, Unsupported. So does any failure when the clock cannot be read to wait.
-    let wait_to_retry = func(problem: errors.Error) -> bool {
-        let pause = 0;
-        match (problem) {
-            errors.Error.Custom(detail) => {
-                if (detail.code() == accepted.LimitCode) {
-                    pause = 10;
-                }
-            },
-            errors.Error.Io { kind, message: _, path: _ } => {
-                if (kind == errors.IoErrorKind.ConnectionReset || kind == errors.IoErrorKind.ConnectionRefused
-                    || kind == errors.IoErrorKind.Interrupted || kind == errors.IoErrorKind.TimedOut
-                    || kind == errors.IoErrorKind.Other) {
-                    pause = 100;
-                }
-            },
-            _ => {},
-        }
-        if (pause == 0) {
+    /// @brief The pauses of an accept loop after accepts that failed (RULINGS-20 item 5).
+    ///
+    /// Retried, after a pause that starts at 10 ms for the listener's limit of unadopted connections (a connection's
+    /// task has yet to adopt its connection) and at 100 ms for the transient errors ConnectionReset,
+    /// ConnectionRefused, Interrupted, TimedOut and Other (which covers running out of descriptors), and doubles for
+    /// each failure in a row up to one second. 100 Other errors in a row end serving. So does any other failure: a
+    /// closed listener, a cancelled wait, a denied capability, invalid input, Unsupported. An accept that succeeds
+    /// starts over.
+    .[Final, NotThreadSafe, Since("0.3.1")]
+    export let AcceptBackoff = class (
+        let pause: int64 = 0;
+        let others: int = 0;
+
+        /// @brief A backoff that has seen no failure.
+        export let init = func {};
+
+        /// @brief The pause in milliseconds before accepting again after `problem`, or -1 when serving ends.
+        .NoDiscard
+        export let next_pause = func(problem: errors.Error) -> int64 {
+            let base: int64 = 0;
+            let other = false;
+            match (problem) {
+                errors.Error.Custom(detail) => {
+                    if (detail.code() == accepted.LimitCode) {
+                        base = 10;
+                    }
+                },
+                errors.Error.Io { kind, message: _, path: _ } => {
+                    other = kind == errors.IoErrorKind.Other;
+                    if (kind == errors.IoErrorKind.ConnectionReset || kind == errors.IoErrorKind.ConnectionRefused
+                        || kind == errors.IoErrorKind.Interrupted || kind == errors.IoErrorKind.TimedOut || other) {
+                        base = 100;
+                    }
+                },
+                _ => {},
+            }
+            if (base == 0) {
+                return -1;
+            }
+            others = other ? others + 1 : 0;
+            if (others >= 100) {
+                return -1;
+            }
+            pause = pause == 0 ? base : pause * 2 > 1000 ? 1000 : pause * 2;
+            return pause;
+        };
+
+        /// @brief Starts over after an accept that succeeded.
+        export let succeeded = func {
+            pause = 0;
+            others = 0;
+        };
+
+        /// @brief The current pause.
+        export let.override to_string = func -> string => "AcceptBackoff(" .. pause.to_string() .. " ms)";
+    );
+
+    /// @brief Waits `pause` milliseconds; false when serving ends: a pause of -1, a cancelled wait, or no clock.
+    let wait_to_retry = func(pause: int64) -> bool {
+        if (pause < 0) {
             return false;
         }
-        return match (timers.after(of_millis(pause as int64))) {
+        return match (timers.after(of_millis(pause))) {
             Result.Ok(timer) => match (timer.wait()) {
                 timers.TimerOutcome.Fired => true,
                 timers.TimerOutcome.Cancelled => false,
