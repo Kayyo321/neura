@@ -664,7 +664,7 @@ Trace file version 3 adds:
 - clock readings that expired a timer or a scope deadline, with their ticks (the replay hands each reading to the scheduler);
 - in the outcome, a deadlock as its own kind.
 
-A trace does not record schedule choices. A recorded run is a run of the reference scheduler, whose every decision follows from the image, the settings, and the recorded deliveries and clock readings. The schedules that `neura test --schedules` explores are saved in a file of their own (section 14.4).
+A trace holds every host response, such as file contents and QUIC session tickets, so a recorded trace is as sensitive as the most secret data the run read and should be stored accordingly. A trace does not record schedule choices. A recorded run is a run of the reference scheduler, whose every decision follows from the image, the settings, and the recorded deliveries and clock readings. The schedules that `neura test --schedules` explores are saved in a file of their own (section 14.4).
 
 A replay that reaches a recorded tick with different scheduler state stops with status 1 and names the first difference, as a diverging request does in any replay: a request that differs, a delivery for a request that is not pending, a run that waits at a tick where the trace records nothing, a `Cancel` that the trace does not record or one the run never makes, or a different outcome. A run under `--virtual-time` records and replays the same way: its clock readings are the virtual ones, and the replay needs neither the option nor a clock.
 

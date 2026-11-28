@@ -7,9 +7,10 @@
 //    the server's NewSessionTicket and names the server and the ALPN.
 // 2. A second connection with that ticket resumes, on both sides.
 // 3. A connection by the name "localhost" resolves it, tries its addresses
-//    in the resolver's order (an address where nothing listens ends with the
-//    handshake timeout), verifies that name (the configuration has none), and
-//    resumes with the same ticket.
+//    in the resolver's order under one deadline for the whole call (an
+//    address where nothing listens gets only its share), verifies that name
+//    (the configuration has none), resumes with the same ticket, and finishes
+//    within one handshake timeout.
 // 4. Both sides report the peer's address.
 // 5. A ticket issued for another name fails before the host (quic.ticket);
 //    bytes that are not a session are refused by the host (InvalidInput).
@@ -31,6 +32,7 @@ let streams = import:Std.Net.Quic.QuicStream;
 let strings = import:Std.Text.Strings;
 let tickets = import:Std.Net.Quic.SessionTicket;
 let timers = import:Std.Concurrent.Timer;
+let system_clock = import:Std.Time.SystemClock;
 let tls = import:Std.Net.Tls.TlsConfig;
 
 let describe = func(failure: errors.Error) -> string => match (failure) {
@@ -118,6 +120,10 @@ let serve = func(endpoint: endpoints.QuicEndpoint, rounds: int, lines: channels.
         round = round + 1;
     }
 };
+
+// The monotonic clock in nanoseconds.
+let monotonic_nanos = func -> int64 =>
+    result.expect<durations.Duration>(system_clock.create().monotonic(), "monotonic clock").to_nanos();
 
 // One exchange on a new stream: "hi" out, the server's reply back.
 let exchange = func(connection: connections.QuicConnection) -> string {
@@ -207,9 +213,11 @@ export let Main = module:program.Entry (
         last port = endpoint.address().port;
         last target = new socket_addr.SocketAddr(ip.IpAddr.V4(ipv4.localhost()), port);
         last named = quic_config(tls_settings(false, certificate, "", "localhost", 5));
-        // "localhost" may resolve to ::1 first, where nothing listens: that
-        // attempt ends with its handshake timeout, and the next address is tried.
-        last unnamed = quic_config(tls_settings(false, certificate, "", "", 1));
+        // "localhost" may resolve to ::1 first, where nothing listens. The
+        // 4-second handshake timeout bounds the whole call: the ::1 attempt
+        // gets half of it, so 127.0.0.1 is reached well inside one timeout.
+        // Resolved the other way round, the first attempt connects at once.
+        last unnamed = quic_config(tls_settings(false, certificate, "", "", 4));
         let [to_root, from_server, closer] = channels.open<string>(4);
         scope {
             spawn serve(endpoint, 3, to_root);
@@ -234,8 +242,11 @@ export let Main = module:program.Entry (
             }
             close(first);
             close(report("client 1", connections.connect(target, named, ticket, new), port, from_server));
-            close(report("client 2", connections.connect("localhost", port, unnamed, ticket, new), port,
-                from_server));
+            last before = monotonic_nanos();
+            last by_name = connections.connect("localhost", port, unnamed, ticket, new);
+            last elapsed = monotonic_nanos() - before;
+            close(report("client 2", by_name, port, from_server));
+            console.print_line("client 2: within one handshake timeout " .. (elapsed < 4000000000).to_string());
             last other = quic_config(tls_settings(false, certificate, "", "other.test", 5));
             match (connections.connect(target, other, ticket, new)) {
                 result.Result.Ok(_) => {

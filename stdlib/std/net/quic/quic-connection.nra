@@ -13,6 +13,7 @@ let.promote _ = import:Std.Core.Result;
 let.promote _ = import:Std.Net.Quic.SessionTicket;
 let.promote _ = import:Std.Net.Core.SocketAddr;
 let stream_ids = import:Std.Net.Quic.StreamId;
+let system_clock = import:Std.Time.SystemClock;
 let tickets = import:Std.Net.Quic.SessionTicket;
 let support = import:Std.Net.Socket.Internal.Support;
 let.promote _ = import:Std.Core.Unit;
@@ -28,10 +29,11 @@ let.promote _ = import:Std.Core.Unit;
 /// `quic.busy`. After any task closes the connection, every operation on it and its streams fails with
 /// `IoErrorKind.Closed`.
 ///
-/// A client resumes an earlier session with the ticket `session_ticket` gave it, without 0-RTT early data; the
-/// handshake then authenticates the server by the earlier handshake's verification, so a program should resume
-/// only with tickets its own connections received, and keep them as secrets (a recorded trace holds their
-/// bytes). Limited by the pinned QUIC stack (typed `Unsupported`): RFC 9221 datagrams (`send`, `receive`, and a
+/// A client resumes an earlier session with the ticket `session_ticket` gave it, without 0-RTT early data. A ticket
+/// is a credential: a resumption sends no certificate, so the server's authenticated identity (its certificate and
+/// the name verified) is the one from the handshake that issued the ticket. Store tickets with the same protection
+/// as private keys and load them only from storage the program trusts; a recorded trace, which holds every host
+/// answer, holds their bytes too. Limited by the pinned QUIC stack (typed `Unsupported`): RFC 9221 datagrams (`send`, `receive`, and a
 /// configuration with `max_datagram_frame_size` above 0), application-directed migration (`migrate`), 0-RTT
 /// early data, a congestion controller other than NewReno, and stream limits other than the stack's 100.
 /// @see [Std.Net.Quic.QuicConnection](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Quic-QuicConnection)
@@ -75,12 +77,15 @@ export let QuicConnection = module (
         };
 
         /// @brief The peer's address: on a client, the server address the connection reached (the resolved one
-        /// for a name); on a server, the client's address as the endpoint received its packets.
+        /// for a name); on a server, the client's address as the endpoint received its packets. It is where the
+        /// packets go, not an authenticated identity: after a resumption the server's identity is the one the
+        /// ticket's original handshake verified.
         .Since("0.3.1")
         export let peer_address = func -> SocketAddr => peer;
 
         /// @brief True when the handshake resumed a session from a ticket instead of a full handshake, on either
-        /// side. Never with 0-RTT early data.
+        /// side. Never with 0-RTT early data. A resumed connection's identity facts come from the original
+        /// handshake, which the ticket stands for.
         .Since("0.3.1")
         export let resumed = func -> bool => resumed_session;
 
@@ -226,7 +231,11 @@ export let QuicConnection = module (
     /// addresses are tried in the resolver's order until one connects; a failure that would repeat at every
     /// address (an invalid argument, a rejected certificate or name, a missing capability, a cancellation) stops
     /// at once, and any other moves on to the next. The server name verified is the configuration's, or `host_name`
-    /// when the configuration has none. Each handshake is bounded by the TLS handshake timeout; later waiting
+    /// when the configuration has none. The TLS handshake timeout bounds the handshake of an address, and for a
+    /// name the whole call, resolution included: each attempt gets the time that remains divided by the addresses
+    /// left, but at least one second, or what remains when that is less, and the call fails with `TimedOut` when
+    /// nothing remains. That deadline is read on the monotonic clock, so a call by name with a handshake timeout
+    /// needs the clock capability (granted by default; under `--virtual-time` the virtual clock). Later waiting
     /// operations use the configuration's `read_timeout`. With a ticket from `session_ticket` the handshake
     /// resumes that session when the server accepts it (`resumed()`), and falls back to a full handshake when it
     /// does not; a ticket issued for another server name fails with `quic.ticket`. 0-RTT bytes, or a
@@ -246,6 +255,12 @@ export let QuicConnection = module (
             Result.Err(_) => {},
         }
         check_before_host(config, server_name, ticket, early_bytes)?;
+        // One deadline for the whole call: zero waits without limit.
+        last total = support.timeout_nanos(config.tls_config.handshake_timeout);
+        let started: int64 = 0;
+        if (total > 0) {
+            started = (system_clock.create().monotonic()?).to_nanos();
+        }
         last addresses = resolver.resolve(host_name, resolver.AnyFamily)?;
         if (addresses.length == 0) {
             return Result<QuicConnection>.Err(errors.Error.Io { kind: errors.IoErrorKind.NotFound,
@@ -253,8 +268,20 @@ export let QuicConnection = module (
         }
         let outcome = Result<QuicConnection>.Err(errors.Error.Io { kind: errors.IoErrorKind.NotFound,
             message: "QUIC connect failed: the name has no address", path: host_name });
-        for (let ip in addresses) {
-            outcome = open_to(new SocketAddr(ip, port), config, server_name, ticket, early_bytes);
+        let index = 0;
+        while (index < addresses.length) {
+            let nanos = total;
+            if (total > 0) {
+                last remaining = total - ((system_clock.create().monotonic()?).to_nanos() - started);
+                if (remaining <= 0) {
+                    return Result<QuicConnection>.Err(errors.Error.Io { kind: errors.IoErrorKind.TimedOut,
+                        message: "QUIC connect failed: the handshake timeout passed before an address answered",
+                        path: host_name });
+                }
+                nanos = attempt_nanos(remaining, (addresses.length - index) as int64);
+            }
+            outcome = open_within(new SocketAddr(addresses[index], port), config, server_name, ticket, early_bytes,
+                nanos);
             match (outcome) {
                 Result.Ok(_) => {
                     return outcome;
@@ -265,13 +292,32 @@ export let QuicConnection = module (
                     }
                 },
             }
+            index = index + 1;
         }
         return outcome;
     };
 
-    /// @brief A connection to one numeric address, verifying `server_name`.
+    /// @brief One attempt's share of `remaining` nanoseconds with `left` addresses to try: an equal share, but at
+    /// least one second, and never more than what remains.
+    .Pure
+    let attempt_nanos = func(remaining: int64, left: int64) -> int64 {
+        last floor: int64 = 1000000000;
+        last share = remaining / left;
+        if (share >= floor) {
+            return share;
+        }
+        return remaining < floor ? remaining : floor;
+    };
+
+    /// @brief A connection to one numeric address, verifying `server_name`, within the handshake timeout.
     let open_to = func(address: SocketAddr, config: QuicConfig, server_name: string, ticket: Optional<SessionTicket>,
-        early_bytes: uint8[list]) -> Result<QuicConnection> {
+        early_bytes: uint8[list]) -> Result<QuicConnection> =>
+            open_within(address, config, server_name, ticket, early_bytes,
+                support.timeout_nanos(config.tls_config.handshake_timeout));
+
+    /// @brief As `open_to`, with the handshake bounded by `nanos` (zero: no limit).
+    let open_within = func(address: SocketAddr, config: QuicConfig, server_name: string,
+        ticket: Optional<SessionTicket>, early_bytes: uint8[list], nanos: int64) -> Result<QuicConnection> {
         check_before_host(config, server_name, ticket, early_bytes)?;
         let resume: uint8[list] = new;
         match (ticket) {
@@ -282,7 +328,6 @@ export let QuicConnection = module (
         }
         last text = address.to_string();
         last tls_config = config.tls_config;
-        last nanos = support.timeout_nanos(tls_config.handshake_timeout);
         return match (host.connect(address.host_text(), address.port, nanos, server_name, tls_config.alpn(),
             tls_config.ca_file, support.timeout_nanos(config.idle_timeout), config.max_datagram_size as int,
             tls_config.certificate_file, tls_config.key_file, resume)) {

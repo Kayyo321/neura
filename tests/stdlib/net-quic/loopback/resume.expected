@@ -8,5 +8,6 @@ server 1: read hi, resumed true, peer 127.0.0.1
 client 2: resumed true, peer 127.0.0.1, port matches true
 client 2: exchange ok
 server 2: read hi, resumed true, peer 127.0.0.1
+client 2: within one handshake timeout true
 ticket for another name: quic.ticket
 ticket that is not a session: InvalidInput
