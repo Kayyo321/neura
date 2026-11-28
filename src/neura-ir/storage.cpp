@@ -669,7 +669,21 @@ private:
                 symbol(body_.owner).name == "init" &&
                 symbol(destination.symbol).owner == symbol(body_.owner).owner &&
                 trusted_pointer_declaration(program_, symbol(destination.symbol).owner);
-            if (!view_backing) arrays_into(kind, at, value, scope, destination.symbol);
+            // A soft or weak pointer moves the array its group's soft cell
+            // keeps back into the group: both are fields of the trusted
+            // implementation, and the array was retained where the shared
+            // pointer was made.
+            const auto moved_kept = [&] {
+                if (!known(destination.symbol) || !known(body_.owner) ||
+                    !trusted_pointer_declaration(program_, body_.owner) ||
+                    !trusted_pointer_declaration(program_, symbol(destination.symbol).owner))
+                    return false;
+                const auto set = origins(value, scope);
+                return !set.empty() && std::ranges::all_of(set, [](const Origin& origin) {
+                    return origin.kind == Origin::Kind::Field;
+                });
+            };
+            if (!view_backing && !moved_kept()) arrays_into(kind, at, value, scope, destination.symbol);
             references_into(EscapeKind::ReferenceInField, at, value, scope, destination.symbol);
         } else if (destination.op == IrOp::Load && known(destination.symbol) &&
                    symbol(destination.symbol).kind == SymbolKind::Global) {

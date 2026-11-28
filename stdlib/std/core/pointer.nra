@@ -169,11 +169,30 @@ export let Pointer = module (
         };
     );
 
-    // Whether a shared target is still held. A group expires when its last owner claim ends, and the target is
-    // then dropped, so that collection can reclaim it once nothing else holds it.
+    // Whether a shared target is still held. Owned: an owner claim holds it. Kept: no owner claim remains, and the
+    // group's soft cell holds it for the soft references. A group expires when no owner claim and no soft claim
+    // remains, or when the runtime clears its soft cell, and the target is then dropped, so that collection can
+    // reclaim it once nothing else holds it.
     let Slot = enum<T> (
         Owned(T),
+        Kept,
         Expired,
+    );
+
+    // The target of a group's soft references (NVR RegisterSoftCell). The runtime reads these three fields by
+    // position: when an allocation would exceed the heap limit after a collection, it clears every registered cell
+    // that is armed, setting `target` to nil and `armed` and `present` to false, and collects again. A cell is armed
+    // only while its group is Kept, so a target that an owner claim holds is never cleared. Every allocation counts
+    // as writing these fields (ir-optimization/effects.cpp), and the pointer methods read them only after their
+    // last allocation (tests/pointer/polls.py).
+    let SoftCell = class<T> (
+        export let target: T;
+        export let armed: bool = false;
+        export let present: bool = true;
+
+        export let init = func(held: T) {
+            target = held;
+        };
     );
 
     // The constructor argument that only this module can name, which keeps the internal overloads private.
@@ -181,13 +200,16 @@ export let Pointer = module (
         Counted,
     );
 
-    // The state that every owner and weak reference of one shared target reaches. Its callers change it only in
-    // straight-line field operations, so no task switch falls between a read and the write that depends on it
-    // (tests/pointer/polls.py checks this).
+    // The state that every owner, weak reference and soft reference of one shared target reaches. Its callers
+    // change it only in straight-line field operations, so no task switch falls between a read and the write that
+    // depends on it (tests/pointer/polls.py checks this). `soft` counts the soft claims that are not cleared, and
+    // `kept` is the soft cell, registered when the group gets its first soft claim.
     let SharedGroup = class<T> (
         export let slot: Slot<T>;
         export let owners: int64 = 1;
         export let writing: bool = false;
+        export let soft: int64 = 0;
+        export let kept: SoftCell<T> = nil;
 
         export let init = func(target: T) {
             slot = Slot<T>.Owned(target);
@@ -231,6 +253,7 @@ export let Pointer = module (
                 Slot.Owned(target) => {
                     return target;
                 },
+                Slot.Kept => {},
                 Slot.Expired => {},
             }
             trap_with_message("invalid state: expired SharedPointer");
@@ -280,7 +303,12 @@ export let Pointer = module (
             released = true;
             group.owners = group.owners - 1;
             if (group.owners == 0) {
-                group.slot = Slot<T>.Expired;
+                if (group.soft > 0) {
+                    group.kept.armed = true;
+                    group.slot = Slot<T>.Kept;
+                } else {
+                    group.slot = Slot<T>.Expired;
+                }
             }
         };
 
@@ -290,7 +318,12 @@ export let Pointer = module (
                 released = true;
                 group.owners = group.owners - 1;
                 if (group.owners == 0) {
-                    group.slot = Slot<T>.Expired;
+                    if (group.soft > 0) {
+                        group.kept.armed = true;
+                        group.slot = Slot<T>.Kept;
+                    } else {
+                        group.slot = Slot<T>.Expired;
+                    }
                 }
             }
             return Result<Unit>.Ok(Unit.Value);
@@ -310,8 +343,8 @@ export let Pointer = module (
     );
 
     /// @brief A non-owning reference to a shared object (section 2.6). It does not extend the target's owner
-    /// claims: once the last SharedPointer of the target is released, `upgrade` returns None. Before that, the
-    /// target stays allocated.
+    /// claims: once the target expires, `upgrade` returns None. The target expires when its last SharedPointer is
+    /// released and no SoftPointer keeps it (section 2.7). Before that, the target stays allocated.
     .[Final, Since("0.3.1")]
     export let WeakPointer = class<T>:ManagedPointer (
         last group: SharedGroup<T>;
@@ -324,19 +357,34 @@ export let Pointer = module (
 
         /// @brief Returns a new owner claim of the target, or None when the target has expired.
         export let upgrade = func -> optional.Optional<SharedPointer<T>> {
-            match (group.slot) {
-                Slot.Owned(_) => {},
+            last current = group;
+            match (current.slot) {
+                Slot.Owned(_) => {
+                    current.owners = current.owners + 1;
+                },
+                Slot.Kept => {
+                    last cell = current.kept;
+                    if (not cell.present) {
+                        current.slot = Slot<T>.Expired;
+                        current.soft = 0;
+                        current.kept = nil;
+                        return optional.Optional<SharedPointer<T>>.None;
+                    }
+                    cell.armed = false;
+                    current.slot = Slot<T>.Owned(cell.target);
+                    current.owners = 1;
+                },
                 Slot.Expired => {
                     return optional.Optional<SharedPointer<T>>.None;
                 },
             }
-            group.owners = group.owners + 1;
-            return optional.Optional<SharedPointer<T>>.Some(new SharedPointer<T>(group, Claim.Counted));
+            return optional.Optional<SharedPointer<T>>.Some(new SharedPointer<T>(current, Claim.Counted));
         };
 
-        /// @brief Reports whether the target is still held by an owner claim.
+        /// @brief Reports whether the target is still held, by an owner claim or a SoftPointer.
         export let is_alive = func -> bool => match (group.slot) {
             Slot.Owned(_) => true,
+            Slot.Kept => group.kept.present,
             Slot.Expired => false,
         };
 
@@ -344,13 +392,110 @@ export let Pointer = module (
         export let.override to_string = func -> string => "WeakPointer";
     );
 
-    /// @brief A cache reference to a shared object (section 2.7). It has no public constructor until its operations
-    /// land.
+    /// @brief A cache reference to a shared object (section 2.7). Each SoftPointer is one soft claim of the target's
+    /// group: after the last SharedPointer is released, the target stays available to `fetch` until every soft claim
+    /// is cleared, or until an allocation would otherwise exceed the heap limit. At that point the runtime drops every
+    /// target that only soft claims hold, collects, and traps only if the allocation still does not fit. Strong owner
+    /// claims always take precedence. Tasks may share a SoftPointer whose target type is deeply immutable.
     .[Final, Since("0.3.1")]
     export let SoftPointer = class<T>:ManagedPointer (
-        let init = func {
+        last group: SharedGroup<T>;
+        let cleared: bool = false;
+
+        /// @brief A soft claim of `strong`'s target. `strong` stays an owner claim.
+        export let init = func(strong: SharedPointer<T>) {
             super.init();
+            last joined = strong.group_of(Claim.Counted);
+            last candidate = new SoftCell<T>(strong.read());
+            match (joined.slot) {
+                Slot.Owned(_) => {},
+                Slot.Kept => {
+                    trap_with_message("invalid state: released SharedPointer");
+                },
+                Slot.Expired => {
+                    trap_with_message("invalid state: released SharedPointer");
+                },
+            }
+            if (joined.kept == nil) {
+                joined.kept = register_soft_cell(candidate);
+            }
+            joined.soft = joined.soft + 1;
+            group = joined;
         };
+
+        /// @brief Returns a new owner claim of the target, or None when this SoftPointer is cleared or the target
+        /// has expired. A program that approaches the heap limit may see different results in optimized and
+        /// unoptimized builds; each build is exact in every tier.
+        export let fetch = func -> optional.Optional<SharedPointer<T>> {
+            if (cleared) {
+                return optional.Optional<SharedPointer<T>>.None;
+            }
+            last current = group;
+            match (current.slot) {
+                Slot.Owned(_) => {
+                    current.owners = current.owners + 1;
+                },
+                Slot.Kept => {
+                    last cell = current.kept;
+                    if (not cell.present) {
+                        current.slot = Slot<T>.Expired;
+                        current.soft = 0;
+                        current.kept = nil;
+                        return optional.Optional<SharedPointer<T>>.None;
+                    }
+                    cell.armed = false;
+                    current.slot = Slot<T>.Owned(cell.target);
+                    current.owners = 1;
+                },
+                Slot.Expired => {
+                    return optional.Optional<SharedPointer<T>>.None;
+                },
+            }
+            return optional.Optional<SharedPointer<T>>.Some(new SharedPointer<T>(current, Claim.Counted));
+        };
+
+        /// @brief Reports whether `fetch` would return a target now. Advisory: a later allocation can drop a target
+        /// that only soft claims hold.
+        export let is_available = func -> bool {
+            if (cleared) {
+                return false;
+            }
+            return match (group.slot) {
+                Slot.Owned(_) => true,
+                Slot.Kept => group.kept.present,
+                Slot.Expired => false,
+            };
+        };
+
+        /// @brief Ends this soft claim; `fetch` on this SoftPointer then returns None. When no owner claim and no
+        /// soft claim remains, the target expires. Clearing again does nothing.
+        export let clear = func {
+            if (cleared) {
+                return;
+            }
+            cleared = true;
+            last current = group;
+            match (current.slot) {
+                Slot.Owned(_) => {
+                    current.soft = current.soft - 1;
+                    if (current.soft == 0) {
+                        current.kept = nil;
+                    }
+                },
+                Slot.Kept => {
+                    current.soft = current.soft - 1;
+                    if (current.soft == 0 || not current.kept.present) {
+                        current.slot = Slot<T>.Expired;
+                        current.soft = 0;
+                        current.kept = nil;
+                    }
+                },
+                Slot.Expired => {},
+            }
+        };
+
+        /// @brief Names the pointer; the target is not shown.
+        export let.override to_string = func -> string => "SoftPointer";
     );
 
     /// @brief An atomically replaced reference to a deeply immutable object (section 2.8). The slot holds one
@@ -367,6 +512,9 @@ export let Pointer = module (
             last incoming = initial.group_of(Claim.Counted);
             match (incoming.slot) {
                 Slot.Owned(_) => {},
+                Slot.Kept => {
+                    trap_with_message("invalid state: released SharedPointer");
+                },
                 Slot.Expired => {
                     trap_with_message("invalid state: released SharedPointer");
                 },
@@ -387,6 +535,9 @@ export let Pointer = module (
             last incoming = value.group_of(Claim.Counted);
             match (incoming.slot) {
                 Slot.Owned(_) => {},
+                Slot.Kept => {
+                    trap_with_message("invalid state: released SharedPointer");
+                },
                 Slot.Expired => {
                     trap_with_message("invalid state: released SharedPointer");
                 },
@@ -396,7 +547,12 @@ export let Pointer = module (
             slot = incoming;
             previous.owners = previous.owners - 1;
             if (previous.owners == 0) {
-                previous.slot = Slot<T>.Expired;
+                if (previous.soft > 0) {
+                    previous.kept.armed = true;
+                    previous.slot = Slot<T>.Kept;
+                } else {
+                    previous.slot = Slot<T>.Expired;
+                }
             }
         };
 
@@ -405,6 +561,9 @@ export let Pointer = module (
             last incoming = value.group_of(Claim.Counted);
             match (incoming.slot) {
                 Slot.Owned(_) => {},
+                Slot.Kept => {
+                    trap_with_message("invalid state: released SharedPointer");
+                },
                 Slot.Expired => {
                     trap_with_message("invalid state: released SharedPointer");
                 },
@@ -423,6 +582,9 @@ export let Pointer = module (
             last incoming = desired.group_of(Claim.Counted);
             match (incoming.slot) {
                 Slot.Owned(_) => {},
+                Slot.Kept => {
+                    trap_with_message("invalid state: released SharedPointer");
+                },
                 Slot.Expired => {
                     trap_with_message("invalid state: released SharedPointer");
                 },
@@ -435,7 +597,12 @@ export let Pointer = module (
             slot = incoming;
             previous.owners = previous.owners - 1;
             if (previous.owners == 0) {
-                previous.slot = Slot<T>.Expired;
+                if (previous.soft > 0) {
+                    previous.kept.armed = true;
+                    previous.slot = Slot<T>.Kept;
+                } else {
+                    previous.slot = Slot<T>.Expired;
+                }
             }
             return true;
         };

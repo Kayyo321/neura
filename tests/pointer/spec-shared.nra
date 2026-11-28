@@ -1,6 +1,6 @@
 // The SharedPointer and WeakPointer examples of docs/lang/Neura0.3.1.md
-// (sections 2.5, 2.6, and 4, and the strong part of 2.7), as written there
-// except that the list field of section 4 is constructed with new.
+// (sections 2.5, 2.6, 2.7, and 4), as written there except that the list
+// field of section 4 is constructed with new.
 let console = import:Std.Io.Console;
 let program = import:Std.Program;
 let optional = import:Std.Core.Optional;
@@ -85,11 +85,25 @@ let App = module:program.Entry (
                 },
             }
         }
-        // Sections 2.7 and 4, the strong part of the SoftPointer example
+        // Sections 2.7 and 4, the SoftPointer example
         {
             let data: int64[] = [10, 20, 30];
+
             let strong: SharedPointer<int64[]> = new(data);
-            console.println("{}", strong.read()[0]);
+            let cache: SoftPointer<int64[]> = new(strong);
+
+            let result = cache.fetch();
+
+            match (result) {
+                optional.Optional.Some(hit) => {
+                    let first = hit.read()[0];
+                    console.println("{}", first);
+                },
+                optional.Optional.None => {
+                    // Reconstruct or reload the cached data.
+                    console.println("none");
+                },
+            }
         }
         return program.ExitCode.Ok;
     };

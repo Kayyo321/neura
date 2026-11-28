@@ -503,7 +503,7 @@ Static use of a managed pointer at the `Std.DynamicForeign` boundary is an error
 | --- | --- | --- | --- |
 | `UniquePointer<T>` | A class or interface (E0418 otherwise) | Stays in its task (`#NotThreadSafe`); a join result moves it | Milestones M5 and M6 |
 | `SharedPointer<T>`, `WeakPointer<T>` | A class, interface, array, or list (E0418 otherwise) | Shared when `T` is deeply immutable and transferable; otherwise stays in its task (E0602) | Implemented (sections 2.5 and 2.6) |
-| `SoftPointer<T>` | A class, interface, array, or list (E0418 otherwise) | Shared when `T` is deeply immutable and transferable; otherwise stays in its task (E0602) | Milestone M4 |
+| `SoftPointer<T>` | A class, interface, array, or list (E0418 otherwise) | Shared when `T` is deeply immutable and transferable; otherwise stays in its task (E0602) | Implemented (section 2.7) |
 | `AtomicPointer<T>` | An `#Immutable` class (E0418 for any other type, E0580 for a mutable class) | Shared | Implemented (section 2.8) |
 | `LockedPointer<T>` | Any type | Shared | Implemented (section 2.9) |
 
@@ -657,12 +657,12 @@ A public `ref_count()` is intentionally excluded from the initial API. Neura's g
 - `release()` ends one claim. A plain alias of a SharedPointer (`let b = a;`) is the same claim, not a new one, so releasing either releases both.
 - A second `release()` of the same claim traps with `invalid state: SharedPointer released twice`. Any other use of a released claim traps with `invalid state: released SharedPointer`.
 - `close()` ends the claim if it is still held and returns `Ok`; closing again does nothing, as `Std.Io.Closeable` requires. So `using (copy = shared.clone()) { ... }` ends the claim when the block is left, in a function whose result is a `Result` (E0473).
-- When the last claim ends, the target *expires*: every WeakPointer to it returns `None`, and the pointer drops its reference so that collection can reclaim the target once nothing else holds it.
+- When the last claim ends and no `SoftPointer` keeps the target (section 2.7), the target *expires*: every WeakPointer to it returns `None`, and the pointer drops its reference so that collection can reclaim the target once nothing else holds it.
 - A claim that is never released keeps the target available for as long as anything can reach its group. Release claims that a weak reference should outlive.
 
 **0.3.1 decision: the target belongs to the pointer.** `new(target)` takes a value that nothing else refers to (E0465): a new object whose constructor does not keep its receiver, an array or list literal, or a local whose only definition is one of these and whose only use is this argument. An `#Immutable` object is accepted when it is new, whatever its constructor does, since it never changes. Only the target itself is checked, not what its fields refer to. The pointer keeps its own handle to a class target, so `destroy` of the object read from it traps with `invalid reference handle: pointer-owned storage is released by collection`. An array target lives on the managed heap, as a `ListPointer`'s array does.
 
-**0.3.1 decision: scoped access.** `with_read<U>(callback: func(T) -> U)` returns the callback's result. `with_mut(callback: func(T) -> void)` takes a callback without a result, because a generic function cannot be overloaded and `void` is not a type argument. While a `with_mut` runs, a `with_mut` or `with_read` of the same target traps with `invalid state: SharedPointer is borrowed by with_mut`. There is no other borrow check: `read()` already returns the target under the ordinary reference rules.
+**0.3.1 decision: scoped access.** `with_read<U>(callback: func(T) -> U)` returns the callback's result. `with_mut(callback: func(T) -> void)` takes a callback without a result, because a generic function cannot be overloaded and `void` is not a type argument. While a `with_mut` runs, a `with_mut` or `with_read` of the same target traps with `invalid state: SharedPointer is borrowed by with_mut`. There is no other borrow check: `read()` already returns the target under the ordinary reference rules. Across tasks, `with_mut` does not wait: while one task's `with_mut` runs, another task's `with_mut` or `with_read` of the same target traps the same way. A target that tasks share is deeply immutable anyway, so there is nothing for `with_mut` to change, and `LockedPointer<T>` (section 2.9) is the way to mutate shared state.
 
 ### Mutability and concurrency
 
@@ -737,7 +737,7 @@ The result never contains an invalid or partially destroyed object.
 
 `is_alive()` is advisory. The target may become unavailable immediately after a successful check, so callers must use `upgrade()` to access it.
 
-**0.3.1 decision.** A target becomes unavailable when its last owner claim ends (section 2.5), never because a collection ran. Until then, a WeakPointer keeps the target allocated, so a weak reference whose owners are never released keeps upgrading. In a single task, `is_alive()` stays true until the program itself ends the last claim.
+**0.3.1 decision.** A target becomes unavailable when it expires (section 2.5): its last owner claim has ended and no `SoftPointer` keeps it (section 2.7). It never becomes unavailable because a collection ran. Until then, a WeakPointer keeps the target allocated, so a weak reference whose owners are never released keeps upgrading. While only SoftPointers keep a target, `upgrade()` succeeds as `fetch()` does, and returns `None` once the runtime has dropped the target at the heap limit. In a single task that uses no SoftPointer, `is_alive()` stays true until the program itself ends the last claim.
 
 ### Safety guarantees
 
@@ -761,6 +761,7 @@ Unlike a strong pointer, a soft reference allows the runtime to discard its targ
 
 | Method | Return type | Behavior |
 |---|---|---|
+| `new(strong)` | `SoftPointer<T>` | A soft claim of the target of the SharedPointer `strong`, which stays an owner claim (0.3.1) |
 | `fetch()` | `Optional<SharedPointer<T>>` | Attempts to obtain a strong owner |
 | `is_available()` | `bool` | Advisory availability check |
 | `clear()` | `void` | Releases the soft reference's retention claim |
@@ -799,6 +800,14 @@ The collector determines whether to retain or clear softly reachable objects.
 
 Strong references always take precedence over soft-reference clearing.
 
+**0.3.1 decision: soft claims and eviction at the heap limit.** Like owners (section 2.5), soft references are counted in claims, and the collector never decides by itself what a program observes:
+
+- Each `SoftPointer` is one soft claim of its target. While an owner claim is held, the target is owned as usual. After the last owner claim ends, a target with a soft claim stays available: `fetch()` returns a new owner claim, and so does `upgrade()` on a WeakPointer of it.
+- `clear()` ends this pointer's claim; `fetch()` on it then returns `None` and `is_available()` returns `false`. Clearing again does nothing. When no owner claim and no soft claim remains, the target expires.
+- The runtime drops a target at one point only: when an allocation would exceed the heap limit (`--max-heap-cells`) after a collection. Then, before the heap-limit trap, it drops every target that only soft claims hold, collects again, and traps only if the allocation still does not fit. Those targets expire: `fetch()` and `upgrade()` return `None` from then on. A target with an owner claim is never dropped. Nothing else, and no timing of collections, drops a target, so a program that does not reach the heap limit never loses one.
+- The heap limit is exact in every tier, so eviction happens at the same point in every tier. A program that uses `SoftPointer` and approaches the heap limit may see different `fetch()` results in optimized and unoptimized builds; each build is exact in every tier. An optimized build can allocate less, for example by reusing the result of a pure call ([IrOptimization.md](../IrOptimization.md#pure-calls)), and so evict at another point or not at all.
+- Tasks may share a SoftPointer whose target type is deeply immutable and transferable. Its methods change the shared claim counts in straight-line field operations, as SharedPointer's do (`tests/pointer/polls.py`), so the operations on one target are totally ordered.
+
 ### Safety guarantees
 
 - No dangling references following cache eviction.
@@ -813,7 +822,7 @@ Soft references do not guarantee cache retention.
 
 Programs must treat every `fetch()` as potentially returning `None`.
 
-Memory-pressure heuristics are runtime policy, not part of the language's deterministic execution guarantees.
+Memory-pressure heuristics are runtime policy, not part of the language's deterministic execution guarantees. In 0.3.1 the only heuristic is eviction at the heap limit, which is deterministic in each build.
 
 ---
 

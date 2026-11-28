@@ -377,9 +377,9 @@ let use = func {
     def test_declared_kinds_keep_the_pointer_boundaries(self):
         kinds = self.SHAREABLE + ("UniquePointer<Mutable>",)
         for kind in kinds:
-            # SharedPointer and WeakPointer have constructors since M2, and
-            # AtomicPointer and LockedPointer since M3.
-            if not kind.startswith(("SharedPointer", "WeakPointer", "AtomicPointer", "LockedPointer")):
+            # SharedPointer and WeakPointer have constructors since M2,
+            # AtomicPointer and LockedPointer since M3, and SoftPointer since M4.
+            if not kind.startswith(("SharedPointer", "WeakPointer", "AtomicPointer", "LockedPointer", "SoftPointer")):
                 with self.subTest(constructor=kind):
                     self.reject(self.KINDS_HEADER + f"""
 let use = func {{
@@ -546,7 +546,10 @@ let probe = func(weak: WeakPointer<Config>) -> bool {
                           ("disassemble", self.image, "-o", assembly), ("assemble", assembly, "-o", assembled)):
             result = self.command(*arguments)
             self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(ir.read_bytes()[:8], b"NEIR\x01\x00\x12\x00")
+        # The NeuraIR file holds the whole Pointer module, whose SoftPointer
+        # registers a soft cell (1.19); the image holds only what the program
+        # reaches, so it stays at NVR 1.12.
+        self.assertEqual(ir.read_bytes()[:8], b"NEIR\x01\x00\x13\x00")
         self.assertTrue(rebuilt.read_bytes() == image, "building from NeuraIR changed the image")
         self.assertTrue(assembled.read_bytes() == image, "assembling the disassembly changed the image")
         self.assertIn("retain-object-storage", assembly.read_text(encoding="utf-8"))
@@ -705,6 +708,257 @@ let use = func -> int {
             with self.subTest(rejected=name):
                 self.reject(declarations + body + "\n", code, message, use, monitor_note=True)
 
+    SOFT_DECLARATIONS = """let optional = import:Std.Core.Optional;
+
+let Blob = class (
+    export last values: int64[list];
+    export let init = func(size: int64) {
+        values = new(0 .. size);
+    };
+);
+
+// Made in a function of its own, so that no slot of main holds the target.
+let make = func(size: int64) -> SharedPointer<Blob> {
+    let made: SharedPointer<Blob> = new(new Blob(size));
+    return made;
+};
+
+let fetched = func(cache: SoftPointer<Blob>) -> string {
+    match (cache.fetch()) {
+        optional.Optional.Some(strong) => {
+            last length = strong.read().values.length;
+            strong.release();
+            return "hit " + length.to_string();
+        },
+        optional.Optional.None => {},
+    }
+    return "miss";
+};
+
+let upgraded = func(weak: WeakPointer<Blob>) -> string {
+    match (weak.upgrade()) {
+        optional.Optional.Some(strong) => {
+            last length = strong.read().values.length;
+            strong.release();
+            return "alive " + length.to_string();
+        },
+        optional.Optional.None => {},
+    }
+    return "gone";
+};
+
+// Grows the reachable heap by one list of `size` cells at a time, keeping
+// only the last one, `rounds` times.
+let pressure = func(rounds: int, size: int64) -> int {
+    let total = 0;
+    for (let round: int = 0; round < rounds; round++) {
+        let block: int64[list] = new(0 .. size);
+        total += block.length;
+    }
+    return total;
+};
+"""
+
+    def test_soft_pointer_keeps_the_target_until_cleared(self):
+        source = program("""
+        let strong = make(3);
+        let cache: SoftPointer<Blob> = new(strong);
+        let other: SoftPointer<Blob> = new(strong);
+        let weak = strong.downgrade();
+        console.println("{} {} {}", cache.is_available(), fetched(cache), cache.to_string());
+        strong.release();
+        console.println("{} {} {} {}", cache.is_available(), weak.is_alive(), fetched(cache), upgraded(weak));
+        cache.clear();
+        cache.clear();
+        console.println("{} {} {} {}", cache.is_available(), fetched(cache), other.is_available(), fetched(other));
+        other.clear();
+        console.println("{} {} {}", other.is_available(), weak.is_alive(), upgraded(weak));
+        if (args.length != 0) {
+            let again: SoftPointer<Blob> = new(strong);
+        }
+""", self.SOFT_DECLARATIONS)
+        expected = ("true hit 3 SoftPointer\ntrue true hit 3 alive 3\nfalse miss true hit 3\n"
+                    "false false gone\n")
+        for flags in ((), ("--no-optimize",)):
+            self.build(source, *flags)
+            self.assert_counts_agree(self.run_modes(0, expected))
+            self.run_modes(134, expected, "invalid state: released SharedPointer", ("again",))
+
+    def soft_limit(self, low, high, completes):
+        """The smallest --max-heap-cells in [low, high] at which `completes`
+        holds for a tier-0 run, by bisection; `completes` must be monotonic."""
+        self.assertTrue(completes(high), f"the run does not complete at {high} cells")
+        self.assertFalse(completes(low), f"the run completes at {low} cells")
+        while high - low > 1:
+            middle = (low + high) // 2
+            if completes(middle):
+                high = middle
+            else:
+                low = middle
+        return high
+
+    def run_tier0(self, limit, args=()):
+        return self.command("run", "--runtime=off", "--gpu=off", "--deny-native", "--tier=0", "--jit=off",
+                            "--max-heap-cells", limit, self.image, "--", *args,
+                            env=dict(os.environ, NEURA_TIER3="off"))
+
+    def test_soft_pointer_eviction_at_the_heap_limit(self):
+        source = program("""
+        let strong = make(1000);
+        let cache: SoftPointer<Blob> = new(strong);
+        let small: SoftPointer<Blob> = new(make(10));
+        let kept = make(20);
+        let held: SoftPointer<Blob> = new(kept);
+        if (args[0] == "released") {
+            strong.release();
+        }
+        console.println("{} {}", pressure(20, 1000), cache.is_available());
+        console.println("{} {} {}", fetched(cache), fetched(small), fetched(held));
+        if (args[0] == "large") {
+            strong.release();
+            console.println("{}", pressure(1, 100000));
+        }
+""", self.SOFT_DECLARATIONS)
+        for flags in ((), ("--no-optimize",)):
+            with self.subTest(flags=flags):
+                self.build(source, *flags)
+                # The smallest heap in which the released run completes: the
+                # soft target is evicted under the pressure, while the target
+                # held by `kept` and the small group whose only SharedPointer
+                # is unreachable but unreleased are not.
+                limit = self.soft_limit(1000, 100000, lambda cells: self.run_tier0(
+                    cells, ("released",)).returncode == 0)
+                evicted = "20000 false\nmiss hit 10 hit 20\n"
+                self.assert_counts_agree(self.run_modes(0, evicted, args=("released",),
+                                                        limits=("--max-heap-cells", str(limit))))
+                # Strong owner claims take precedence: the same heap traps.
+                self.run_modes(137, "", "heap limit exceeded", ("kept",), limits=("--max-heap-cells", str(limit)))
+                # With room, nothing is evicted.
+                self.run_modes(0, "20000 true\nhit 1000 hit 10 hit 20\n", args=("kept",),
+                               limits=("--max-heap-cells", "100000"))
+                # Eviction that cannot free enough still traps.
+                self.run_modes(137, "20000 true\nhit 1000 hit 10 hit 20\n", "heap limit exceeded", ("large",),
+                               limits=("--max-heap-cells", "100000"))
+                # One cell less than the limit traps in every tier too.
+                self.run_modes(137, "", "heap limit exceeded", ("released",),
+                               limits=("--max-heap-cells", str(limit - 1)))
+
+    def test_soft_pointer_results_may_differ_between_builds(self):
+        # Neura0.3.1.md 2.7 and IrOptimization.md "Resources": an optimized
+        # build reuses the second call of the pure `measure`, so it allocates
+        # once; the unoptimized build allocates again under pressure and
+        # evicts. Each build is exact in every tier.
+        literal = ", ".join(["0"] * 1500)
+        self.build(program("""
+        let strong = make(1000);
+        let cache: SoftPointer<Blob> = new(strong);
+        strong.release();
+        let first = measure(0);
+        let text = "abcdefgh";
+        for (let round: int = 0; round < 7; round++) {
+            text = text .. text;
+        }
+        let second = measure(0);
+        console.println("{} {} {}", first + second, text == "", cache.is_available());
+""", self.SOFT_DECLARATIONS + """
+// Pure: it writes only the list it allocates.
+let measure = func(size: int) -> int {
+    let values: int64[list] = new([""" + literal + """]);
+    return values.length + size;
+};
+"""))
+        optimized = self.image.read_bytes()
+        self.build(self.source.read_text(encoding="utf-8"), "--no-optimize")
+        unoptimized = self.image.read_bytes()
+        found = None
+        for cells in range(2000, 12000, 100):
+            outputs = []
+            for image in (optimized, unoptimized):
+                self.image.write_bytes(image)
+                result = self.run_tier0(cells)
+                outputs.append(result.stdout if result.returncode == 0 else None)
+            if None not in outputs and outputs[0] != outputs[1]:
+                found = cells
+                break
+        self.assertIsNotNone(found, "no heap limit separates the builds")
+        limits = ("--max-heap-cells", str(found))
+        self.image.write_bytes(optimized)
+        self.assert_counts_agree(self.run_modes(0, "3000 false true\n", limits=limits))
+        self.image.write_bytes(unoptimized)
+        self.assert_counts_agree(self.run_modes(0, "3000 false false\n", limits=limits))
+
+    def test_soft_pointers_cross_tasks_with_immutable_targets(self):
+        self.build(program("""
+        let strong: SharedPointer<Config> = new(new Config(7));
+        let cache: SoftPointer<Config> = new(strong);
+        strong.release();
+        scope {
+            last a = spawn probe(cache);
+            last b = spawn probe(cache);
+            console.println("{} {}", a.join(), b.join());
+        }
+        cache.clear();
+        console.println("{}", cache.is_available());
+""", """let optional = import:Std.Core.Optional;
+
+.Immutable
+let Config = class (
+    export last level: int;
+    export let init = func(value: int) {
+        level = value;
+    };
+);
+
+let probe = func(cache: SoftPointer<Config>) -> int {
+    match (cache.fetch()) {
+        optional.Optional.Some(strong) => {
+            last level = strong.read().level;
+            strong.release();
+            return level;
+        },
+        optional.Optional.None => {},
+    }
+    return 0;
+};
+"""))
+        for quantum in ("1", "1024"):
+            self.assert_counts_agree(self.run_modes(0, "7 7\nfalse\n", limits=("--task-quantum", quantum)))
+        self.reject(POINTER + """
+let Box = class (
+    export let count: int = 0;
+);
+let peek = func(cache: SoftPointer<Box>) -> bool => cache.is_available();
+let use = func(cache: SoftPointer<Box>) -> bool {
+    scope {
+        last task = spawn peek(cache);
+        return task.join();
+    }
+};
+""", "E0602", "", "spawn peek(cache)",
+                    notes=("a SoftPointer crosses tasks only when its target type is deeply immutable",))
+
+    def test_soft_pointer_images_declare_nvr_1_13(self):
+        self.build(program("""
+        let strong = make(2);
+        let cache: SoftPointer<Blob> = new(strong);
+        console.println("{}", cache.is_available());
+""", self.SOFT_DECLARATIONS))
+        image = self.image.read_bytes()
+        self.assertEqual(int.from_bytes(image[6:8], "little"), 13)
+        assembly = self.path / "soft.nvra"
+        assembled = self.path / "assembled.nvr"
+        for arguments in (("disassemble", self.image, "-o", assembly), ("assemble", assembly, "-o", assembled)):
+            result = self.command(*arguments)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("register-soft-cell", assembly.read_text(encoding="utf-8"))
+        self.assertTrue(assembled.read_bytes() == image, "assembling the disassembly changed the image")
+        older = bytearray(image)
+        older[6] = 12
+        (self.path / "older.nvr").write_bytes(bytes(older))
+        result = self.command("run", "--runtime=off", "--gpu=off", self.path / "older.nvr")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the image uses NVR 1.13 features but declares 1.12", result.stderr)
+
     def test_const_pointer_stays_in_its_task(self):
         # A Pointer to the same storage can still change it, so a read view is
         # not shared with another task, whatever its value type.
@@ -858,9 +1112,9 @@ let Proofs = module (
         ir = self.path / "mixed.nir"
         result = self.command("emit-ir", self.source, "-o", ir)
         self.assertEqual(result.returncode, 0, result.stderr)
-        # The Pointer module's own SharedPointer retains object storage
-        # (NeuraIR 1.18), so a program that imports it is written as 1.18.
-        self.assertEqual(ir.read_bytes()[:8], b"NEIR\x01\x00\x12\x00")
+        # The Pointer module's own SoftPointer registers a soft cell (NeuraIR
+        # 1.19), so a program that imports it is written as 1.19.
+        self.assertEqual(ir.read_bytes()[:8], b"NEIR\x01\x00\x13\x00")
         listing = self.command("emit-ir", "--no-optimize", ir)
         self.assertEqual(listing.returncode, 0, listing.stderr)
         self.assertIn("non_nil_uses {", listing.stdout)

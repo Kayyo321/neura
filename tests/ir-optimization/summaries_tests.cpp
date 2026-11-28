@@ -657,6 +657,43 @@ NEURA_TEST(verifier, rejects_a_host_contract_that_breaks_its_schema) {
     check(host_effects(reread.symbols[binding]).has_value(), "the contract survives the .nir file");
 }
 
+
+// Every allocation counts as writing the fields of the soft-pointer cell, which
+// the runtime clears at the heap limit, so no pass moves a read of them across
+// an allocation; a body that allocates nothing writes none of them.
+NEURA_TEST(structure, allocation_writes_the_soft_cell_fields) {
+    const auto program = prepared({summaries(environment) / "soft.nra"});
+    std::set<SymbolId> soft_fields;
+    for (SymbolId id = 0; id < program.symbols.size(); ++id) {
+        const auto& field = program.symbols[id];
+        if (field.kind == SymbolKind::Field && field.owner < program.symbols.size() &&
+            program.symbols[field.owner].name.starts_with("SoftCell<"))
+            soft_fields.insert(id);
+    }
+    check_equal(soft_fields.size(), std::size_t{3}, "the soft cell of SoftPointer<int64[list]> has three fields");
+    const optimization::EffectAnalysis effects(program);
+    const auto& allocating = effects.function(find_symbol(program, "Soft.allocating"));
+    check(allocating.allocates, "the allocating function allocates");
+    for (const auto field : soft_fields)
+        check(allocating.field_writes.contains(field), "an allocation writes " + program.symbols[field].name);
+    const auto& arithmetic = effects.function(find_symbol(program, "Soft.arithmetic"));
+    check(!arithmetic.allocates && arithmetic.field_writes.empty(), "arithmetic writes no field");
+    // The method of the instance the program uses.
+    SymbolId method = no_symbol;
+    for (SymbolId id = 0; id < program.symbols.size(); ++id) {
+        const auto& item = program.symbols[id];
+        if (item.kind == SymbolKind::Function && item.name == "is_available" && item.owner < program.symbols.size() &&
+            program.symbols[item.owner].name == "SoftPointer<int64[list]>")
+            method = id;
+    }
+    check(method != no_symbol, "SoftPointer<int64[list]>.is_available is in the program");
+    const auto& available = effects.function(method);
+    check(std::ranges::any_of(soft_fields, [&](SymbolId field) { return available.field_reads.contains(field); }),
+          "is_available reads the soft cell");
+    check(!allocating.preserves(available), "an allocation does not preserve a read of the soft cell");
+    check(arithmetic.preserves(available), "arithmetic preserves it");
+}
+
 // The standard library declares the contract with #HostEffects; lowering turns
 // the tag into the attribute and the summary reads it. The library is copied
 // so that one binding can carry the tag.

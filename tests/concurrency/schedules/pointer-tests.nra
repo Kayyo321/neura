@@ -1,7 +1,9 @@
-// LockedPointer and AtomicPointer shared between tasks, under schedule
-// exploration in both builds: updates under the lock are exact, and every
-// value an AtomicPointer hands out is a live target.
+// LockedPointer, AtomicPointer and SoftPointer shared between tasks, under
+// schedule exploration in both builds: updates under the lock are exact,
+// every value an AtomicPointer hands out is a live target, and the owner and
+// soft claims of one target stay exact while tasks fetch and release them.
 let test = import:Std.Test;
+let optional = import:Std.Core.Optional;
 let.promote _ = import:Std.Core.Pointer;
 
 let PointerTests = module (
@@ -54,6 +56,42 @@ let PointerTests = module (
             seen.release();
         }
         return valid;
+    };
+
+    // Fetches the cached target `rounds` times, releasing each claim, and
+    // counts the hits.
+    let hits = func(cache: SoftPointer<Version>, rounds: int) -> int {
+        let found = 0;
+        for (let i: int = 0; i < rounds; i++) {
+            match (cache.fetch()) {
+                optional.Optional.Some(strong) => {
+                    found += strong.read().number;
+                    strong.release();
+                },
+                optional.Optional.None => {},
+            }
+        }
+        return found;
+    };
+
+    export let test_soft_claims_stay_exact = func() -> void {
+        let strong: SharedPointer<Version> = new(new Version(1));
+        let first: SoftPointer<Version> = new(strong);
+        let second: SoftPointer<Version> = new(strong);
+        let weak = strong.downgrade();
+        strong.release();
+        let total = 0;
+        scope {
+            last a = spawn hits(first, 6);
+            last b = spawn hits(second, 6);
+            total = a.join() + b.join();
+        }
+        test.assert_equal_int32(12, total);
+        test.assert(weak.is_alive());
+        first.clear();
+        test.assert(second.is_available() && weak.is_alive());
+        second.clear();
+        test.assert(!weak.is_alive());
     };
 
     export let test_locked_updates_are_exact = func() -> void {
