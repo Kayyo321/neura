@@ -1153,7 +1153,9 @@ export let H2 = module (
         };
 
         /// @brief Sends GOAWAY, ends this end's writing side, reads and discards what the server still sends until it
-        /// closes too, for at most `connection_buffer` octets and one second, then closes the connection. So frames
+        /// closes too, for at most `connection_buffer` octets and one second (64 reads without the clock), then
+        /// closes the connection. The GOAWAY write itself has no timeout over h2c, since TCP writes have none; over
+        /// TLS it is bounded by the stream's write timeout, 30 seconds by default. So frames
         /// left unread, such as a RST_STREAM after a complete answer, do not make this end's system reset the
         /// connection under the server. Closing again does nothing.
         .NoDiscard
@@ -1854,8 +1856,8 @@ export let H2 = module (
     };
 
     /// @brief Half-closes `wire` when it is a `TcpTransport` or a `TlsStream`, then reads and discards until the peer
-    /// closes, `limit` octets were read, a read fails, or one second passed (each read waits at most one second when
-    /// the clock cannot be read).
+    /// closes, `limit` octets were read, a read fails, or one second passed. Without the clock each read waits at
+    /// most one second, and the drain makes at most 64 reads.
     let drain = func(wire: Transport<uint8[list], uint8[list]>, limit: int) {
         if (wire is tcp_wire: TcpTransport) {
             if (is_err(tcp_wire.stream.shutdown_write())) {
@@ -1871,7 +1873,12 @@ export let H2 = module (
         last budget: int64 = 1000000000;
         last started = system_clock.create().monotonic();
         let octets = 0;
+        let reads = 0;
         while (octets < limit) {
+            reads++;
+            if (is_clock_err(started) && reads > 64) {
+                return;
+            }
             let left = budget;
             match (started) {
                 Result.Ok(at) => {
@@ -1904,6 +1911,12 @@ export let H2 = module (
                 },
             }
         }
+    };
+
+    /// @brief Whether a clock reading failed.
+    let is_clock_err = func(reading: Result<duration.Duration>) -> bool => match (reading) {
+        Result.Ok(_) => false,
+        Result.Err(_) => true,
     };
 
     /// @brief A nonnegative wait, or the trap of a negative one.
