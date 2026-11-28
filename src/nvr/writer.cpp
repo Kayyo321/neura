@@ -381,6 +381,11 @@ std::uint16_t required_minor_version(const Image& image) {
     for (const auto& function : image.functions)
         for (const auto& block : function.blocks)
             for (const auto& exit : block.exits)
+                if (exit.kind == ExitKind::State && exit.operation == StateOp::RegisterSoftCell)
+                    return soft_minor_version;
+    for (const auto& function : image.functions)
+        for (const auto& block : function.blocks)
+            for (const auto& exit : block.exits)
                 if (exit.kind == ExitKind::State && exit.operation == StateOp::RetainObjectStorage)
                     return object_storage_minor_version;
     if (!image.transferable_cell_layouts.empty()) return pointer_minor_version;

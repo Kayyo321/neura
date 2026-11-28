@@ -37,8 +37,12 @@ Minor version 11 adds the private Cell-storage operation 37 and a trap reason fo
 
 Minor version 12 adds the private object-storage operation 38 of shared pointers. [Shared pointer storage](#shared-pointer-storage-112)
 
+### Version 1.13
+
+Minor version 13 adds the soft-pointer cell registration, operation 39. [Soft pointer cells](#soft-pointer-cells-113)
+
 - A writer emits the lowest minor version whose features the image uses. A writer that re-encodes a loaded image keeps at least the minor version the image declared.
-- The loader accepts major version 1 with minor versions 0 through 11. A feature newer than the version declared by the image makes the image malformed.
+- The loader accepts major version 1 with minor versions 0 through 13. A feature newer than the version declared by the image makes the image malformed.
 - An unknown required section or graph profile produces an unsupported-image error. A recognized version can carry unknown optional sections. The loader keeps their bytes so that re-encoding the image reproduces them; execution ignores them. A known section must carry the required flag given in the table below. Executable sections never reference optional sections.
 
 | Tag | Contents | Required |
@@ -287,6 +291,7 @@ The state-operation exit provides checked storage primitives. Its immediate is z
 | 36 (1.10) | Append run | Run kind, 0 through 4 | List, `int32` index, `int32` exclusive end, element words, and a source in byte runs | `int32` index before the loop increment ([Managed list runs](#managed-list-runs-110)) |
 | 37 (1.11) | Retain Cell storage | Zero | One object reference | An independent handle of the operand type ([Managed pointer storage](#managed-pointer-storage-111)) |
 | 38 (1.12) | Retain object storage | Zero | One object reference | An independent handle of the operand type ([Shared pointer storage](#shared-pointer-storage-112)) |
+| 39 (1.13) | Register soft cell | Zero | One object reference | The operand ([Soft pointer cells](#soft-pointer-cells-113)) |
 
 Text operations address UTF-8 bytes at the VM boundary. Constructing text checks UTF-8 validity before publishing the result. Operation 13 accepts a byte list, which can grow as text is assembled. Language text indexing can have its own rules implemented above these byte operations. Arrays have fixed length after allocation. List removal shifts later elements left. Every list carries a structural version that starts at zero when the list is allocated and grows by one, modulo 2^64, with each successful append or removal; writing an element does not change it. A for-each loop compares versions to detect modification. Reads and writes check indices and types before accessing storage. Allocation and growth check size arithmetic and run limits before committing. Operation 23 checks the requested length against storage and heap limits before allocating. Freeing an object invalidates its handle after language cleanup has completed.
 
@@ -382,6 +387,10 @@ Trap reason 6 reports an index-out-of-bounds trap with detail `stale ListPointer
 ### Shared pointer storage (1.12)
 
 `retain-object-storage` takes one live class instance, the target of a `SharedPointer`, and returns a private storage handle to it, as `retain-cell-storage` does for a Cell: a fresh handle for an original handle, and the same handle for a storage handle. The original handle and the storage handle name the same data. `free-object` on a storage handle traps with `invalid reference handle: pointer-owned storage is released by collection`, so `destroy` through a handle that a shared pointer gave out cannot invalidate its target. The operation traps on a region entry and on a scheduler object, as `retain-cell-storage` does. The writer selects 1.12 for an image that uses it, and the loader and assembler reject it in an image declaring an earlier version.
+
+### Soft pointer cells (1.13)
+
+`register-soft-cell` takes the cell that holds a `SoftPointer` target and returns it. The cell is an object with exactly three fields: field 0 of any type (the target), and fields 1 (`armed`) and 2 (`present`) of type `bool`; any other operand traps with `invalid reference handle`, as does a region entry with `invalid region`. The runtime keeps the registered cells in registration order. The registry is not a root: when a collection reclaims a cell, its registration goes with it. When a request does not fit in `--max-heap-cells` after the collection it caused, the runtime clears every registered cell whose `armed` field is true, in registration order: field 0 becomes nil when its type is a reference and keeps its bits otherwise, and fields 1 and 2 become false. If it cleared any cell, it collects again, and it traps with HeapLimit only if the request still does not fit ([NVM](NVM.md#garbage-collection)). The writes are the runtime's, as a collection is, and run at the same request in every tier. The writer selects 1.13 for an image that uses the operation, and the loader and assembler reject it in an image declaring an earlier version.
 
 ### Kernels (1.6)
 

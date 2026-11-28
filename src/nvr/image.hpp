@@ -19,7 +19,7 @@ inline constexpr std::uint16_t major_version = 1;
 // The highest minor version of major version 1 that this code reads and
 // writes. The writer emits the lowest minor version whose features the image
 // uses, so images that need nothing newer stay byte-identical to 1.0.
-inline constexpr std::uint16_t minor_version = 12;
+inline constexpr std::uint16_t minor_version = 13;
 // The minor version that adds the class hook operations HookEnter and
 // HookLeave (docs/design/Hooks030.md). The lead may renumber it at merge.
 inline constexpr std::uint16_t hooks_minor_version = 8;
@@ -31,6 +31,9 @@ inline constexpr std::uint16_t pointer_minor_version = 11;
 // The minor version that adds RetainObjectStorage, the private storage handle
 // of an object that a shared pointer owns.
 inline constexpr std::uint16_t object_storage_minor_version = 12;
+// The minor version that adds RegisterSoftCell, the soft-pointer cell that
+// the runtime clears when the heap limit would otherwise be exceeded.
+inline constexpr std::uint16_t soft_minor_version = 13;
 inline constexpr std::uint32_t graph_profile = 1;
 
 enum class TypeKind : std::uint8_t {
@@ -223,14 +226,22 @@ enum class StateOp : std::uint8_t {
     RetainCellStorage = 37,
     // NVR 1.12. Produces a private managed handle to a class instance's
     // existing storage, as RetainCellStorage does for a Cell.
-    RetainObjectStorage = 38
+    RetainObjectStorage = 38,
+    // NVR 1.13. Registers a soft-pointer cell: an object of exactly three
+    // fields, the target (any type), the bool `armed`, and the bool
+    // `present`; another operand traps with InvalidHandle. When an
+    // allocation would exceed the heap limit after a collection, the runtime
+    // clears every armed cell (the target to nil when it is a reference,
+    // `armed` and `present` to false), collects again, and traps only if the
+    // request still does not fit. The result is the operand.
+    RegisterSoftCell = 39
 };
 
 enum class AppendRunKind : std::uint32_t {
     Repeat = 0, ByteRange = 1, TextRange = 2, TextFieldRange = 3, TextQuadRange = 4
 };
 
-inline constexpr std::uint8_t state_op_count = 39;
+inline constexpr std::uint8_t state_op_count = 40;
 
 // The most events a task can have open at once.
 inline constexpr std::size_t max_hook_events = 64;

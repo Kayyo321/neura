@@ -227,7 +227,11 @@ enum class IrOp {
     // NeuraIR 1.18. Produces a private handle to the storage of a live class
     // instance that a shared pointer owns, so that destroy through another
     // handle cannot invalidate it. Its result and operand share a type.
-    RetainObjectStorage = 77
+    RetainObjectStorage = 77,
+    // NeuraIR 1.19. Registers the soft-pointer cell of a shared target with
+    // the runtime, which clears the cell when the heap limit would otherwise
+    // be exceeded. Its result is its operand.
+    RegisterSoftCell = 78
 };
 
 // A MakeClosure (or its specialized Allocate) carries the written

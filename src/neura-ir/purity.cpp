@@ -627,6 +627,7 @@ private:
         case IrOp::Allocate:
         case IrOp::RetainCellStorage:
         case IrOp::RetainObjectStorage:
+        case IrOp::RegisterSoftCell:
         case IrOp::Collection:
         case IrOp::RepeatCollection:
         case IrOp::Tuple:

@@ -2983,6 +2983,18 @@ IrNode Lowering::call(const Expr& expr, Context& context, const IrType* expected
         return retained;
     }
     if (!expr.operands.empty() && expr.operands.front().kind == ExprKind::Name &&
+        expr.operands.front().text == "register_soft_cell" &&
+        trusted_pointer_declaration(program_, lexical_owner(context))) {
+        if (expr.operands.size() != 2 || !expr.type_arguments.empty() || !expr.labels.empty())
+            throw Diagnostic(expr.span, "register_soft_cell takes one cell and no type arguments").with_code("E0407");
+        auto soft = value(expr.operands[1], context);
+        if (soft.type.kind != TypeKind::Object)
+            throw Diagnostic(soft.span, "register_soft_cell requires a soft cell object").with_code("E0403");
+        auto registered = node(IrOp::RegisterSoftCell, expr.span, soft.type);
+        registered.operands.push_back(std::move(soft));
+        return registered;
+    }
+    if (!expr.operands.empty() && expr.operands.front().kind == ExprKind::Name &&
         expr.operands.front().text == "retain_object_storage" &&
         trusted_pointer_declaration(program_, lexical_owner(context))) {
         if (expr.operands.size() != 2 || !expr.type_arguments.empty() || !expr.labels.empty())

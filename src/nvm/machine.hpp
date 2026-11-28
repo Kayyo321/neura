@@ -558,6 +558,14 @@ public:
     // The largest live heap size reached so far, in the cells of
     // RunLimits::max_heap_cells.
     std::uint64_t peak_heap_cells() const;
+    // Test-only: the collections run so far, and the soft cells the heap
+    // limit cleared (NVM.md, soft pointers). Neither is part of the
+    // deterministic contract: when a collection runs is runtime policy.
+    std::uint64_t collections() const;
+    std::uint64_t soft_evictions() const;
+    // Test-only: the live size at which the next allocation collects. It
+    // never exceeds RunLimits::max_heap_cells.
+    std::uint64_t next_collection() const;
     // The live and the largest number of region cells (NVR 1.7); zero for a
     // run that never entered a region.
     std::uint64_t live_stack_cells() const;

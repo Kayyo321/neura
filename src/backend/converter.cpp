@@ -3599,6 +3599,10 @@ Operand FunctionCompiler::expression(const IrNode& node) {
         auto target = expression(node.operands.front());
         return state(nvr::StateOp::RetainObjectStorage, 0, {target}, target.type, node.span);
     }
+    case IrOp::RegisterSoftCell: {
+        auto soft = expression(node.operands.front());
+        return state(nvr::StateOp::RegisterSoftCell, 0, {soft}, soft.type, node.span);
+    }
     case IrOp::CollectionVersion: {
         auto list = expression(node.operands.front());
         return state(nvr::StateOp::ReadVersion, 0, {list}, c_.scalar(nvr::TypeKind::Unsigned, 64), node.span);

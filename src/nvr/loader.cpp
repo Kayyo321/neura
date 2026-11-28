@@ -1459,6 +1459,13 @@ void Validator::state(const Function& function, const Exit& exit,
         require_kind(0, {TypeKind::Object});
         require_slot_type([&](std::uint32_t slot) { return slot == args[0].type; }, "the cell argument type");
         break;
+    case StateOp::RegisterSoftCell:
+        arity(1);
+        zero_immediate();
+        if (image_.minor_version < soft_minor_version) invalid(where + ": registering a soft cell requires NVR 1.13");
+        require_kind(0, {TypeKind::Object});
+        require_slot_type([&](std::uint32_t slot) { return slot == args[0].type; }, "the soft cell argument type");
+        break;
     case StateOp::RetainObjectStorage:
         arity(1);
         zero_immediate();
