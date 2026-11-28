@@ -724,7 +724,7 @@ export let H2 = module (
         /// stream that stays open is a long call, which `max_concurrent` bounds, not an idle connection. Past it a
         /// server ends the connection with GOAWAY NO_ERROR, and a client's read fails with TimedOut; a client's
         /// quiet stream, such as a WebSocket or a watch, is never ended by it. Without the clock it bounds each read made while no
-        /// stream is open. Zero waits without limit, which only an explicit `with_timeouts` sets: it lets a silent
+        /// stream is open, and 64 such reads in a row end the connection. Zero waits without limit, which only an explicit `with_timeouts` sets: it lets a silent
         /// peer hold the connection forever, so it suits only a peer that is trusted. A stream's own read timeout
         /// also bounds the reads made for it.
         .Since("0.3.1")
@@ -1394,8 +1394,8 @@ export let H2 = module (
     /// @brief How long each read of a connection may wait: the preface and first SETTINGS within the preface timeout
     /// as a whole (on a server), then the idle timeout, counted as a whole from when the connection last had no
     /// stream open, and only while it has none (on a server, and on a client when `count_streams`). A stream's own
-    /// wait (`set_read_timeout`) bounds the reads made for it too. Without the clock the limits apply per read, and
-    /// the preface may take at most 16 reads.
+    /// wait (`set_read_timeout`) bounds the reads made for it too. Without the clock the limits apply per read, the
+    /// preface may take at most 16 reads, and a connection with no stream open at most 64.
     .[Final, NotThreadSafe]
     let WaitGuard = class implements session.ReadGuard (
         last wire: Transport<uint8[list], uint8[list]>;
@@ -1404,6 +1404,7 @@ export let H2 = module (
         last count_streams: bool;
         let in_preface: bool;
         let preface_reads: int = 0;
+        let idle_reads: int = 0;
         let started: Optional<duration.Duration> = Optional<duration.Duration>.None;
         let idle_since: Optional<duration.Duration> = Optional<duration.Duration>.None;
         /// @brief The wait of the stream whose operation reads, while it reads.
@@ -1448,6 +1449,7 @@ export let H2 = module (
                 }
             } else if (idle.is_zero() || (count_streams && open_streams > 0)) {
                 idle_since = Optional<duration.Duration>.None;
+                idle_reads = 0;
             } else if (not count_streams) {
                 limit = Optional<duration.Duration>.Some(idle);
             } else {
@@ -1464,6 +1466,12 @@ export let H2 = module (
                         limit = Optional<duration.Duration>.Some(left);
                     },
                     Optional.None => {
+                        // Without the clock: each read waits at most the idle timeout, and 64 reads with no stream
+                        // open end the connection, so a PING now and then cannot keep it.
+                        idle_reads++;
+                        if (idle_reads > 64) {
+                            return Result<Unit>.Err(waited_too_long("the connection made 64 reads with no stream open"));
+                        }
                         limit = Optional<duration.Duration>.Some(idle);
                     },
                 }

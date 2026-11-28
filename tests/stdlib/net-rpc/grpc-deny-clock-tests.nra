@@ -185,4 +185,69 @@ let GrpcDenyClockTests = module (
         let _ = listener.close();
         test.assert(sent < 300);
     };
+
+    // Without the clock idle time cannot be measured, so a connection with no open stream may make at most 64
+    // reads (RULINGS-20, the deny-clock idle fix): a client that only pings is closed after them.
+    let frame = func(kind: int, stream: int, payload: uint8[list]) -> uint8[list] {
+        last out: uint8[list] = new([((payload.length >> 16) & 255) as uint8, ((payload.length >> 8) & 255) as uint8,
+            (payload.length & 255) as uint8, kind as uint8, 0, ((stream >> 24) & 127) as uint8,
+            ((stream >> 16) & 255) as uint8, ((stream >> 8) & 255) as uint8, (stream & 255) as uint8]);
+        for (let b in payload) {
+            out.append(b);
+        }
+        return out;
+    };
+
+    // Sends the preface, then a PING at a time, pausing on a short read; reports whether the server closed.
+    let pinger = func(port: int) -> string {
+        match (streams.connect("127.0.0.1", port, duration.of_seconds(5))) {
+            result.Result.Ok(stream) => {
+                last hello = strings.to_bytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+                for (let b in frame(4, 0, new)) {
+                    hello.append(b);
+                }
+                let _ = stream.write(hello);
+                stream.read_timeout = duration.of_millis(20);
+                for (let i = 0; i < 150; i++) {
+                    if (is_err_unit(stream.write(frame(6, 0, new([1, 2, 3, 4, 5, 6, 7, 8]))))) {
+                        let _ = stream.close();
+                        return "closed";
+                    }
+                    let reading = true;
+                    while (reading) {
+                        match (stream.read(4096)) {
+                            result.Result.Ok(chunk) => {
+                                if (chunk.length == 0) {
+                                    let _ = stream.close();
+                                    return "closed";
+                                }
+                            },
+                            result.Result.Err(_) => {
+                                reading = false;
+                            },
+                        }
+                    }
+                }
+                let _ = stream.close();
+                return "still open";
+            },
+            result.Result.Err(problem) => {
+                return "connect failed " + problem.to_string();
+            },
+        }
+    };
+
+    export let test_idle_read_cap_without_the_clock = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let outcome = "";
+        scope {
+            last client = spawn pinger(listener.local_port);
+            last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
+            last server_task = spawn serve_with(connection);
+            outcome = client.join();
+            let _ = server_task.join();
+        }
+        let _ = listener.close();
+        test.assert_equal_string("closed", outcome);
+    };
 );
