@@ -260,6 +260,22 @@ NEURA_TEST(format, names_outside_the_image_make_the_section_unreadable) {
     check(run_captured(loaded).output == run_captured(image).output, "an unreadable NAME section changes no run");
 }
 
+// A value descriptor names a slot, a constant or graph lanes (kinds 0 to 2);
+// the decoder rejects any other kind before a ValueKind is formed from it
+// (docs/design/MemorySafety031.md, gap 14). Offset 57 of the fixture's FUNC
+// record is the kind byte of block 0's host argument.
+NEURA_TEST(format, a_value_descriptor_of_an_unknown_kind_is_rejected) {
+    for (const std::uint8_t kind : {std::uint8_t{3}, std::uint8_t{0xff}}) {
+        auto sections = hello_sections();
+        for (auto& section : sections) {
+            if (section.tag != "FUNC") continue;
+            check_equal(static_cast<unsigned>(section.data.at(57)), 1U, "offset 57 holds a constant's kind");
+            section.data[57] = kind;
+        }
+        expect_rejected(assemble(sections), Kind::Malformed, "invalid value descriptor kind " + std::to_string(kind));
+    }
+}
+
 NEURA_TEST(format, assembly_rejects_non_nil_receiver_for_non_object_values) {
     const auto path = environment.source_dir / "tests" / "expressions" / "nil-elision" / "positive.nra";
     const auto good = build_program({path});
