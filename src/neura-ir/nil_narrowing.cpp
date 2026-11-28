@@ -6,6 +6,7 @@
 #include "host_binding.hpp"
 #include "module_dispatch.hpp"
 #include "nominal.hpp"
+#include "pointer_safety.hpp"
 #include "reference_storage.hpp"
 #include "tags.hpp"
 #include "lexer/lexer.hpp"
@@ -50,6 +51,10 @@ struct Path {
     // Copies made for a match subject or a chained comparison.
     std::map<SymbolId, SymbolId> snapshots;
     std::map<SymbolId, ValueState> values;
+    // Nil tests of a UniquePointer field read through a stable binding: the
+    // binding, the field, and what the test established
+    // (docs/lang/Neura0.3.1.md, UniquePointer).
+    std::map<std::pair<SymbolId, SymbolId>, Nullability> fields;
     ValueState result;
 
     bool operator==(const Path&) const = default;
@@ -71,6 +76,7 @@ void add_path(Paths& paths, Path path) {
         paths.push_back(std::move(path));
     } else {
         retain_agreements(prior->facts, path.facts);
+        retain_agreements(prior->fields, path.fields);
         retain_agreements(prior->snapshots, path.snapshots);
         for (auto& [id, state] : prior->values) {
             const auto other = path.values.find(id);
@@ -258,6 +264,18 @@ private:
         return no_symbol;
     }
 
+    // A UniquePointer field read through a stable binding. Nothing else can
+    // hold that owner, so a nil test of it narrows the field until the field
+    // or the binding is written; the owner's own checks stay the backstop.
+    std::optional<std::pair<SymbolId, SymbolId>> owner_field(const IrNode& node, const Path& path) {
+        if (node.op != IrOp::Field || node.operands.size() != 1 || node.type.kind != TypeKind::Object ||
+            pointer_class(program_, node.type.symbol) != PointerKind::Unique)
+            return std::nullopt;
+        const auto holder = binding(node.operands.front(), path);
+        if (holder == no_symbol) return std::nullopt;
+        return std::pair{holder, node.symbol};
+    }
+
     bool named_local(SymbolId id, std::string_view name) const {
         return id < program_.symbols.size() && program_.symbols[id].kind == SymbolKind::Local &&
             program_.symbols[id].name == name;
@@ -325,7 +343,15 @@ private:
             if (const auto found = path.values.find(node.symbol); found != path.values.end()) return found->second;
             return field_contract(node.symbol);
         }
-        case IrOp::Field: return field_contract(node.symbol);
+        case IrOp::Field: {
+            if (const auto key = owner_field(node, path)) {
+                if (const auto fact = path.fields.find(*key); fact != path.fields.end()) {
+                    if (fact->second == Nullability::NonNil) return {NilState::ProvedNonNil};
+                    return {NilState::MaybeNil, "guarded-nil", &node.span, key->first};
+                }
+            }
+            return field_contract(node.symbol);
+        }
         case IrOp::ClassCast:
             // Keep nil evidence for a stable binding through a class cast.
             // A different target type can fail even for a non-nil input.
@@ -440,7 +466,12 @@ private:
             &statement_->operands.front() == &use)
             warning.suggest("use optional access", *dot, "?.", Applicability::MaybeIncorrect);
         const auto text = source_text(receiver.span).value_or(name);
-        const bool copy = use.op == IrOp::Branch || receiver.op != IrOp::Load || !stable(receiver.symbol);
+        // Binding an owner field in the condition would copy the owner out
+        // (E0461); a nil test of the field itself narrows it.
+        const bool owner_place = receiver.op == IrOp::Field && receiver.type.kind == TypeKind::Object &&
+                                 pointer_class(program_, receiver.type.symbol) == PointerKind::Unique;
+        const bool copy = !owner_place &&
+                          (use.op == IrOp::Branch || receiver.op != IrOp::Load || !stable(receiver.symbol));
         const auto test = copy ? "let guarded_value = " + text + "; guarded_value" : text;
         warning.help("guard the access with 'if (" + test + ") { ... }'");
         // A declaration must keep its binding in the surrounding scope.
@@ -506,6 +537,7 @@ private:
             ? binding(*input, path) : no_symbol;
         path.facts.erase(id);
         path.values.erase(id);
+        std::erase_if(path.fields, [&](const auto& item) { return item.first.first == id; });
         std::erase_if(path.snapshots, [&](const auto& item) { return item.first == id || item.second == id; });
         if (saved != no_symbol) path.snapshots[id] = saved;
         if (id >= program_.symbols.size()) return;
@@ -533,6 +565,11 @@ private:
         if (paths.empty()) return;
         if (cleanup.op == IrOp::Store && cleanup.operands.front().op == IrOp::Load) {
             for (auto& path : paths) overwrite(path, cleanup.operands.front().symbol, nullptr);
+        }
+        if (cleanup.op == IrOp::Store && cleanup.operands.front().op == IrOp::Field) {
+            const auto field = cleanup.operands.front().symbol;
+            for (auto& path : paths)
+                std::erase_if(path.fields, [&](const auto& item) { return item.first.second == field; });
         }
         for (const auto* region : {&cleanup.operands, &cleanup.body, &cleanup.alternative}) {
             for (const auto& child : *region) forget_cleanup_writes(child, paths);
@@ -629,7 +666,21 @@ private:
         Predicate result;
         const auto* subject = tested_reference(test);
         for (auto& path : evaluated.next) {
-            if (subject) {
+            const auto field = subject && test.op != IrOp::ClassIs ? owner_field(*subject, path) : std::nullopt;
+            if (field) {
+                const auto positive = test.text == "==" ? Nullability::Nil : Nullability::NonNil;
+                const auto negative = positive == Nullability::Nil ? Nullability::NonNil : Nullability::Nil;
+                const auto known = path.fields.find(*field);
+                if (known == path.fields.end() || known->second == positive) {
+                    auto yes = path;
+                    yes.fields[*field] = positive;
+                    add_path(result.yes, std::move(yes));
+                }
+                if (known == path.fields.end() || known->second == negative) {
+                    path.fields[*field] = negative;
+                    add_path(result.no, std::move(path));
+                }
+            } else if (subject) {
                 const auto id = binding(*subject, path);
                 const auto positive = test.text == "==" ? Nullability::Nil : Nullability::NonNil;
                 const auto negative = positive == Nullability::Nil ? Nullability::NonNil : Nullability::Nil;
@@ -782,6 +833,13 @@ private:
             evaluated.breaks = unite(std::move(evaluated.breaks), std::move(value.breaks));
             evaluated.continues = unite(std::move(evaluated.continues), std::move(value.continues));
             if (scan == Scan::Diagnostics && DiagnosticSink::current()) operand_warnings(node, i, evaluated.next);
+        }
+        if (node.op == IrOp::Store && node.operands.front().op == IrOp::Field) {
+            // A store to the field, through any reference, ends what a nil
+            // test of it established.
+            const auto field = node.operands.front().symbol;
+            for (auto& path : evaluated.next)
+                std::erase_if(path.fields, [&](const auto& item) { return item.first.second == field; });
         }
         if (node.op == IrOp::Initialize || (node.op == IrOp::Store && node.operands.front().op == IrOp::Load)) {
             const auto id = node.op == IrOp::Initialize ? node.symbol : node.operands.front().symbol;

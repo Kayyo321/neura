@@ -1,0 +1,23 @@
+warning[W0006]: field 'owner' may be nil
+  --> $DIR/field-narrowing-ends.nra:19:21
+   |
+11 |     export let owner: UniquePointer<Point> = nil;
+   |                                              --- initially nil here
+...
+19 |         return take(holder.owner.move());
+   |                     ^^^^^^^^^^^^ may be nil at this access
+   |
+   = help: guard the access with 'if (holder.owner) { ... }'
+help: narrow the reference with an if condition
+
+warning[W0006]: field 'owner' may be nil
+  --> $DIR/field-narrowing-ends.nra:23:21
+   |
+11 |     export let owner: UniquePointer<Point> = nil;
+   |                                              --- initially nil here
+...
+23 |         return take(other.owner.move());
+   |                     ^^^^^^^^^^^ may be nil at this access
+   |
+   = help: guard the access with 'if (other.owner) { ... }'
+help: narrow the reference with an if condition
