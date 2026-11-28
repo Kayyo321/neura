@@ -23,8 +23,13 @@ export let HostCalls = module (
 
     /// @brief An endpoint ID and its bound port, or a host error code.
     export let EndpointOutcome = enum (Ok([int64, int]), Error(uint32));
-    /// @brief A connection ID and the selected ALPN protocol, or a host error code.
-    export let ConnectionOutcome = enum (Ok([int64, string]), Error(uint32));
+    /// @brief A connection ID, the selected ALPN protocol, whether the handshake resumed a session, and the
+    /// peer's numeric address and port; or a host error code.
+    export let ConnectionOutcome = enum (Ok([int64, string, bool, string, int]), Error(uint32));
+    /// @brief Whether a client connection holds a resumable session, its serialized bytes, the ticket lifetime
+    /// in seconds, the issue time in seconds since the epoch, and the session's ALPN protocol; or a host error
+    /// code.
+    export let TicketOutcome = enum (Ok([bool, uint8[list], int64, int64, string]), Error(uint32));
     /// @brief A stream ID, or a host error code.
     export let StreamOutcome = enum (Ok(int64), Error(uint32));
     /// @brief An accepted stream ID and whether it is bidirectional, or a host error code.
@@ -47,10 +52,15 @@ export let HostCalls = module (
     export let accept = func(endpoint: int64, timeout_nanos: int64) -> ConnectionOutcome
         host("neura.net.quic.accept", 1);
 
-    /// @brief Connects to a numeric address, verifying `server_name` against the CA file (empty: system trust).
+    /// @brief Connects to a numeric address, verifying `server_name` against the CA file (empty: system trust),
+    /// and resuming the session `ticket` holds when it is not empty (bytes from `session_ticket`).
     export let connect = func(host: string, port: int, timeout_nanos: int64, server_name: string,
         alpn: string[list], ca_file: string, idle_timeout_nanos: int64, max_payload: int, certificate: string,
-        key: string) -> ConnectionOutcome host("neura.net.quic.connect", 1);
+        key: string, ticket: uint8[list]) -> ConnectionOutcome host("neura.net.quic.connect", 1);
+
+    /// @brief The newest resumable session of a client connection, serialized; none for a server connection or
+    /// before the server's ticket arrived.
+    export let session_ticket = func(connection: int64) -> TicketOutcome host("neura.net.quic.session_ticket", 1);
 
     /// @brief Opens a stream of this side without waiting; `quic.busy` at the peer's stream limit.
     export let open_stream = func(connection: int64, bidirectional: bool) -> StreamOutcome

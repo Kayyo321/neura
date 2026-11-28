@@ -12,6 +12,9 @@
 // - Live connections are serviced on every driver check (BackgroundWork):
 //   data a completed write accepted reaches the peer while only the peer's
 //   read is pending.
+// - Both sides report the peer's address; a client's session ticket resumes
+//   a later connection on both sides, and tickets that are not a session, are
+//   truncated or name another ALPN protocol are refused.
 #include "nvm/provider_internal.hpp"
 #include "nvm/driver.hpp"
 
@@ -24,6 +27,8 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <utility>
+#include <vector>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -177,7 +182,7 @@ int main(int argc, char** argv) {
         const auto port = as_int32(listened.value.elements.at(1));
         const auto connect_args = [&] {
             return std::vector<HostValue>{text("127.0.0.1"), int32_value(port), number(10 * seconds),
-                                          text("localhost"), texts({"spike"}), text(cert), number(30 * seconds), int32_value(1200), text(""), text("")};
+                                          text("localhost"), texts({"spike"}), text(cert), number(30 * seconds), int32_value(1200), text(""), text(""), text("")};
         };
         const auto accepting = f.start("accept", {number(endpoint), number(10 * seconds)});
         const auto quiet_accept = f.wakeups(300);
@@ -362,7 +367,7 @@ int main(int argc, char** argv) {
         const auto stalled_accept = f.start("accept", {number(second_endpoint), number(10 * seconds)});
         {
             HostRequest stalled{901, 0, {text("127.0.0.1"), int32_value(second_port), number(10 * seconds),
-                                         text("localhost"), texts({"spike"}), text(cert), number(30 * seconds), int32_value(1200), text(""), text("")}};
+                                         text("localhost"), texts({"spike"}), text(cert), number(30 * seconds), int32_value(1200), text(""), text(""), text("")}};
             stalled.now = f.clock.now();
             // Never added to the driver: the client's Initial is sent and nothing follows.
             auto never_driven = f.begin.at("neura.net.quic.connect")(stalled);
@@ -374,7 +379,7 @@ int main(int argc, char** argv) {
             // A good client meanwhile is accepted although the stalled one is
             // still in its handshake (RULINGS-06, bug 2).
             const auto good = f.start("connect", {text("127.0.0.1"), int32_value(second_port), number(10 * seconds),
-                                                   text("localhost"), texts({"spike"}), text(cert), number(30 * seconds), int32_value(1200), text(""), text("")});
+                                                   text("localhost"), texts({"spike"}), text(cert), number(30 * seconds), int32_value(1200), text(""), text(""), text("")});
             const auto good_client = first_int(f.take(good));
             const auto good_server = first_int(f.take(stalled_accept));
             const auto good_stream = f.now("open_stream", {number(good_client), scalar(1)});
@@ -410,7 +415,7 @@ int main(int argc, char** argv) {
         const auto connect_with = [&](std::int64_t idle, std::string certificate, std::string private_key) {
             return f.start("connect", {text("127.0.0.1"), int32_value(port), number(10 * seconds), text("localhost"),
                                        texts({"spike"}), text(cert), number(idle), int32_value(1350),
-                                       text(std::move(certificate)), text(std::move(private_key))});
+                                       text(std::move(certificate)), text(std::move(private_key)), text("")});
         };
         // Without a client certificate the server refuses the handshake: no connection is accepted.
         const auto refused_accept = f.start("accept", {number(endpoint), number(seconds)});
@@ -444,7 +449,7 @@ int main(int argc, char** argv) {
         const auto idle_connect = f.start("connect", {text("127.0.0.1"), int32_value(silent_port),
                                                       number(10 * seconds), text("localhost"), texts({"spike"}),
                                                       text(cert), number(300'000'000), int32_value(1200), text(""),
-                                                      text("")});
+                                                      text(""), text("")});
         const auto handshake_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (!(f.done.contains(idle_connect) && g.done.contains(silent_accept))) {
             assert(std::chrono::steady_clock::now() < handshake_deadline);
@@ -464,6 +469,73 @@ int main(int argc, char** argv) {
         expect_code(idle_read, host_error::timed_out, "read on a connection whose peer went silent");
         assert(waited < 15'000);
         std::cout << "PASS a requested idle timeout ends a quiet connection\n";
+        assert(f.now("close", {number(endpoint), number(0), text(""), number(2 * seconds)}).success);
+    }
+    {
+        // Session tickets and resumption without early data, and the peer
+        // address both sides report (A1, RULINGS-06).
+        Fixture f;
+        const auto listened = f.now("listen", {text("127.0.0.1"), int32_value(0), text(cert), text(key),
+                                               texts({"spike"}), number(30 * seconds), int32_value(1200), text("")});
+        assert(listened.success);
+        const auto endpoint = as_int64(listened.value.elements.at(0));
+        const auto port = as_int32(listened.value.elements.at(1));
+        const auto connect_with = [&](std::string ticket, std::vector<std::string> alpn) {
+            return f.start("connect", {text("127.0.0.1"), int32_value(port), number(10 * seconds), text("localhost"),
+                                       texts(std::move(alpn)), text(cert), number(30 * seconds), int32_value(1200),
+                                       text(""), text(""), text(std::move(ticket))});
+        };
+        const auto established = [&](std::uint64_t connecting) {
+            const auto accepting = f.start("accept", {number(endpoint), number(10 * seconds)});
+            const auto client = f.take(connecting);
+            const auto server = f.take(accepting);
+            assert(client.success && server.success);
+            return std::pair{client.value, server.value};
+        };
+        const auto [first_client, first_server] = established(connect_with("", {"spike"}));
+        // [ID, ALPN, resumed, peer address, peer port]
+        assert(first_client.elements.size() == 5 && first_client.elements.at(1).bytes == "spike");
+        assert(!as_bool(first_client.elements.at(2)) && !as_bool(first_server.elements.at(2)));
+        assert(first_client.elements.at(3).bytes == "127.0.0.1" && as_int32(first_client.elements.at(4)) == port);
+        assert(first_server.elements.at(3).bytes == "127.0.0.1" && as_int32(first_server.elements.at(4)) > 0);
+        std::cout << "PASS both sides report the peer's address; a first handshake is not resumed\n";
+        const auto client = as_int64(first_client.elements.at(0));
+        const auto server = as_int64(first_server.elements.at(0));
+        // A server connection holds no ticket.
+        const auto server_ticket = f.now("session_ticket", {number(server)});
+        assert(server_ticket.success && !as_bool(server_ticket.value.elements.at(0)));
+        // One exchange, then the client holds the server's NewSessionTicket.
+        const auto opened = f.now("open_stream", {number(client), scalar(1)});
+        assert(opened.success);
+        assert(f.take(f.start("stream_write", {number(client), number(as_int64(opened.value)), text("t"), scalar(0),
+                                                number(10 * seconds)})).success);
+        assert(f.take(f.start("accept_stream", {number(server), number(10 * seconds)})).success);
+        HostCompletion held = f.now("session_ticket", {number(client)});
+        for (int tries = 0; held.success && !as_bool(held.value.elements.at(0)) && tries < 100; ++tries) {
+            static_cast<void>(f.wakeups(10));
+            held = f.now("session_ticket", {number(client)});
+        }
+        assert(held.success && as_bool(held.value.elements.at(0)));
+        const auto ticket = held.value.elements.at(1).bytes;
+        assert(!ticket.empty() && as_int64(held.value.elements.at(2)) > 0 &&
+               as_int64(held.value.elements.at(2)) <= 604'800 && as_int64(held.value.elements.at(3)) > 0 &&
+               held.value.elements.at(4).bytes == "spike");
+        std::cout << "  (ticket: " << ticket.size() << " bytes, lifetime " << as_int64(held.value.elements.at(2))
+                  << " s)\n";
+        assert(f.now("close", {number(client), number(0), text(""), number(2 * seconds)}).success);
+        // A second connection with the ticket resumes, on both sides.
+        const auto [second_client, second_server] = established(connect_with(ticket, {"spike"}));
+        assert(as_bool(second_client.elements.at(2)) && as_bool(second_server.elements.at(2)));
+        std::cout << "PASS a connection with the session ticket resumes on both sides\n";
+        assert(f.now("close", {number(as_int64(second_client.elements.at(0))), number(0), text(""),
+                               number(2 * seconds)}).success);
+        // Bytes that are not a session, a truncated session, and a session
+        // whose ALPN protocol is not offered are refused before any socket.
+        expect_code(f.take(connect_with("not a session", {"spike"})), host_error::invalid_input, "garbage ticket");
+        expect_code(f.take(connect_with(ticket.substr(0, ticket.size() / 2), {"spike"})), host_error::invalid_input,
+                    "truncated ticket");
+        expect_code(f.take(connect_with(ticket, {"other"})), host_error::invalid_input, "ticket for another ALPN");
+        std::cout << "PASS tickets that are not a session, are cut short, or name another ALPN are refused\n";
         assert(f.now("close", {number(endpoint), number(0), text(""), number(2 * seconds)}).success);
     }
     fs::remove_all(dir);

@@ -71,8 +71,8 @@ export let QuicEndpoint = module (
 
         let accept_nanos = func(nanos: int64) -> Result<QuicConnection> {
             return match (host.accept(id, nanos)) {
-                host.ConnectionOutcome.Ok(accepted) => Result<QuicConnection>.Ok(
-                    connection_of(host.Seal.Library, accepted, bound.to_string(), false, read_nanos)),
+                host.ConnectionOutcome.Ok(accepted) =>
+                    connection_of(host.Seal.Library, accepted, bound.to_string(), false, read_nanos, ""),
                 host.ConnectionOutcome.Error(code) => Result<QuicConnection>.Err(
                     host.error_of(code, "QUIC accept failed", bound.to_string())),
             };

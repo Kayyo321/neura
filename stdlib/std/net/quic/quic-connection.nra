@@ -2,6 +2,9 @@ let bytes = import:Std.Io.Internal.Bytes;
 let.promote _ = import:Std.Time.Duration;
 let errors = import:Std.Core.Error;
 let host = import:Std.Net.Quic.Internal.HostCalls;
+let instants = import:Std.Time.Instant;
+let ips = import:Std.Net.Core.IpAddr;
+let resolver = import:Std.Net.Dns.SystemResolver;
 let.promote _ = import:Std.Net.MultiplexedTransport;
 let.promote _ = import:Std.Core.Optional;
 let.promote _ = import:Std.Net.Quic.QuicConfig;
@@ -10,6 +13,7 @@ let.promote _ = import:Std.Core.Result;
 let.promote _ = import:Std.Net.Quic.SessionTicket;
 let.promote _ = import:Std.Net.Core.SocketAddr;
 let stream_ids = import:Std.Net.Quic.StreamId;
+let tickets = import:Std.Net.Quic.SessionTicket;
 let support = import:Std.Net.Socket.Internal.Support;
 let.promote _ = import:Std.Core.Unit;
 
@@ -17,16 +21,19 @@ let.promote _ = import:Std.Core.Unit;
 /// task may hold, and as a `Std.Net.MultiplexedTransport` of stream IDs and byte frames.
 ///
 /// The connection's state lives in the host provider. The handle holds its ID, its side, the selected ALPN
-/// protocol and a default timeout fixed at `connect` or `accept`, so it crosses a spawn or a channel and several
+/// protocol, the peer's address, whether the handshake resumed a session, and a default timeout fixed at
+/// `connect` or `accept`, so it crosses a spawn or a channel and several
 /// tasks can each wait on their own stream of one connection (Concurrency.md, "Host resource handles"). One
 /// `accept`/`accept_stream` may be pending per connection; a second fails at once with the Custom error
 /// `quic.busy`. After any task closes the connection, every operation on it and its streams fails with
 /// `IoErrorKind.Closed`.
 ///
-/// Limited by the pinned QUIC stack (typed `Unsupported`): RFC 9221 datagrams (`send`, `receive`, and a
+/// A client resumes an earlier session with the ticket `session_ticket` gave it, without 0-RTT early data; the
+/// handshake then authenticates the server by the earlier handshake's verification, so a program should resume
+/// only with tickets its own connections received, and keep them as secrets (a recorded trace holds their
+/// bytes). Limited by the pinned QUIC stack (typed `Unsupported`): RFC 9221 datagrams (`send`, `receive`, and a
 /// configuration with `max_datagram_frame_size` above 0), application-directed migration (`migrate`), 0-RTT
-/// early data, a congestion controller other than NewReno, and stream limits other than the stack's 100. Session
-/// tickets are not yet offered.
+/// early data, a congestion controller other than NewReno, and stream limits other than the stack's 100.
 /// @see [Std.Net.Quic.QuicConnection](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Quic-QuicConnection)
 .Since("0.3.0")
 export let QuicConnection = module (
@@ -47,16 +54,35 @@ export let QuicConnection = module (
         export last alpn: string;
         /// @brief The default timeout of waiting operations in nanoseconds; zero waits without limit.
         last timeout_nanos: int64;
+        /// @brief The address of the peer.
+        last peer: SocketAddr;
+        /// @brief True when the handshake resumed a session.
+        last resumed_session: bool;
+        /// @brief The server name a client verified; empty on the server side.
+        last name: string;
 
         /// @brief Use `connect` or `QuicEndpoint.accept`: only the library holds the seal and the provider's ID.
         export let init = func(seal: host.Seal, connection: int64, address: string, is_client: bool, protocol: string,
-            default_timeout: int64) {
+            default_timeout: int64, peer_address: SocketAddr, resumed: bool, server_name: string) {
             id = connection;
             label = address;
             client = is_client;
             alpn = protocol;
             timeout_nanos = default_timeout;
+            peer = peer_address;
+            resumed_session = resumed;
+            name = server_name;
         };
+
+        /// @brief The peer's address: on a client, the server address the connection reached (the resolved one
+        /// for a name); on a server, the client's address as the endpoint received its packets.
+        .Since("0.3.1")
+        export let peer_address = func -> SocketAddr => peer;
+
+        /// @brief True when the handshake resumed a session from a ticket instead of a full handshake, on either
+        /// side. Never with 0-RTT early data.
+        .Since("0.3.1")
+        export let resumed = func -> bool => resumed_session;
 
         /// @brief The default timeout of waiting operations; zero waits without limit.
         .Since("0.3.1")
@@ -130,10 +156,19 @@ export let QuicConnection = module (
         export let migrate = func(local: SocketAddr) -> Result<Unit> =>
             Result<Unit>.Err(limited("application-directed connection migration"));
 
-        /// @brief Unsupported until session resumption is offered.
+        /// @brief The newest session ticket the server sent this client, for a later `connect` to resume with:
+        /// its bytes are the stack's serialized session, its lifetime and receipt time (whole seconds) the stack's,
+        /// `age_add` 0 (the stack obfuscates the age itself) and `early_data` false. `None` on a server connection
+        /// and before the server's ticket has arrived, which a client sees after its first exchange with the
+        /// server. A ticket is a secret: it lets a later connection skip the server's certificate.
         .NoDiscard
-        export let session_ticket = func -> Result<Optional<SessionTicket>> =>
-            Result<Optional<SessionTicket>>.Err(not_offered("session tickets"));
+        export let session_ticket = func -> Result<Optional<SessionTicket>> {
+            return match (host.session_ticket(id)) {
+                host.TicketOutcome.Ok(held) => ticket_of(held),
+                host.TicketOutcome.Error(code) => Result<Optional<SessionTicket>>.Err(
+                    host.error_of(code, "QUIC session ticket failed", label)),
+            };
+        };
 
         /// @brief Closes the connection with application error 0 (CONNECTION_CLOSE).
         export let close = func -> Result<Unit> {
@@ -170,49 +205,137 @@ export let QuicConnection = module (
             return new QuicStream(host.Seal.Library, id, stream, false, timeout_nanos, label);
         };
 
+        let ticket_of = func(held: [bool, uint8[list], int64, int64, string]) -> Result<Optional<SessionTicket>> {
+            let [present, serialized, lifetime, issued, protocol] = held;
+            if (!present) {
+                return Result<Optional<SessionTicket>>.Ok(Optional<SessionTicket>.None);
+            }
+            last ticket = tickets.create(serialized, name, protocol, instants.of_epoch_seconds(issued, 0), lifetime, 0, 0 - 1)?;
+            return Result<Optional<SessionTicket>>.Ok(Optional<SessionTicket>.Some(ticket));
+        };
+
         let handle = func(stream: int64) -> QuicStream =>
             new QuicStream(host.Seal.Library, id, stream, stream_ids.is_client_initiated(stream) == client, timeout_nanos,
                 label);
     );
 
-    /// @brief Opens a QUIC connection to `address` with a client configuration: its TLS settings give the server
-    /// name, CA file, ALPN and, for mutual TLS, the client certificate and key; its idle timeout and maximum
-    /// datagram size are requested as transport parameters. The handshake is bounded by the TLS handshake
-    /// timeout; later waiting operations use the configuration's `read_timeout`. A ticket, 0-RTT bytes, or a
-    /// configuration the pinned stack cannot honour (see the module documentation) fail with `Unsupported` before
-    /// any host call.
+    /// @brief Opens a QUIC connection to `address`, or to `host_name` and `port`, with a client configuration: its
+    /// TLS settings give the server name, CA file, ALPN and, for mutual TLS, the client certificate and key; its
+    /// idle timeout and maximum datagram size are requested as transport parameters. A name is resolved by the
+    /// system resolver (`Std.Net.Dns.SystemResolver`, which holds up every task while it waits), and its
+    /// addresses are tried in the resolver's order until one connects; only a timeout, a refusal or a reset
+    /// moves on to the next. The server name verified is the configuration's, or `host_name`
+    /// when the configuration has none. Each handshake is bounded by the TLS handshake timeout; later waiting
+    /// operations use the configuration's `read_timeout`. With a ticket from `session_ticket` the handshake
+    /// resumes that session when the server accepts it (`resumed()`), and falls back to a full handshake when it
+    /// does not; a ticket issued for another server name fails with `quic.ticket`. 0-RTT bytes, or a
+    /// configuration the pinned stack cannot honour (see the module documentation), fail with `Unsupported`
+    /// before any host call.
     .NoDiscard
     export let connect = func(address: SocketAddr, config: QuicConfig, ticket: Optional<SessionTicket>,
         early_bytes: uint8[list]) -> Result<QuicConnection> {
-        check_limits(config)?;
+        return open_to(address, config, config.tls_config.server_name, ticket, early_bytes);
+    } or func(host_name: string, port: int, config: QuicConfig, ticket: Optional<SessionTicket>,
+        early_bytes: uint8[list]) -> Result<QuicConnection> {
+        last server_name = config.tls_config.server_name.byte_length > 0 ? config.tls_config.server_name : host_name;
+        match (ips.parse(host_name)) {
+            Result.Ok(ip) => {
+                return open_to(new SocketAddr(ip, port), config, server_name, ticket, early_bytes);
+            },
+            Result.Err(_) => {},
+        }
+        check_before_host(config, server_name, ticket, early_bytes)?;
+        last addresses = resolver.resolve(host_name, resolver.AnyFamily)?;
+        if (addresses.length == 0) {
+            return Result<QuicConnection>.Err(errors.Error.Io { kind: errors.IoErrorKind.NotFound,
+                message: "QUIC connect failed: the name has no address", path: host_name });
+        }
+        let outcome = Result<QuicConnection>.Err(errors.Error.Io { kind: errors.IoErrorKind.NotFound,
+            message: "QUIC connect failed: the name has no address", path: host_name });
+        for (let ip in addresses) {
+            outcome = open_to(new SocketAddr(ip, port), config, server_name, ticket, early_bytes);
+            match (outcome) {
+                Result.Ok(_) => {
+                    return outcome;
+                },
+                Result.Err(failure) => {
+                    if (!next_address_may_work(failure)) {
+                        return outcome;
+                    }
+                },
+            }
+        }
+        return outcome;
+    };
+
+    /// @brief A connection to one numeric address, verifying `server_name`.
+    let open_to = func(address: SocketAddr, config: QuicConfig, server_name: string, ticket: Optional<SessionTicket>,
+        early_bytes: uint8[list]) -> Result<QuicConnection> {
+        check_before_host(config, server_name, ticket, early_bytes)?;
+        let resume: uint8[list] = new;
         match (ticket) {
-            Optional.Some(_) => {
-                return Result<QuicConnection>.Err(not_offered("session resumption"));
+            Optional.Some(held) => {
+                resume = held.ticket_bytes();
             },
             Optional.None => {},
-        }
-        if (early_bytes.length > 0) {
-            return Result<QuicConnection>.Err(limited("0-RTT early data"));
         }
         last text = address.to_string();
         last tls_config = config.tls_config;
         last nanos = support.timeout_nanos(tls_config.handshake_timeout);
-        return match (host.connect(address.host_text(), address.port, nanos, tls_config.server_name, tls_config.alpn(),
+        return match (host.connect(address.host_text(), address.port, nanos, server_name, tls_config.alpn(),
             tls_config.ca_file, support.timeout_nanos(config.idle_timeout), config.max_datagram_size as int,
-            tls_config.certificate_file, tls_config.key_file)) {
-            host.ConnectionOutcome.Ok(opened) => Result<QuicConnection>.Ok(connection_of(host.Seal.Library, opened, text, true, support.timeout_nanos(config.read_timeout))),
+            tls_config.certificate_file, tls_config.key_file, resume)) {
+            host.ConnectionOutcome.Ok(opened) => connection_of(host.Seal.Library, opened, text, true,
+                support.timeout_nanos(config.read_timeout), server_name),
             host.ConnectionOutcome.Error(code) => Result<QuicConnection>.Err(
                 host.error_of(code, "QUIC connect failed", text)),
         };
     };
 
-    /// @brief A connection handle from the host's [ID, ALPN]. Library use: `QuicEndpoint.accept` builds its
-    /// connections with it.
+    /// @brief What a connect checks before any host call: the limits, no 0-RTT bytes, and a ticket issued for
+    /// the server name that will be verified.
+    let check_before_host = func(config: QuicConfig, server_name: string, ticket: Optional<SessionTicket>,
+        early_bytes: uint8[list]) -> Result<Unit> {
+        check_limits(config)?;
+        if (early_bytes.length > 0) {
+            return Result<Unit>.Err(limited("0-RTT early data"));
+        }
+        match (ticket) {
+            Optional.Some(held) => {
+                if (held.server_name != server_name) {
+                    return Result<Unit>.Err(errors.custom("quic.ticket", "the ticket was issued for "
+                        .. held.server_name .. ", not " .. server_name));
+                }
+            },
+            Optional.None => {},
+        }
+        return bytes.ok();
+    };
+
+    /// @brief True for a failure another address of the same name may not have: a timeout, a refusal or a
+    /// reset.
+    .Pure
+    let next_address_may_work = func(failure: errors.Error) -> bool {
+        return match (failure) {
+            errors.Error.Io { kind, message: _, path: _ } => kind == errors.IoErrorKind.TimedOut
+                || kind == errors.IoErrorKind.ConnectionRefused || kind == errors.IoErrorKind.ConnectionReset,
+            _ => false,
+        };
+    };
+
+    /// @brief A connection handle from the host's [ID, ALPN, resumed, peer address, peer port]. Library use:
+    /// `QuicEndpoint.accept` builds its connections with it. `label` names the connection in errors, and
+    /// `server_name` is the name a client verified (empty for a server).
     .Since("0.3.1")
-    export let connection_of = func(seal: host.Seal, opened: [int64, string], address: string, is_client: bool,
-        nanos: int64) -> QuicConnection {
-        let [id, protocol] = opened;
-        return new QuicConnection(seal, id, address, is_client, protocol, nanos);
+    export let connection_of = func(seal: host.Seal, opened: [int64, string, bool, string, int], label: string,
+        is_client: bool, nanos: int64, server_name: string) -> Result<QuicConnection> {
+        let [id, protocol, resumed, peer_host, peer_port] = opened;
+        return match (ips.parse(peer_host)) {
+            Result.Ok(ip) => Result<QuicConnection>.Ok(new QuicConnection(seal, id, label, is_client, protocol, nanos,
+                new SocketAddr(ip, peer_port), resumed, server_name)),
+            Result.Err(_) => Result<QuicConnection>.Err(errors.Error.Io { kind: errors.IoErrorKind.Other,
+                message: "the QUIC stack reported no usable peer address", path: label }),
+        };
     };
 
     /// @brief `Ok` when the pinned QUIC stack can honour `config`, else the typed `Unsupported` of the first
@@ -237,11 +360,6 @@ export let QuicConnection = module (
         }
         return bytes.ok();
     };
-
-    /// @brief A typed `Unsupported` for a setting `Std.Net.Quic` does not honour yet.
-    let not_offered = func(feature: string) -> errors.Error =>
-        errors.Error.Io { kind: errors.IoErrorKind.Unsupported, message: feature
-            .. " is not offered by Std.Net.Quic yet", path: "" };
 
     /// @brief A typed `Unsupported` for a feature the pinned QUIC stack lacks.
     let limited = func(feature: string) -> errors.Error =>

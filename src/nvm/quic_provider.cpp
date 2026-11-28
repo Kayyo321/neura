@@ -18,12 +18,18 @@
 //   UDP socket in the direction OpenSSL asks for; its wake-up is OpenSSL's
 //   next timer (SSL_get_event_timeout), so retransmissions and the idle
 //   timer run although no datagram arrives.
-// - Live endpoints and connections are serviced on every driver check
-//   through BackgroundWork, whether or not a call is pending on them, so data
-//   a completed write accepted is always sent and acknowledgments go out.
+// - Live endpoints and connections are serviced on every driver check and
+//   between slices of the program's steps through BackgroundWork, whether or
+//   not a call is pending on them, so data a completed write accepted is
+//   always sent and acknowledgments go out.
 // - Nothing calls SSL_CTX_set_max_early_data: with it set on the server,
 //   0 of 3 resumptions succeeded in the lane's probe (quic_probe3), against
 //   3 of 3 without it. Early data is not offered.
+// - Resumption: session_ticket serializes a client connection's newest
+//   resumable session (SSL_get1_session, i2d_SSL_SESSION), and connect sets
+//   one parsed back (d2i_SSL_SESSION) on a new connection with its own
+//   context; lane probe quic_probe7 resumed 2 of 2 that way on both sides.
+// - connect and accept report the peer's address (SSL_get_peer_addr).
 #include "provider_internal.hpp"
 
 #include "platform/socket.hpp"
@@ -68,6 +74,10 @@ constexpr std::int32_t max_read_bytes = 1 << 20;
 // Slot indices take the low 24 bits of an ID and the generation the rest.
 constexpr std::int64_t slot_bits = 24;
 constexpr std::size_t max_slots = (std::size_t{1} << slot_bits) - 1;
+
+// The largest serialized session connect accepts (a TLS 1.3 session with a
+// ticket and a certificate chain fits well inside it).
+constexpr std::size_t max_ticket_bytes = 65'536;
 
 // Peer-reported stream and connection endings, carried in the success value
 // of stream_read and stream_write so that their application codes reach the
@@ -348,6 +358,55 @@ std::string selected_alpn(SSL* ssl) {
     return selected ? std::string(reinterpret_cast<const char*>(selected), length) : std::string();
 }
 
+// The peer's address of a connection as [numeric text, port]; empty and 0
+// when the stack does not report one.
+std::pair<std::string, std::int32_t> peer_of(SSL* ssl) {
+    std::unique_ptr<BIO_ADDR, decltype(&BIO_ADDR_free)> address(BIO_ADDR_new(), BIO_ADDR_free);
+    if (!address || SSL_get_peer_addr(ssl, address.get()) != 1) return {};
+    char* text = BIO_ADDR_hostname_string(address.get(), 1);
+    if (!text) return {};
+    std::string host(text);
+    OPENSSL_free(text);
+    return {host, static_cast<std::int32_t>(ntohs(BIO_ADDR_rawport(address.get())))};
+}
+
+// What connect and accept answer for an established connection: [ID, ALPN,
+// whether the handshake resumed a session, the peer's numeric address, port].
+HostValue connection_value(std::int64_t id, const std::string& alpn, SSL* ssl) {
+    const auto [host, port] = peer_of(ssl);
+    return tuple_value({int64_value(id), bytes_value(alpn), scalar(SSL_session_reused(ssl) == 1 ? 1 : 0),
+                        bytes_value(host), int32_value(port)});
+}
+
+// A session to resume, from the bytes `session_ticket` gave: it must parse,
+// be a resumable TLS 1.3 session, and have negotiated one of the ALPN
+// protocols offered now. Null otherwise. The bytes hold a resumption secret
+// and the server's identity as first verified: a session resumes without the
+// server's certificate, so only a session this provider issued is safe.
+std::unique_ptr<SSL_SESSION, decltype(&SSL_SESSION_free)> session_of(const std::string& bytes,
+                                                                     const std::string& wire) {
+    std::unique_ptr<SSL_SESSION, decltype(&SSL_SESSION_free)> none(nullptr, SSL_SESSION_free);
+    if (bytes.empty() || bytes.size() > max_ticket_bytes) return none;
+    const auto* cursor = reinterpret_cast<const unsigned char*>(bytes.data());
+    std::unique_ptr<SSL_SESSION, decltype(&SSL_SESSION_free)> session(
+        d2i_SSL_SESSION(nullptr, &cursor, static_cast<long>(bytes.size())), SSL_SESSION_free);
+    if (!session || cursor != reinterpret_cast<const unsigned char*>(bytes.data()) + bytes.size()) return none;
+    if (SSL_SESSION_is_resumable(session.get()) != 1 || SSL_SESSION_get_protocol_version(session.get()) != TLS1_3_VERSION) {
+        return none;
+    }
+    const unsigned char* alpn = nullptr;
+    std::size_t length = 0;
+    SSL_SESSION_get0_alpn_selected(session.get(), &alpn, &length);
+    for (std::size_t at = 0; alpn && length > 0 && at < wire.size();) {
+        const auto size = static_cast<unsigned char>(wire[at]);
+        if (size == length && wire.compare(at + 1, size, reinterpret_cast<const char*>(alpn), length) == 0) {
+            return session;
+        }
+        at += 1 + size;
+    }
+    return none;
+}
+
 int select_alpn(SSL*, const unsigned char** out, unsigned char* out_length, const unsigned char* offered,
                 unsigned int offered_length, void* argument) {
     const auto& wire = static_cast<Port*>(argument)->alpn_wire;
@@ -615,10 +674,11 @@ public:
                     live->handshaking.erase(at);
                     connection->alpn = selected_alpn(connection->ssl->ssl);
                     const auto alpn = connection->alpn;
+                    auto* established = connection->ssl->ssl;
                     const auto inserted = state->objects.insert(std::move(connection));
                     release();
                     if (!inserted) return fail(host_error::other);
-                    return HostCompletion::ok(tuple_value({int64_value(*inserted), bytes_value(alpn)}));
+                    return HostCompletion::ok(connection_value(*inserted, alpn, established));
                 }
                 const int reason = SSL_get_error(ssl, done);
                 if (reason == SSL_ERROR_WANT_READ || reason == SSL_ERROR_WANT_WRITE) {
@@ -647,10 +707,14 @@ public:
         const auto payload = as_int32(args.at(7));
         auto client_certificate = args.at(8).bytes;
         auto client_key = args.at(9).bytes;
+        const auto& ticket = args.at(10).bytes;
         if (port < 1 || port > 65535 || timeout < 0 || !usable_text(host) || !usable_text(name) || wire.empty() ||
             client_certificate.empty() != client_key.empty()) {
             return fail(host_error::invalid_input);
         }
+        // A session to resume (no early data: the provider never offers it).
+        auto session = session_of(ticket, wire);
+        if (!ticket.empty() && !session) return fail(host_error::invalid_input);
         if (const auto error = tls_material::read(*granted_, *prefixes_, ca_bundle)) return fail(error);
         if (const auto error = tls_material::read(*granted_, *prefixes_, client_certificate)) return fail(error);
         if (const auto error = tls_material::read(*granted_, *prefixes_, client_key)) return fail(error);
@@ -675,7 +739,8 @@ public:
             SSL_set_alpn_protos(ssl, reinterpret_cast<const unsigned char*>(wire.data()),
                                 static_cast<unsigned int>(wire.size())) != 0 ||
             SSL_set_default_stream_mode(ssl, SSL_DEFAULT_STREAM_MODE_NONE) != 1 ||
-            SSL_set1_initial_peer_addr(ssl, peer.get()) != 1 || !request_transport(ssl, idle, payload)) {
+            SSL_set1_initial_peer_addr(ssl, peer.get()) != 1 || !request_transport(ssl, idle, payload) ||
+            (session && SSL_set_session(ssl, session.get()) != 1)) {
             return fail(host_error::invalid_input);
         }
         const int descriptor = BIO_socket(BIO_ADDR_family(peer.get()), SOCK_DGRAM, IPPROTO_UDP, BIO_SOCK_NONBLOCK);
@@ -714,9 +779,10 @@ public:
                 return fail(host_error::connection_reset);
             }
             const auto alpn = (*connection)->alpn;
+            auto* established = (*connection)->ssl->ssl;
             const auto id = state->objects.insert(std::move(*connection));
             if (!id) return fail(host_error::other);
-            return HostCompletion::ok(tuple_value({int64_value(*id), bytes_value(alpn)}));
+            return HostCompletion::ok(connection_value(*id, alpn, established));
         };
         if (blocking) return run_blocking(operation, timeout);
         if (auto done = operation->retry()) return *done;
@@ -735,6 +801,38 @@ public:
         const auto number = SSL_get_stream_id(stream);
         connection->streams[number].ssl = std::make_unique<Ssl>(stream);
         return HostCompletion::ok(int64_value(static_cast<std::int64_t>(number)));
+    }
+
+    // The newest resumable session of a client connection, serialized for a
+    // later connect: [held, bytes, lifetime in seconds (at most seven days),
+    // issue time in seconds since the epoch, ALPN]. A server connection, and a
+    // client whose server has not yet sent a ticket, hold none.
+    HostCompletion session_ticket(const HostRequest& request) {
+        if (!granted_->net) return denied();
+        auto* connection = state_->objects.find<Connection>(as_int64(request.arguments.at(0)));
+        if (!connection) return fail(host_error::not_found);
+        auto* ssl = connection->ssl->ssl;
+        const auto none = HostCompletion::ok(
+            tuple_value({scalar(0), bytes_value(""), int64_value(0), int64_value(0), bytes_value("")}));
+        if (SSL_is_server(ssl) == 1) return none;
+        // A NewSessionTicket the stack has received but not yet processed.
+        static_cast<void>(SSL_handle_events(ssl));
+        std::unique_ptr<SSL_SESSION, decltype(&SSL_SESSION_free)> session(SSL_get1_session(ssl), SSL_SESSION_free);
+        if (!session || SSL_SESSION_is_resumable(session.get()) != 1) return none;
+        const auto lifetime = std::min<unsigned long>(SSL_SESSION_get_ticket_lifetime_hint(session.get()), 604'800);
+        const int size = i2d_SSL_SESSION(session.get(), nullptr);
+        if (lifetime == 0 || size <= 0 || static_cast<std::size_t>(size) > max_ticket_bytes) return none;
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        auto* cursor = reinterpret_cast<unsigned char*>(bytes.data());
+        if (i2d_SSL_SESSION(session.get(), &cursor) != size) return none;
+        const unsigned char* alpn = nullptr;
+        std::size_t length = 0;
+        SSL_SESSION_get0_alpn_selected(session.get(), &alpn, &length);
+        return HostCompletion::ok(tuple_value({scalar(1), bytes_value(std::move(bytes)),
+                                               int64_value(static_cast<std::int64_t>(lifetime)),
+                                               int64_value(static_cast<std::int64_t>(SSL_SESSION_get_time_ex(session.get()))),
+                                               bytes_value(alpn ? std::string(reinterpret_cast<const char*>(alpn), length)
+                                                                : std::string())}));
     }
 
     std::variant<HostCompletion, PendingOperation> accept_stream(const HostRequest& request, bool blocking) {
@@ -1090,7 +1188,8 @@ void add_quic_services(const QuicAdder& add, const QuicOverlapAdder& overlap, St
     if (!tables.quic) tables.quic = std::make_shared<QuicTables>();
     const auto* granted = &capabilities;
     const HostType endpoint_result = tuple({int64(), int32()});
-    const HostType connection_result = tuple({int64(), text()});
+    const HostType connection_result = tuple({int64(), text(), boolean(), text(), int32()});
+    const HostType ticket_result = tuple({boolean(), byte_list(), int64(), int64(), text()});
     const HostType stream_result = tuple({int64(), boolean()});
     const HostType read_result = tuple({byte_list(), int32(), int64()});
     const HostType write_result = tuple({int32(), int32(), int64(), boolean()});
@@ -1100,8 +1199,9 @@ void add_quic_services(const QuicAdder& add, const QuicOverlapAdder& overlap, St
     const auto accept_signature = signature("neura.net.quic.accept", {int64(), int64()}, connection_result);
     const auto connect_signature = signature("neura.net.quic.connect",
                                              {text(), int32(), int64(), text(), text_list(), text(), int64(), int32(),
-                                              text(), text()},
+                                              text(), text(), byte_list()},
                                              connection_result);
+    const auto ticket_signature = signature("neura.net.quic.session_ticket", {int64()}, ticket_result);
     const auto open_signature = signature("neura.net.quic.open_stream", {int64(), boolean()}, int64());
     const auto accept_stream_signature = signature("neura.net.quic.accept_stream", {int64(), int64()}, stream_result);
     const auto read_signature = signature("neura.net.quic.stream_read", {int64(), int64(), int32(), int64()},
@@ -1115,6 +1215,8 @@ void add_quic_services(const QuicAdder& add, const QuicOverlapAdder& overlap, St
     BackgroundWork* background = state.get();
     add(listen_signature, [services](const HostRequest& request) { return services->listen(request); }, background);
     add(open_signature, [services](const HostRequest& request) { return services->open_stream(request); },
+        background);
+    add(ticket_signature, [services](const HostRequest& request) { return services->session_ticket(request); },
         background);
     const auto waiting = [&](HostSignature service,
                              std::variant<HostCompletion, PendingOperation> (Services::*start)(const HostRequest&,
@@ -1141,6 +1243,7 @@ void add_quic_services(const QuicAdder& add, const QuicOverlapAdder& overlap, St
         -> std::variant<HostCompletion, PendingOperation> { return unsupported(request); };
     add(listen_signature, unsupported, nullptr);
     add(open_signature, unsupported, nullptr);
+    add(ticket_signature, unsupported, nullptr);
     for (auto service : {accept_signature, connect_signature, accept_stream_signature, read_signature,
                          write_signature, close_signature}) {
         overlap(std::move(service), unsupported, begin_unsupported, nullptr);

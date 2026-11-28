@@ -14,7 +14,10 @@ replays it with every capability denied, and checks the trace:
 4. a second read on a stream with a read pending fails at once (quic.busy);
 5. the peer's application close code reaches a reader, and the trace records
    it in the read's success value ([bytes, ending 2, code 7]);
-6. images without tasks deliver every byte written through close and the
+6. a session ticket resumes a later connection, by address and by the name
+   "localhost", both sides report the peer's address, and a ticket for another
+   name or bytes that are not a session are refused (loopback/resume.nra);
+7. images without tasks deliver every byte written through close and the
    run's end, and a client that writes and then computes, with or without a
    parked task, acknowledges what the server sends it, because its connection
    is serviced between slices of the computation.
@@ -191,6 +194,17 @@ def main():
                         "--task-quantum", "3", str(image)] + program)
         assert replayed == expected, replayed
         print("PASS replay with every capability denied reproduces the run", flush=True)
+        resume = root / "resume.nvr"
+        run([str(args.neura), "build", str(here / "loopback" / "resume.nra"), "-o", str(resume)])
+        resume_expected = (here / "loopback" / "resume.expected").read_text()
+        resume_trace = root / "resume.trace"
+        live = run([str(args.neura), "run", "--allow-net", "--allow-fs", "--record", str(resume_trace), str(resume)]
+                   + program)
+        assert live == resume_expected, live
+        replayed = run([str(args.neura), "run", "--deny-all", "--replay", str(resume_trace), str(resume)] + program)
+        assert replayed == resume_expected, replayed
+        print("PASS session tickets resume, by address and by name, both sides report the peer, and the replay "
+              "reproduces it", flush=True)
         size = 300000
         for mode, expected in (("close", "client closed"), ("exit", "client ends without closing")):
             client, server = no_tasks(args.neura, root, cert, key, mode, size)
