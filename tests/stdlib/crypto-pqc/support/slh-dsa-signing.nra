@@ -1,18 +1,16 @@
-// test-options: --gpu=off --max-steps 80000000000
 let.promote _ = import:Std.Core.Result;
 let.promote _ = import:Std.Crypto.Algorithm;
 let digest = import:Std.Digest.Sha256;
 let hex = import:Std.Encoding.Hex;
 let slh_dsa = import:Std.Crypto.Pqc.SlhDsa;
 let test = import:Std.Test;
-let vectors = import:SlhDsaVectors;
 
-// SLH-DSA against NIST's ACVP test sets SLH-DSA-keyGen-FIPS205, SLH-DSA-sigGen-FIPS205 and
-// SLH-DSA-sigVer-FIPS205 (support/, scripts/crypto-vectors/gen-pqc-slh-dsa.py).
-let SlhDsaSignShakeSmallTests = module (
-    let decode = func(text: string) -> uint8[list] => test.assert_ok(hex.decode(text));
+// The signing check of the SLH-DSA signing test files: one entry per small SHAKE parameter set
+// (slh-dsa-sign-shake-128s-tests.nra and the others).
+export let SlhDsaSigning = module (
+    export let decode = func(text: string) -> uint8[list] => test.assert_ok(hex.decode(text));
 
-    let set_of = func(name: string) -> slh_dsa.ParameterSet {
+    export let set_of = func(name: string) -> slh_dsa.ParameterSet {
         if (name == "SHA2-128s") {
             return slh_dsa.ParameterSet.Sha2_128s;
         }
@@ -49,7 +47,7 @@ let SlhDsaSignShakeSmallTests = module (
         return slh_dsa.ParameterSet.Shake256f;
     };
 
-    let hash_of = func(name: string) -> Algorithm {
+    export let hash_of = func(name: string) -> Algorithm {
         if (name == "Sha224") {
             return Algorithm.Sha224;
         }
@@ -83,10 +81,15 @@ let SlhDsaSignShakeSmallTests = module (
         return Algorithm.Shake256;
     };
 
-    /// @brief Signs each row as its interface says, compares the length and SHA-256 of the signature with the
-    /// ACVP signature's, and verifies the signature.
-    let sign_rows = func(rows: string[]) {
+    /// @brief Signs each row of the parameter set `set` as its interface says, compares the length and SHA-256 of
+    /// the signature with the ACVP signature's, and verifies the signature. Returns the number of rows signed.
+    export let sign_rows = func(rows: string[], set_name: string) -> int {
+        let signed = 0;
         for (let i = 0; i < rows.length; i += 10) {
+            if (rows[i] != set_name) {
+                continue;
+            }
+            signed++;
             last set = set_of(rows[i]);
             last signer = new slh_dsa.SlhDsaSigner(test.assert_ok(slh_dsa.parse_private_key(set, decode(rows[i + 6]))));
             last verifier = new slh_dsa.SlhDsaVerifier(test.assert_ok(slh_dsa.parse_public_key(set, decode(rows[i + 7]))));
@@ -128,10 +131,6 @@ let SlhDsaSignShakeSmallTests = module (
             test.assert_equal_string(rows[i + 9], hex.encode(digest.of(signature)));
             test.assert(valid);
         }
-    };
-
-    export let test_signing_shake_small_sets = func {
-        sign_rows(vectors.sign_shake_small);
-        test.assert_equal_int32(60, vectors.sign_shake_small.length);
+        return signed;
     };
 );

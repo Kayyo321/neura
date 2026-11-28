@@ -2425,7 +2425,8 @@ if(BUILD_TESTING AND NEURA_SDK)
         # (docs/ContinuousIntegration.md, "Test inventories").
         set(split_files)
         if(area STREQUAL "crypto-pqc")
-            set(split_files slh-dsa-sign-fast-tests slh-dsa-sign-sha2-small-tests slh-dsa-sign-shake-small-tests)
+            set(split_files slh-dsa-sign-fast-tests slh-dsa-sign-sha2-small-tests slh-dsa-sign-shake-128s-tests
+                slh-dsa-sign-shake-192s-tests slh-dsa-sign-shake-256s-tests)
         endif()
         if(area STREQUAL "crypto-asymmetric")
             set(split_files rsa-tests ecdsa-tests hpke-p-tests hpke-x-tests)
@@ -2722,9 +2723,12 @@ if(BUILD_TESTING)
     # The longest tests start first under ctest --parallel, so they overlap
     # the many short ones instead of running alone at the end. The costs are
     # their seconds on the x86_64 Linux CI runner (release trial 16); a
-    # split area's parts share its cost by their step counts.
+    # split area's parts share its cost by their step counts, and the three
+    # parts of the former stdlib-crypto-pqc-slh-dsa-sign-shake-small by
+    # SHAKE-128s's measured share of its steps and an estimate for the others.
     set(neura_test_costs
-        stdlib-crypto-pqc 300 stdlib-crypto-pqc-slh-dsa-sign-shake-small 400
+        stdlib-crypto-pqc 300 stdlib-crypto-pqc-slh-dsa-sign-shake-192s 170
+        stdlib-crypto-pqc-slh-dsa-sign-shake-256s 155 stdlib-crypto-pqc-slh-dsa-sign-shake-128s 75
         stdlib-crypto-pqc-slh-dsa-sign-sha2-small 300 stdlib-crypto-pqc-slh-dsa-sign-fast 200
         decompiler-behavior-trace-replay 290 decompiler-behavior-scalar-equivalence 112
         stdlib-crypto-asymmetric-rsa 150 stdlib-crypto-asymmetric-ecdsa 130 stdlib-crypto-asymmetric-hpke-p 110
