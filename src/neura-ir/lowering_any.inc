@@ -46,6 +46,16 @@ void Lowering::reject_owner_test(const IrType& subject, const Span& span) const 
         .help("use the UniquePointer directly, or test the target inside a with_read callback");
 }
 
+// A cast, a type test or a type pattern whose target is a UniquePointer type
+// would turn an erased copy back into an owner (E0466).
+void Lowering::reject_owner_target(const IrType& actual, const IrType& target, const Span& span) const {
+    if (!unique_owner(target) || unique_owner(actual)) return;
+    throw Diagnostic(span, "a value of type " + describe(actual) + " cannot become a " + describe(target))
+        .with_code("E0466").label("a cast or type test for an owner type would make a second owner")
+        .note("a UniquePointer is never erased, so a value of another type that is one would be a copy")
+        .help("keep the UniquePointer itself where the value comes from");
+}
+
 // `any` is a type name wherever a type is read, so no type-like
 // declaration takes the name (E0311). Functions, methods, fields,
 // parameters and locals named `any` keep their meaning.

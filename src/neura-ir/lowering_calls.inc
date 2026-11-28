@@ -831,6 +831,9 @@ IrNode Lowering::argument_value(const Expr& expr, std::size_t index, const IrTyp
         if (std::ranges::none_of(found->second, [](const auto& item) { return item.has_value(); }))
             inferred_.erase(found);
         if (is_primitive_reference(expected)) return bind_reference(std::move(lowered), expected);
+        // Lowered without the parameter's type, such as an extension call's
+        // receiver: the conversion to it is checked here (E0466, E0605).
+        reject_erasure(lowered.type, expected, expr.operands[index].span);
         if (!assignable(lowered.type, expected)) {
             if (const auto method = cast_method(lowered.type, expected, context); method != no_symbol)
                 return cast_call(method, std::move(lowered), expected, expr.operands[index].span);

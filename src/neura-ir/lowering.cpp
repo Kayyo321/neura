@@ -555,6 +555,7 @@ private:
     bool unique_owner(const IrType& type) const;
     void reject_owner_erasure(const IrType& actual, const IrType& target, const Span& span) const;
     void reject_owner_test(const IrType& subject, const Span& span) const;
+    void reject_owner_target(const IrType& actual, const IrType& target, const Span& span) const;
     void reserve_any(const std::string& name, const Span& span, std::string_view what) const;
     IrNode pack_any(IrNode inner, const Span& span);
     IrNode pack_expression(const Expr& expr, Context& context, bool call_argument);
@@ -3490,6 +3491,9 @@ SymbolId Lowering::select_overload(SymbolId group, const Expr& expr, std::size_t
     for (std::size_t i = 0; i < count; ++i) {
         const auto& input = expr.operands[i + first];
         auto argument = inputs[i] ? std::move(*inputs[i]) : value(input, context, &selected->types[i]);
+        // An argument lowered before the alternative was chosen has not been
+        // checked against its parameter's type yet (E0466, E0605).
+        reject_erasure(argument.type, selected->types[i], input.span);
         if (is_primitive_reference(selected->types[i]))
             argument = bind_reference(std::move(argument), selected->types[i]);
         else if (selected->casts[i] != no_symbol)
@@ -4226,6 +4230,7 @@ IrNode Lowering::expression_node(const Expr& expr, Context& context, const IrTyp
             const auto test = expr.kind == ExprKind::TypeTest;
             if (!test) reject_erasure(source.type, target, expr.span);
             else reject_owner_test(source.type, expr.span);
+            reject_owner_target(source.type, target, expr.span);
             auto result = node(test ? IrOp::ClassIs : IrOp::ClassCast, expr.span, test ? bool_type : target);
             if (test) result.type_arguments.push_back(target);
             result.operands.push_back(std::move(source));
