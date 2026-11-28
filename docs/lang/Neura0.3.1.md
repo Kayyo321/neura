@@ -737,7 +737,7 @@ The result never contains an invalid or partially destroyed object.
 
 `is_alive()` is advisory. The target may become unavailable immediately after a successful check, so callers must use `upgrade()` to access it.
 
-**0.3.1 decision.** A target becomes unavailable when it expires (section 2.5): its last owner claim has ended and no `SoftPointer` keeps it (section 2.7). It never becomes unavailable because a collection ran. Until then, a WeakPointer keeps the target allocated, so a weak reference whose owners are never released keeps upgrading. While only SoftPointers keep a target, `upgrade()` succeeds as `fetch()` does, and returns `None` once the runtime has dropped the target at the heap limit. In a single task that uses no SoftPointer, `is_alive()` stays true until the program itself ends the last claim.
+**0.3.1 decision.** A target becomes unavailable when it expires (section 2.5): its last owner claim has ended and no `SoftPointer` keeps it (section 2.7). It never becomes unavailable because a collection ran. Until then, a WeakPointer keeps the target allocated, so a weak reference whose owners are never released keeps upgrading. While only SoftPointers keep a target, `upgrade()` succeeds as `fetch()` does, and returns `None` once the runtime has dropped the target at the heap limit. This is Java's order too: a weak reference to an object that is still softly reachable is not cleared. In a single task that uses no SoftPointer, `is_alive()` stays true until the program itself ends the last claim.
 
 ### Safety guarantees
 
@@ -1368,7 +1368,7 @@ Before release, the implementation must include positive and negative tests for:
 
 1. Strong-reference reachability.
 2. Weak-reference expiration and upgrade.
-3. Soft-reference clearing during garbage collection.
+3. Soft-reference clearing during garbage collection (in 0.3.1, at the heap limit, which collects first).
 4. Bounds validation, including negative and overflowing indices.
 5. Nested collection views.
 6. Collection resizing and view invalidation.
