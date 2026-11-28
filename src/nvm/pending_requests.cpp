@@ -911,6 +911,8 @@ std::vector<PendingRequests::Done> PendingRequests::wait(std::optional<std::int6
     auto wake = none;
     std::optional<std::int64_t> wake_now;
     for (auto* work : background_) {
+        // Work that is not live is neither watched nor run (check()).
+        if (!work->live()) continue;
         for (const auto& interest : work->interests()) {
             if (interest.descriptor >= 0) has_native_wait = true;
         }
