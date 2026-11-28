@@ -427,6 +427,11 @@ private:
                     }))
                     continue;
                 const auto pointer = pointer_class(program_, scope);
+                // A UniquePointer's move and borrows are checked by the
+                // compiler, which cannot see a reflective call: reflection
+                // shows only its to_string. (A Variant cannot hold an owner
+                // either, E0466, so none of them could be invoked.)
+                if (pointer == PointerKind::Unique && item.name != "to_string") continue;
                 if ((pointer == PointerKind::Const && item.name == "read") ||
                     (pointer == PointerKind::Mutable && item.name == "as_const") ||
                     (pointer == PointerKind::Locked && item.name == "read")) {
