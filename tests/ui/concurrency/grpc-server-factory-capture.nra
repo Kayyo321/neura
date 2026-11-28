@@ -1,8 +1,9 @@
-// Grpc.serve builds a server in each connection's task from a factory, so the factory crosses a spawn. A
+// GrpcServer.serve builds a server in each connection's task from a factory, so the factory crosses a spawn. A
 // closure that captures a GrpcServer cannot (E0602): servers are not shared between connections.
 let grpc = import:Std.Net.Rpc.Grpc;
+let serving = import:Std.Net.Rpc.GrpcServer;
 
 let start = func(port: int) {
     last server = new grpc.GrpcServer(1000);
-    let _ = grpc.serve(port, grpc.Protocol.Http2, new func() -> grpc.GrpcServer => server);
+    let _ = serving.serve(port, grpc.Protocol.Http2, new func() -> grpc.GrpcServer => server);
 };

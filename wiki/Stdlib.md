@@ -365,6 +365,7 @@ The networking contracts, TCP streams and listeners, and the packages added in 0
 | [`Std.Net.Rpc.Deadline`](Stdlib-Net-Rpc-Deadline) | [Contracts](Stdlib-Net-Rpc-Deadline#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Deadline#exported-declarations) |
 | [`Std.Net.Rpc.Framing`](Stdlib-Net-Rpc-Framing) | [Contracts](Stdlib-Net-Rpc-Framing#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Framing#exported-declarations) |
 | [`Std.Net.Rpc.Grpc`](Stdlib-Net-Rpc-Grpc) | [Contracts](Stdlib-Net-Rpc-Grpc#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Grpc#exported-declarations) |
+| [`Std.Net.Rpc.GrpcServer`](Stdlib-Net-Rpc-GrpcServer) | [Contracts](Stdlib-Net-Rpc-GrpcServer#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-GrpcServer#exported-declarations) |
 | [`Std.Net.Rpc.GrpcWeb`](Stdlib-Net-Rpc-GrpcWeb) | [Contracts](Stdlib-Net-Rpc-GrpcWeb#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-GrpcWeb#exported-declarations) |
 | [`Std.Net.Rpc.Health`](Stdlib-Net-Rpc-Health) | [Contracts](Stdlib-Net-Rpc-Health#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Health#exported-declarations) |
 | [`Std.Net.Rpc.Metadata`](Stdlib-Net-Rpc-Metadata) | [Contracts](Stdlib-Net-Rpc-Metadata#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Metadata#exported-declarations) |

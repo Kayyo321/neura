@@ -12,6 +12,7 @@ let meta = import:Std.Net.Rpc.Metadata;
 let optional = import:Std.Core.Optional;
 let program = import:Std.Program;
 let result = import:Std.Core.Result;
+let serving = import:Std.Net.Rpc.GrpcServer;
 let socket_addr = import:Std.Net.Core.SocketAddr;
 let strings = import:Std.Text.Strings;
 
@@ -33,7 +34,7 @@ let serve = func(certificate: string, key: string) -> result.Result<int> {
     builder.set_handshake_timeout(duration.of_seconds(5));
     last acceptor = acceptors.bind(socket_addr.parse("127.0.0.1:0")?, builder.build_server()?)?;
     console.print_line(acceptor.address().to_string());
-    grpc.serve_tls_on(acceptor, make_server, new grpc.ServeSettings(), 1)?;
+    serving.serve_tls_on(acceptor, make_server, new serving.ServeSettings(), 1)?;
     let _ = acceptor.close();
     return result.Result<int>.Ok(0);
 };

@@ -12,6 +12,7 @@ let listeners = import:Std.Net.TcpListener;
 let meta = import:Std.Net.Rpc.Metadata;
 let optional = import:Std.Core.Optional;
 let result = import:Std.Core.Result;
+let serving = import:Std.Net.Rpc.GrpcServer;
 let statuses = import:Std.Net.Rpc.Status;
 let streams = import:Std.Net.TcpStream;
 let strings = import:Std.Text.Strings;
@@ -123,7 +124,7 @@ let GrpcH2Tests = module (
         scope {
             // Two connections, each served in its own task with its own server.
             last client = spawn call_twice(listener.local_port);
-            test.assert_ok<unit.Unit>(grpc.serve_on(listener, make_echo_server, new grpc.ServeSettings(), 2));
+            test.assert_ok<unit.Unit>(serving.serve_on(listener, make_echo_server, new serving.ServeSettings(), 2));
             outcome = client.join();
         }
         let _ = listener.close();
@@ -226,7 +227,7 @@ let GrpcH2Tests = module (
             last two = spawn holder(listener.local_port, ready_out, second_in, closed);
             last three = spawn waiter(listener.local_port, start_in, ready_out, closed);
             last four = spawn waiter(listener.local_port, start_in, ready_out, closed);
-            test.assert_ok<unit.Unit>(grpc.serve_on(listener, factory, new grpc.ServeSettings(new h2.H2Settings(), 2), 4));
+            test.assert_ok<unit.Unit>(serving.serve_on(listener, factory, new serving.ServeSettings(new h2.H2Settings(), 2), 4));
             outcome = one.join() + ";" + two.join() + ";" + three.join() + ";" + four.join();
             control.join();
         }
@@ -286,8 +287,8 @@ let GrpcH2Tests = module (
         scope {
             last quiet = spawn silent(listener.local_port, ready_out, done_in);
             last caller = spawn after_silent(listener.local_port, ready_in, done_out);
-            test.assert_ok<unit.Unit>(grpc.serve_on(listener, make_echo_server,
-                new grpc.ServeSettings(connection_settings, 1), 2));
+            test.assert_ok<unit.Unit>(serving.serve_on(listener, make_echo_server,
+                new serving.ServeSettings(connection_settings, 1), 2));
             outcome = caller.join() + ";" + quiet.join();
         }
         let _ = listener.close();
@@ -320,7 +321,7 @@ let GrpcH2Tests = module (
             last one = spawn call_once(listener.local_port);
             last two = spawn call_once(listener.local_port);
             last three = spawn call_once(listener.local_port);
-            test.assert_ok<unit.Unit>(grpc.serve_on(listener, make_echo_server, new grpc.ServeSettings(), 3));
+            test.assert_ok<unit.Unit>(serving.serve_on(listener, make_echo_server, new serving.ServeSettings(), 3));
             outcome = one.join() + ";" + two.join() + ";" + three.join();
         }
         let _ = listener.close();
@@ -333,7 +334,7 @@ let GrpcH2Tests = module (
             errors.Error.Io { kind, message: _, path: _ } => kind == errors.IoErrorKind.Unsupported,
             _ => false,
         });
-        last served = test.assert_err<unit.Unit>(grpc.serve(0, grpc.Protocol.Http3, make_echo_server));
+        last served = test.assert_err<unit.Unit>(serving.serve(0, grpc.Protocol.Http3, make_echo_server));
         test.assert(match (served) {
             errors.Error.Io { kind, message: _, path: _ } => kind == errors.IoErrorKind.Unsupported,
             _ => false,

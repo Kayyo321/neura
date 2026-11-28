@@ -394,7 +394,8 @@ let GrpcStreamTests = module (
         });
     };
 
-    // A call in a task whose scope deadline passes ends with DEADLINE_EXCEEDED.
+    // A call in a task whose scope deadline passes is cancelled: CANCELLED, since the call has no timeout of its own
+    // and Grpc asks the scheduler nothing, so that a program that makes calls may use native bindings.
     let call_slowly = func(port: int) -> int {
         match (grpc.connect("127.0.0.1:" + port.to_string(), grpc.Protocol.Http2, false, "proto")) {
             result.Result.Ok(channel) => {
@@ -429,7 +430,7 @@ let GrpcStreamTests = module (
             outcome = server_task.join();
         }
         let _ = listener.close();
-        test.assert_equal<int>(4, code);
+        test.assert_equal<int>(1, code);
     };
 
     // RULINGS-19 item 1: requests queued behind a live call must not fill the connection buffer and get the live
