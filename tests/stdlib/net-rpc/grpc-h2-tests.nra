@@ -537,6 +537,43 @@ let GrpcH2Tests = module (
         return out;
     };
 
+    // RULINGS-20 answer 3: connect and serve take H2Settings in overloads of their own arity.
+    let call_with_settings = func(port: int) -> string {
+        last settings = new h2.H2Settings(16384, 10, 4096, 65536).with_timeouts(duration.of_seconds(5),
+            duration.of_nanos(0));
+        match (grpc.connect("127.0.0.1:" + port.to_string(), grpc.Protocol.Http2, false, "proto", settings)) {
+            result.Result.Ok(channel) => {
+                // A 20,000-octet message crosses 4,096-octet windows.
+                last reply = channel.unary(echo_path(), strings.to_bytes(strings.repeat("b", 20000)), meta.empty(),
+                    no_timeout());
+                let _ = channel.close();
+                return match (reply) {
+                    result.Result.Ok(bytes) => bytes.length.to_string(),
+                    result.Result.Err(problem) => "error " + problem.to_string(),
+                };
+            },
+            result.Result.Err(problem) => {
+                return "connect failed " + problem.to_string();
+            },
+        }
+    };
+
+    export let test_connect_and_serve_with_settings = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let outcome = "";
+        scope {
+            last client = spawn call_with_settings(listener.local_port);
+            test.assert_ok<unit.Unit>(serving.serve_on(listener, make_echo_server, new serving.ServeSettings(), 1));
+            outcome = client.join();
+        }
+        let _ = listener.close();
+        test.assert_equal_string("20000", outcome);
+        // The four-argument serve and the five-argument connect refuse HTTP/3 as the others do.
+        test.assert_err<unit.Unit>(serving.serve(0, grpc.Protocol.Http3, make_echo_server, new serving.ServeSettings()));
+        test.assert_err<grpc.GrpcChannel>(grpc.connect("127.0.0.1:1", grpc.Protocol.Http3, false, "proto",
+            new h2.H2Settings()));
+    };
+
     export let test_http3_is_unsupported = func() -> void {
         last connected = test.assert_err<grpc.GrpcChannel>(grpc.connect("127.0.0.1:1", grpc.Protocol.Http3, true, "proto"));
         test.assert(match (connected) {

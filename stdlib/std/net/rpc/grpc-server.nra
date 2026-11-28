@@ -29,7 +29,14 @@ export let GrpcServer = module (
     /// built by `make_server`, until accepting fails. `Protocol.Http3` fails with a typed `Unsupported`. Needs the
     /// net capability.
     .NoDiscard
-    export let serve = func(port: int, protocol: grpc.Protocol, make_server: func() -> grpc.GrpcServer) -> Result<Unit> {
+    export let serve = func(port: int, protocol: grpc.Protocol, make_server: func() -> grpc.GrpcServer) -> Result<Unit> =>
+        serve_using(port, protocol, make_server, new ServeSettings())
+        /// @brief As the other form, with `settings`: each connection's `H2Settings` and the most served at once.
+        or func(port: int, protocol: grpc.Protocol, make_server: func() -> grpc.GrpcServer, settings: ServeSettings)
+        -> Result<Unit> => serve_using(port, protocol, make_server, settings);
+
+    let serve_using = func(port: int, protocol: grpc.Protocol, make_server: func() -> grpc.GrpcServer,
+        settings: ServeSettings) -> Result<Unit> {
         match (protocol) {
             grpc.Protocol.Http3 => {
                 return Result<Unit>.Err(unsupported_http3(":" .. port.to_string()));
@@ -37,7 +44,7 @@ export let GrpcServer = module (
             grpc.Protocol.Http2 => {},
         }
         last listener = listeners.bind("", port)?;
-        last served = serve_on(listener, make_server, new ServeSettings(), 0);
+        last served = serve_on(listener, make_server, settings, 0);
         let _ = listener.close();
         return served;
     };

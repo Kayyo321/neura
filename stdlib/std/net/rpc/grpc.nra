@@ -1385,6 +1385,12 @@ export let Grpc = module (
     /// `Protocol.Http3` fails with a typed `Unsupported`. Needs the net capability, and the clock for TLS.
     .NoDiscard
     export let connect = func(authority: string, protocol: Protocol, tls: bool, subtype: string)
+        -> Result<GrpcChannel> => connect_using(authority, protocol, tls, subtype, new h2.H2Settings())
+        /// @brief As the other form, with the connection's `H2Settings`, its windows and timeouts among them (0.3.1).
+        or func(authority: string, protocol: Protocol, tls: bool, subtype: string, settings: h2.H2Settings)
+        -> Result<GrpcChannel> => connect_using(authority, protocol, tls, subtype, settings);
+
+    let connect_using = func(authority: string, protocol: Protocol, tls: bool, subtype: string, settings: h2.H2Settings)
         -> Result<GrpcChannel> {
         match (protocol) {
             Protocol.Http3 => {
@@ -1392,8 +1398,8 @@ export let Grpc = module (
             },
             Protocol.Http2 => {},
         }
-        last client = tls ? h2.connect_client(authority, new h2.H2Settings())?
-            : h2.connect_cleartext(authority, of_seconds(30), new h2.H2Settings())?;
+        last client = tls ? h2.connect_client(authority, settings)?
+            : h2.connect_cleartext(authority, of_seconds(30), settings)?;
         return Result<GrpcChannel>.Ok(channel_over(client, subtype, framing.DefaultMaxMessageSize));
     };
 
@@ -1402,7 +1408,11 @@ export let Grpc = module (
     export let connect_with = func(authority: string, config: tls_config.TlsConfig, subtype: string)
         -> Result<GrpcChannel> => Result<GrpcChannel>.Ok(
         channel_over(h2.connect_client_with(authority, new h2.H2Settings(), config)?, subtype,
-            framing.DefaultMaxMessageSize));
+            framing.DefaultMaxMessageSize))
+        /// @brief As the other form, with the connection's `H2Settings`.
+        or func(authority: string, config: tls_config.TlsConfig, subtype: string, settings: h2.H2Settings)
+        -> Result<GrpcChannel> => Result<GrpcChannel>.Ok(
+            channel_over(h2.connect_client_with(authority, settings, config)?, subtype, framing.DefaultMaxMessageSize));
 
     /// @brief The compression a `grpc-encoding` value names (identity when absent), or `None` when unsupported.
     let encoding_of = func(value: optional.Optional<string>) -> optional.Optional<framing.Compression> => match (value) {
