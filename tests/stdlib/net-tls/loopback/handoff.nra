@@ -1,11 +1,16 @@
 // The TLS half of the connection hand-off (Concurrency.md section 8.4), driven
-// by tests/stdlib/net-tls/loopback.py. The main task accepts two connections
-// with TlsAcceptor.accept_handle, which takes only the TCP connection, and
-// hands each to a task that runs the handshake with TlsStream.adopt. The first
-// client connects and never speaks; the second completes TLS and sends "ping".
-// The second is served while the first handshake still waits, which a
-// handshake in the accepting task could not do, and the first fails in its own
-// task with TimedOut once the acceptor's two-second handshake timeout passes.
+// by tests/stdlib/net-tls/loopback.py. TlsAcceptor.accept_handle takes only the
+// TCP connection; a task of its own runs each handshake with TlsStream.adopt.
+//
+//   pair CERT KEY    The first client connects and stays silent; the second
+//                    completes TLS and sends "ping". The second is served while
+//                    the first handshake still waits, which a handshake in the
+//                    accepting task could not do. The driver then closes the
+//                    first client, whose handshake fails in its own task.
+//   silent CERT KEY  One silent client: its handshake times out after the
+//                    acceptor's one-second handshake timeout, in the adopting task.
+//   badkey CERT KEY  The key file does not exist: the adoption fails and closes
+//                    the connection, which the client sees end.
 let accepted = import:Std.Net.AcceptedConnection;
 let acceptors = import:Std.Net.Tls.TlsAcceptor;
 let channels = import:Std.Concurrent.Channel;
@@ -67,29 +72,34 @@ let next = func(incoming: channels.Receiver<string>) -> string => match (incomin
     _ => "nothing",
 };
 
-let run = func(certificate: string, key: string) -> result.Result<string> {
+let run = func(mode: string, certificate: string, key: string) -> result.Result<string> {
     last builder = config.builder();
-    builder.set_certificate(certificate, key);
+    builder.set_certificate(certificate, mode == "badkey" ? key + ".missing" : key);
     builder.set_alpn(new(["h2"]));
-    builder.set_handshake_timeout(duration.of_seconds(2));
+    builder.set_handshake_timeout(duration.of_seconds(mode == "silent" ? 1 : 30));
     last listener = acceptors.bind(socket_addr.parse("127.0.0.1:0")?, builder.build_server()?)?;
     console.print_line(listener.address().to_string());
     let [reports, reported, _] = channels.open<string>(2);
     scope {
         last silent = listener.accept_handle()?;
-        // A TLS handle is not a TCP stream; the failed attempt leaves it unadopted.
-        match (tcp_streams.adopt(silent)) {
-            result.Result.Ok(_) => {
-                console.print_line("a TLS handle became a TCP stream");
-            },
-            result.Result.Err(failure) => {
-                console.print_line("as TCP: " + describe(failure));
-            },
+        if (mode == "pair") {
+            // A TLS handle is not a TCP stream; the failed attempt leaves it unadopted.
+            match (tcp_streams.adopt(silent)) {
+                result.Result.Ok(_) => {
+                    console.print_line("a TLS handle became a TCP stream");
+                },
+                result.Result.Err(failure) => {
+                    console.print_line("as TCP: " + describe(failure));
+                },
+            }
         }
-        spawn serve("silent", silent, reports);
-        last speaking = listener.accept_handle()?;
-        spawn serve("speaking", speaking, reports);
-        console.print_line(next(reported));
+        spawn serve(mode == "pair" ? "silent" : mode, silent, reports);
+        if (mode == "pair") {
+            last speaking = listener.accept_handle()?;
+            spawn serve("speaking", speaking, reports);
+            console.print_line(next(reported));
+            // The driver closes the silent client once it sees the line above.
+        }
         console.print_line(next(reported));
     }
     let _ = listener.close();
@@ -98,7 +108,7 @@ let run = func(certificate: string, key: string) -> result.Result<string> {
 
 export let Main = module:program.Entry (
     export let.override main = func(args: string[]) -> program.ExitCode {
-        match (run(args[0], args[1])) {
+        match (run(args[0], args[1], args[2])) {
             result.Result.Ok(text) => {
                 console.print_line(text);
                 return program.ExitCode.Ok;

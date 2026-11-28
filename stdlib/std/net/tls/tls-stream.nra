@@ -280,6 +280,9 @@ export let TlsStream = module (
                     new TlsStream(new socket.Handle(stream, connection.label), Optional<SocketAddr>.None, selected, true));
             },
             host.TlsOutcome.Error(code) => {
+                // The host closes the socket once the handshake has it; a failure before that, such as an
+                // unreadable key, leaves it to this close, whose answer is then of no interest.
+                let _ = host.close(connection.id);
                 return Result<TlsStream>.Err(host_error.io(code, host_error.kind_of(code) == IoErrorKind.Unsupported
                     ? "TLS operation is unavailable in this runtime"
                     : "TLS handshake failed", connection.label));

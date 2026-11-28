@@ -9,6 +9,7 @@ let tls_config = import:Std.Net.Tls.TlsConfig;
 let uri = import:Std.Net.Core.Uri;
 let hashing = import:Std.Core.Hash;
 let header_map = import:Std.Net.Http.Headers;
+let http = import:Std.Net.Http;
 let messages = import:Std.Net.Http.Message;
 let methods = import:Std.Net.Http.Method;
 let.promote _ = import:Std.Core.Optional;
@@ -926,6 +927,49 @@ export let H2 = module (
         export let.override to_string = func -> string => "H2Client(" .. scheme .. "://" .. authority .. ")";
     );
 
+    /// @brief An `Http.Transport` over one `H2Client`, so that `Http.Client` runs over HTTP/2. It sends each
+    /// request on a new stream of the connection; a request for another origin than the connection's fails with
+    /// the Custom error `h2.authority`. A request's deadline is not applied: waits are the connection transport's
+    /// timeouts. Response bodies are limited to `max_body` octets.
+    .[Final, NotThreadSafe, Since("0.3.1")]
+    export let H2Transport = class implements http.Transport (
+        /// @brief The connection.
+        export last client: H2Client;
+        /// @brief The largest response body accepted.
+        export last max_body: int;
+
+        /// @brief A transport over `connection`.
+        export let init = func(connection: H2Client, limit: int) {
+            client = connection;
+            max_body = limit;
+        };
+
+        /// @brief Sends `request` on a new stream and returns its response.
+        .NoDiscard
+        export let fetch = func(request: http.ClientRequest) -> Result<http.Response> {
+            last parsed = uri.parse(request.url)?;
+            last scheme = optional.value_or<string>(parsed.scheme, "");
+            if (optional.value_or<string>(parsed.authority(), "") != client.authority || scheme != client.scheme) {
+                return Result<http.Response>.Err(error.custom("h2.authority",
+                    request.url .. " is not on this connection (" .. client.scheme .. "://" .. client.authority .. ")"));
+            }
+            last method = methods.parse(request.method);
+            if (not optional.is_some<methods.HttpMethod>(method)) {
+                return Result<http.Response>.Err(error.custom("h2.method", "invalid method " .. request.method));
+            }
+            last target = (parsed.path.byte_length == 0 ? "/" : parsed.path) .. match (parsed.query) {
+                Optional.Some(text) => "?" .. text,
+                Optional.None => "",
+            };
+            last message = new messages.HttpRequest<uint8[list]>(optional.value_or<methods.HttpMethod>(method,
+                methods.HttpMethod.Get), target, request.headers.copy(), request.body(), messages.Version.Http2);
+            return Result<http.Response>.Ok(http.response_from_message(client.exchange(message, max_body)?));
+        };
+
+        /// @brief "H2Transport(CLIENT)".
+        export let.override to_string = func -> string => "H2Transport(" .. client.to_string() .. ")";
+    );
+
     /// @brief A client connection over `transport`, already connected to `authority` with prior knowledge of
     /// HTTP/2: it sends the preface and SETTINGS. `scheme` is "http" or "https".
     .[NoDiscard, Since("0.3.1")]
@@ -1045,10 +1089,19 @@ export let H2 = module (
                 if (code == "hpack.header_list_size") {
                     return answer(connection, stream, status_only(431));
                 }
-                connection.drop(stream);
+                // A field that is not UTF-8, or a body past the limit: the request cannot be served.
+                if (not stream.reset_by_peer) {
+                    connection.reset(stream, session.ProtocolError);
+                } else {
+                    connection.drop(stream);
+                }
                 return bytes.ok();
             },
             Optional.None => {},
+        }
+        if (stream.reset_by_peer) {
+            connection.drop(stream);
+            return bytes.ok();
         }
         let method = "";
         let path = "";
@@ -1093,12 +1146,29 @@ export let H2 = module (
         last trailer_fields: [string, string][list] = new;
         append_regular(trailer_fields, response.trailers);
         last only_headers = response.body.length == 0 && trailer_fields.length == 0;
-        last sent = send_response(connection, stream, fields, response.body, trailer_fields, only_headers);
-        connection.drop(stream);
-        return match (sent) {
-            Result.Ok(_) => bytes.ok(),
-            Result.Err(problem) => connection.closed ? Result<Unit>.Err(problem) : bytes.ok(),
-        };
+        if (stream.reset_by_peer) {
+            connection.drop(stream);
+            return bytes.ok();
+        }
+        match (send_response(connection, stream, fields, response.body, trailer_fields, only_headers)) {
+            Result.Ok(_) => {
+                connection.drop(stream);
+                return bytes.ok();
+            },
+            Result.Err(problem) => {
+                if (connection.closed) {
+                    return Result<Unit>.Err(problem);
+                }
+                // The peer reset the stream, or the response could not be sent (such as a header list past the
+                // peer's limit): the stream ends here, with RST_STREAM unless the peer already reset it.
+                if (stream.reset_by_peer) {
+                    connection.drop(stream);
+                } else {
+                    connection.reset(stream, session.InternalError);
+                }
+                return bytes.ok();
+            },
+        }
     };
 
     let send_response = func(connection: session.Session, stream: session.Stream, fields: [string, string][list],

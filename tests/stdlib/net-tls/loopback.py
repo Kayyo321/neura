@@ -125,34 +125,61 @@ def buffered_server(runner, openssl, certificate, key, client_certificate, clien
 
 
 def handoff_server(neura, openssl, certificate, key, root):
-    """TlsAcceptor.accept_handle and TlsStream.adopt (loopback/handoff.nra): a silent client's handshake waits
-    in its own task while a second client is served, then times out there alone."""
+    """TlsAcceptor.accept_handle and TlsStream.adopt (loopback/handoff.nra): a silent client's handshake waits in
+    its own task while a second client is served; a lone silent client times out in its own task; a missing key
+    fails the adoption and closes the connection."""
     image = root / "handoff.nvr"
     run([str(neura), "build", str(pathlib.Path(__file__).with_name("loopback") / "handoff.nra"), "-o", str(image)])
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        with subprocess.Popen([str(neura), "run", str(image), "--", str(certificate), str(key)],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as server:
-            try:
-                address = pool.submit(server.stdout.readline).result(timeout=8).strip()
-                if not address.startswith("127.0.0.1:"):
-                    output, error = server.communicate(timeout=8)
-                    raise AssertionError(f"invalid Neura server address: {address!r}\n{output}\n{error}")
-                host, port = address.split(":")
-                with socket.create_connection((host, int(port)), timeout=5):
-                    client = subprocess.run([str(openssl), "s_client", "-quiet", "-alpn", "h2", "-connect", address,
-                                             "-servername", "localhost", "-verify_hostname", "localhost",
-                                             "-verify_return_error", "-CAfile", str(certificate)],
-                                            text=True, input="ping", capture_output=True, timeout=10)
-                    output, error = server.communicate(timeout=15)
-                assert server.returncode == 0, f"Neura server failed: {output}\n{error}"
-                assert client.returncode == 0 and client.stdout == "pong", (client.stdout, client.stderr)
-                expected = ["as TCP: net.handoff_kind", "speaking served 4 bytes over h2",
-                            "silent handshake: TimedOut", "done"]
-                assert output.splitlines() == expected, (output, error)
-                print("PASS handoff-handshake-in-the-adopting-task")
-            finally:
-                if server.poll() is None:
-                    server.kill()
+
+    def start(mode):
+        server = subprocess.Popen([str(neura), "run", str(image), "--", mode, str(certificate), str(key)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        address = server.stdout.readline().strip()
+        if not address.startswith("127.0.0.1:"):
+            server.kill()
+            raise AssertionError(f"invalid Neura server address: {address!r}\n{server.stderr.read()}")
+        host, port = address.split(":")
+        return server, address, (host, int(port))
+
+    server, address, endpoint = start("pair")
+    try:
+        silent = socket.create_connection(endpoint, timeout=5)
+        client = subprocess.run([str(openssl), "s_client", "-quiet", "-alpn", "h2", "-connect", address,
+                                 "-servername", "localhost", "-verify_hostname", "localhost", "-verify_return_error",
+                                 "-CAfile", str(certificate)], text=True, input="ping", capture_output=True, timeout=20)
+        assert client.returncode == 0 and client.stdout == "pong", (client.stdout, client.stderr)
+        assert server.stdout.readline().strip() == "as TCP: net.handoff_kind"
+        assert server.stdout.readline().strip() == "speaking served 4 bytes over h2"
+        silent.close()
+        output, error = server.communicate(timeout=20)
+        assert server.returncode == 0, (output, error)
+        lines = output.splitlines()
+        assert len(lines) == 2 and lines[0].startswith("silent handshake: ") and lines[1] == "done", (output, error)
+        print("PASS handoff: a stalled handshake waits in its own task while another client is served")
+    finally:
+        if server.poll() is None:
+            server.kill()
+
+    server, address, endpoint = start("silent")
+    try:
+        with socket.create_connection(endpoint, timeout=5):
+            output, error = server.communicate(timeout=20)
+        assert output.splitlines() == ["silent handshake: TimedOut", "done"], (output, error)
+        print("PASS handoff: a silent client's handshake times out in the adopting task")
+    finally:
+        if server.poll() is None:
+            server.kill()
+
+    server, address, endpoint = start("badkey")
+    try:
+        with socket.create_connection(endpoint, timeout=10) as connection:
+            assert connection.recv(1) == b"", "the connection stayed open after the failed adoption"
+            output, error = server.communicate(timeout=20)
+        assert output.splitlines()[0].startswith("badkey handshake: ") and output.splitlines()[1:] == ["done"], output
+        print("PASS handoff: a failed adoption closes the connection")
+    finally:
+        if server.poll() is None:
+            server.kill()
 
 
 def main():

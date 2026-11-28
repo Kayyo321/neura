@@ -464,6 +464,10 @@ def add_limits(run):
             expect_lines(["error " + InvalidField, "error " + InvalidField,
                           ok_line([(":method", "GET")], 34, 4096, [("x", "")])]),
             "a value that is not UTF-8")
+    # A later field that uses only the good name of that entry decodes, and the table's sizes stay those received.
+    run.add("hpack-decode", frames([bad, b"\x7e" + raw_string(b"ok")]), [4096, 16384],
+            expect_lines(["error " + InvalidField, ok_line([("x", "ok")], 69, 4096, [("x", "ok"), ("x", "")])]),
+            "a field that uses the good name of an entry with a bad value")
 
 
 def add_encoder(run, rng, nghttp2):

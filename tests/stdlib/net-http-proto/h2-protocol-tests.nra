@@ -297,6 +297,22 @@ let H2ProtocolTests = module (
         test.assert_equal<int>(-1, goaway_code(peer.sent));
     };
 
+    export let test_a_field_that_is_not_utf8_resets_its_stream = func() -> void {
+        last peer = after_start(func(out: uint8[list]) -> void {
+            last block = request_block();
+            last extra: uint8[list] = new([0, 1, 'x', 1, 255]);
+            for (let b in extra) {
+                block.append(b);
+            }
+            frame(out, 1, 5, 1, block);
+            frame(out, 1, 5, 3, request_block());
+        });
+        test.assert_equal_string("ok", serve(peer));
+        test.assert_equal<int>(1, reset_code(peer.sent, 1));
+        test.assert_equal<int>(0, headers_sent(peer.sent, 1));
+        test.assert_equal<int>(1, headers_sent(peer.sent, 3));
+    };
+
     export let test_too_many_streams_are_refused = func() -> void {
         last peer = after_start(func(out: uint8[list]) -> void {
             // Three requests open without END_STREAM, so none is complete; the limit is 2.

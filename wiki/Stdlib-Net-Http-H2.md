@@ -18,235 +18,247 @@ These declarations are extracted from the module source. Notes reproduce adjacen
 <!-- BEGIN SOURCE API -->
 The following public declarations are taken from the module source; each links to its definition. Notes reproduce adjacent source comments where present. Inherited members are documented on their declaring types. Consult the contracts and source for behavior, preconditions, and failures that are not stated here.
 
-- **H2** · [`export const Preface: string = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L54)
+- **H2** · [`export const Preface: string = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L55)
   The client connection preface, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" (section 3.4).
-- **H2** · [`export const FrameHeaderSize: int = 9`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L57)
+- **H2** · [`export const FrameHeaderSize: int = 9`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L58)
   The size of a frame header in octets (section 4.1).
-- **H2** · [`export const FrameData: int = 0`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L60)
+- **H2** · [`export const FrameData: int = 0`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L61)
   DATA, 0x00 (section 6.1).
-- **H2** · [`export const FrameHeaders: int = 1`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L62)
+- **H2** · [`export const FrameHeaders: int = 1`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L63)
   HEADERS, 0x01 (section 6.2).
-- **H2** · [`export const FramePriority: int = 2`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L64)
+- **H2** · [`export const FramePriority: int = 2`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L65)
   PRIORITY, 0x02 (section 6.3, deprecated).
-- **H2** · [`export const FrameRstStream: int = 3`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L66)
+- **H2** · [`export const FrameRstStream: int = 3`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L67)
   RST_STREAM, 0x03 (section 6.4).
-- **H2** · [`export const FrameSettings: int = 4`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L68)
+- **H2** · [`export const FrameSettings: int = 4`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L69)
   SETTINGS, 0x04 (section 6.5).
-- **H2** · [`export const FramePushPromise: int = 5`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L70)
+- **H2** · [`export const FramePushPromise: int = 5`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L71)
   PUSH_PROMISE, 0x05 (section 6.6).
-- **H2** · [`export const FramePing: int = 6`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L72)
+- **H2** · [`export const FramePing: int = 6`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L73)
   PING, 0x06 (section 6.7).
-- **H2** · [`export const FrameGoaway: int = 7`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L74)
+- **H2** · [`export const FrameGoaway: int = 7`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L75)
   GOAWAY, 0x07 (section 6.8).
-- **H2** · [`export const FrameWindowUpdate: int = 8`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L76)
+- **H2** · [`export const FrameWindowUpdate: int = 8`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L77)
   WINDOW_UPDATE, 0x08 (section 6.9).
-- **H2** · [`export const FrameContinuation: int = 9`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L78)
+- **H2** · [`export const FrameContinuation: int = 9`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L79)
   CONTINUATION, 0x09 (section 6.10).
-- **H2** · [`export const FlagEndStream: int = 1`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L81)
+- **H2** · [`export const FlagEndStream: int = 1`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L82)
   Flag END_STREAM (DATA, HEADERS) and ACK (SETTINGS, PING), 0x01.
-- **H2** · [`export const FlagAck: int = 1`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L83)
+- **H2** · [`export const FlagAck: int = 1`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L84)
   Flag ACK of SETTINGS and PING, 0x01 (sections 6.5, 6.7).
-- **H2** · [`export const FlagEndHeaders: int = 4`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L85)
+- **H2** · [`export const FlagEndHeaders: int = 4`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L86)
   Flag END_HEADERS, 0x04 (sections 6.2, 6.6, 6.10).
-- **H2** · [`export const FlagPadded: int = 8`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L87)
+- **H2** · [`export const FlagPadded: int = 8`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L88)
   Flag PADDED, 0x08 (sections 6.1, 6.2, 6.6).
-- **H2** · [`export const FlagPriority: int = 32`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L89)
+- **H2** · [`export const FlagPriority: int = 32`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L90)
   Flag PRIORITY of HEADERS, 0x20 (section 6.2).
-- **H2** · [`export const SettingHeaderTableSize: int = 1`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L92)
+- **H2** · [`export const SettingHeaderTableSize: int = 1`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L93)
   SETTINGS_HEADER_TABLE_SIZE, 0x01; initial value 4,096 (section 6.5.2).
-- **H2** · [`export const SettingEnablePush: int = 2`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L94)
+- **H2** · [`export const SettingEnablePush: int = 2`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L95)
   SETTINGS_ENABLE_PUSH, 0x02; initial value 1, only 0 or 1.
-- **H2** · [`export const SettingMaxConcurrentStreams: int = 3`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L96)
+- **H2** · [`export const SettingMaxConcurrentStreams: int = 3`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L97)
   SETTINGS_MAX_CONCURRENT_STREAMS, 0x03; initially unlimited.
-- **H2** · [`export const SettingInitialWindowSize: int = 4`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L98)
+- **H2** · [`export const SettingInitialWindowSize: int = 4`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L99)
   SETTINGS_INITIAL_WINDOW_SIZE, 0x04; initial value 65,535, at most 2^31-1.
-- **H2** · [`export const SettingMaxFrameSize: int = 5`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L100)
+- **H2** · [`export const SettingMaxFrameSize: int = 5`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L101)
   SETTINGS_MAX_FRAME_SIZE, 0x05; initial value 16,384, 16,384 through 16,777,215.
-- **H2** · [`export const SettingMaxHeaderListSize: int = 6`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L102)
+- **H2** · [`export const SettingMaxHeaderListSize: int = 6`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L103)
   SETTINGS_MAX_HEADER_LIST_SIZE, 0x06; initially unlimited.
-- **H2** · [`export const SettingEnableConnectProtocol: int = 8`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L104)
+- **H2** · [`export const SettingEnableConnectProtocol: int = 8`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L105)
   SETTINGS_ENABLE_CONNECT_PROTOCOL, 0x08; only 0 or 1 (RFC 8441 section 3).
-- **H2** · [`export const InitialHeaderTableSize: int64 = 4096`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L107)
+- **H2** · [`export const InitialHeaderTableSize: int64 = 4096`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L108)
   The initial SETTINGS_HEADER_TABLE_SIZE.
-- **H2** · [`export const InitialWindowSize: int64 = 65535`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L109)
+- **H2** · [`export const InitialWindowSize: int64 = 65535`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L110)
   The initial SETTINGS_INITIAL_WINDOW_SIZE, 2^16-1.
-- **H2** · [`export const MinMaxFrameSize: int64 = 16384`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L111)
+- **H2** · [`export const MinMaxFrameSize: int64 = 16384`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L112)
   The initial and smallest SETTINGS_MAX_FRAME_SIZE, 2^14.
-- **H2** · [`export const MaxFrameLength: int64 = 16777215`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L113)
+- **H2** · [`export const MaxFrameLength: int64 = 16777215`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L114)
   The largest SETTINGS_MAX_FRAME_SIZE and frame length, 2^24-1.
-- **H2** · [`export const MaxWindowSize: int64 = 2147483647`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L115)
+- **H2** · [`export const MaxWindowSize: int64 = 2147483647`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L116)
   The largest flow-control window, 2^31-1.
-- **H2** · [`export const ErrorNoError: int = 0`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L118)
+- **H2** · [`export const ErrorNoError: int = 0`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L119)
   NO_ERROR, 0x00 (section 7).
-- **H2** · [`export const ErrorProtocol: int = 1`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L120)
+- **H2** · [`export const ErrorProtocol: int = 1`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L121)
   PROTOCOL_ERROR, 0x01.
-- **H2** · [`export const ErrorInternal: int = 2`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L122)
+- **H2** · [`export const ErrorInternal: int = 2`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L123)
   INTERNAL_ERROR, 0x02.
-- **H2** · [`export const ErrorFlowControl: int = 3`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L124)
+- **H2** · [`export const ErrorFlowControl: int = 3`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L125)
   FLOW_CONTROL_ERROR, 0x03.
-- **H2** · [`export const ErrorSettingsTimeout: int = 4`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L126)
+- **H2** · [`export const ErrorSettingsTimeout: int = 4`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L127)
   SETTINGS_TIMEOUT, 0x04.
-- **H2** · [`export const ErrorStreamClosed: int = 5`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L128)
+- **H2** · [`export const ErrorStreamClosed: int = 5`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L129)
   STREAM_CLOSED, 0x05.
-- **H2** · [`export const ErrorFrameSize: int = 6`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L130)
+- **H2** · [`export const ErrorFrameSize: int = 6`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L131)
   FRAME_SIZE_ERROR, 0x06.
-- **H2** · [`export const ErrorRefusedStream: int = 7`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L132)
+- **H2** · [`export const ErrorRefusedStream: int = 7`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L133)
   REFUSED_STREAM, 0x07.
-- **H2** · [`export const ErrorCancel: int = 8`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L134)
+- **H2** · [`export const ErrorCancel: int = 8`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L135)
   CANCEL, 0x08.
-- **H2** · [`export const ErrorCompression: int = 9`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L136)
+- **H2** · [`export const ErrorCompression: int = 9`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L137)
   COMPRESSION_ERROR, 0x09.
-- **H2** · [`export const ErrorConnect: int = 10`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L138)
+- **H2** · [`export const ErrorConnect: int = 10`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L139)
   CONNECT_ERROR, 0x0a.
-- **H2** · [`export const ErrorEnhanceYourCalm: int = 11`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L140)
+- **H2** · [`export const ErrorEnhanceYourCalm: int = 11`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L141)
   ENHANCE_YOUR_CALM, 0x0b.
-- **H2** · [`export const ErrorInadequateSecurity: int = 12`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L142)
+- **H2** · [`export const ErrorInadequateSecurity: int = 12`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L143)
   INADEQUATE_SECURITY, 0x0c.
-- **H2** · [`export const ErrorHttp11Required: int = 13`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L144)
+- **H2** · [`export const ErrorHttp11Required: int = 13`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L145)
   HTTP_1_1_REQUIRED, 0x0d.
-- **H2** · [`export let FrameHeader = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L148)
+- **H2** · [`export let FrameHeader = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L149)
   A frame header (section 4.1). Tagged `#Final`, `#Immutable`, `#ThreadSafe`.
-- **H2.FrameHeader** · [`export last length: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L150)
+- **H2.FrameHeader** · [`export last length: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L151)
   The payload length, 0 through 2^24-1.
-- **H2.FrameHeader** · [`export last frame_type: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L152)
+- **H2.FrameHeader** · [`export last frame_type: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L153)
   The frame type, 0 through 255.
-- **H2.FrameHeader** · [`export last flags: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L154)
+- **H2.FrameHeader** · [`export last flags: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L155)
   The flags, 0 through 255.
-- **H2.FrameHeader** · [`export last stream_id: int64`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L156)
+- **H2.FrameHeader** · [`export last stream_id: int64`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L157)
   The stream identifier, 0 through 2^31-1.
-- **H2.FrameHeader** · [`export let init = func(size: int, kind: int, flag_bits: int, stream: int64)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L159)
+- **H2.FrameHeader** · [`export let init = func(size: int, kind: int, flag_bits: int, stream: int64)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L160)
   Stores the fields; `encode_frame_header` checks their ranges.
-- **H2.FrameHeader** · [`export let has_flag = func(flag: int) -> bool`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L167)
+- **H2.FrameHeader** · [`export let has_flag = func(flag: int) -> bool`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L168)
   Whether every bit of `flag` is set.
-- **H2.FrameHeader** · [`export let.override equals = func(other: class) -> bool`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L170)
+- **H2.FrameHeader** · [`export let.override equals = func(other: class) -> bool`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L171)
   Equal fields.
-- **H2.FrameHeader** · [`export let.override hash_code = func -> uint32`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L179)
+- **H2.FrameHeader** · [`export let.override hash_code = func -> uint32`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L180)
   Combines the fields.
-- **H2.FrameHeader** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L182)
+- **H2.FrameHeader** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L183)
   The fields by name.
-- **H2** · [`export let Settings = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L189)
+- **H2** · [`export let Settings = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L190)
   The identifiers and values of a SETTINGS frame, in order. Tagged `#Final`, `#NotThreadSafe`.
-- **H2.Settings** · [`export last ids: int[list] = new`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L191)
+- **H2.Settings** · [`export last ids: int[list] = new`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L192)
   The identifiers, 0 through 65,535.
-- **H2.Settings** · [`export last values: int64[list] = new`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L193)
+- **H2.Settings** · [`export last values: int64[list] = new`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L194)
   The values, 0 through 2^32-1, parallel to `ids`.
-- **H2.Settings** · [`export let init = func`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L196)
+- **H2.Settings** · [`export let init = func`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L197)
   An empty list.
-- **H2.Settings** · [`export let add = func(id: int, value: int64)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L201)
+- **H2.Settings** · [`export let add = func(id: int, value: int64)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L202)
   Appends a setting. Traps with "invalid argument: setting" when the identifier or value does not fit 16 or 32 bits.
-- **H2.Settings** · [`export let get_or = func(id: int, fallback: int64) -> int64`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L210)
+- **H2.Settings** · [`export let get_or = func(id: int, fallback: int64) -> int64`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L211)
   The last value of `id` (later entries override earlier ones, section 6.5.3), or `fallback`.
-- **H2.Settings** · [`export let.override equals = func(other: class) -> bool`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L221)
+- **H2.Settings** · [`export let.override equals = func(other: class) -> bool`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L222)
   Equal settings in the same order.
-- **H2.Settings** · [`export let.override hash_code = func -> uint32`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L229)
+- **H2.Settings** · [`export let.override hash_code = func -> uint32`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L230)
   The hash of the text form.
-- **H2.Settings** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L232)
+- **H2.Settings** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L233)
   "Settings{id=value, ...}".
-- **H2** · [`export let preface_bytes = func -> uint8[list]`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L246)
+- **H2** · [`export let preface_bytes = func -> uint8[list]`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L247)
   The preface as bytes. Tagged `#NoDiscard`, `#Pure`, `#ThreadSafe`.
-- **H2** · [`export let encode_frame_header = func(header: FrameHeader) -> uint8[list]`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L257)
+- **H2** · [`export let encode_frame_header = func(header: FrameHeader) -> uint8[list]`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L258)
   The 9 octets of `header`, the reserved bit unset. Traps with "invalid argument: frame header" when a field is out of range. Tagged `#NoDiscard`.
-- **H2** · [`export let decode_frame_header = func(bytes: uint8[list], offset: int) -> Result<FrameHeader>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L280)
+- **H2** · [`export let decode_frame_header = func(bytes: uint8[list], offset: int) -> Result<FrameHeader>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L281)
   The frame header at `offset`; the reserved bit is ignored. Err (UnexpectedEnd) when fewer than 9 bytes remain. Tagged `#NoDiscard`.
-- **H2** · [`export let encode_settings = func(settings: Settings) -> uint8[list]`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L294)
+- **H2** · [`export let encode_settings = func(settings: Settings) -> uint8[list]`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L295)
   The SETTINGS payload holding `settings` in order (section 6.5.1). Tagged `#NoDiscard`.
-- **H2** · [`export let decode_settings = func(payload: uint8[list]) -> Result<Settings>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L314)
+- **H2** · [`export let decode_settings = func(payload: uint8[list]) -> Result<Settings>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L315)
   The settings of a SETTINGS payload. Errors are `error.custom` with the HTTP/2 error name as the code: FRAME_SIZE_ERROR for a length that is not a multiple of 6 (section 6.5); PROTOCOL_ERROR for ENABLE_PUSH or ENABLE_CONNECT_PROTOCOL other than 0 or 1, or MAX_FRAME_SIZE outside 16,384 through 16,777,215; FLOW_CONTROL_ERROR for INITIAL_WINDOW_SIZE above 2^31-1 (section 6.5.2). Tagged `#NoDiscard`.
-- **H2** · [`export let H2Connection = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L359)
+- **H2** · [`export let H2Connection = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L360)
   A low-level HTTP/2 frame sender over a verified TLS connection. It does not read peer frames, acknowledge their settings, enforce stream lifecycle, or multiplex requests; `Http.Fetch` owns that driver. Tagged `#Final`, `#NotThreadSafe`.
-- **H2.H2Connection** · [`export last authority: string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L361)
+- **H2.H2Connection** · [`export last authority: string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L362)
   The authority the connection was opened to.
-- **H2.H2Connection** · [`export let init = func(seal: Seal, target: string, stream: int64, timeout: int64)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L367)
+- **H2.H2Connection** · [`export let init = func(seal: Seal, target: string, stream: int64, timeout: int64)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L368)
   Created only by `connect` or `connect_with`.
-- **H2.H2Connection** · [`export let send_frame = func(header: FrameHeader, payload: uint8[list]) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L378)
+- **H2.H2Connection** · [`export let send_frame = func(header: FrameHeader, payload: uint8[list]) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L379)
   Writes one complete frame within the connection's positive per-operation deadline. A write waiting on TLS lets other tasks run. Length/payload disagreements and fixed-size frame violations return FRAME_SIZE_ERROR; invalid stream identifiers return PROTOCOL_ERROR. Frames remain limited to 16,384 payload bytes. Tagged `#NoDiscard`. Since 0.3.1.
-- **H2.H2Connection** · [`export let close = func(error_code: int) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L399)
+- **H2.H2Connection** · [`export let close = func(error_code: int) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L400)
   Sends GOAWAY with last-stream-id zero, sends close_notify and discards inbound data until peer close_notify, within one deadline. TLS waits let other tasks run. Releases TLS on success or failure. Closing again succeeds. A negative `error_code` returns InvalidInput without closing. Tagged `#NoDiscard`. Since 0.3.1.
-- **H2.H2Connection** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L431)
+- **H2.H2Connection** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L432)
   The authority.
-- **H2** · [`export let connect = func(authority: string, settings: Settings) -> Result<H2Connection>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L501)
+- **H2** · [`export let connect = func(authority: string, settings: Settings) -> Result<H2Connection>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L502)
   Opens verified TLS with ALPN h2 and system trust, then writes the preface and SETTINGS. The complete connect operation has a thirty-second deadline. Network waits park the calling task while other tasks run. Needs net and clock capabilities. Tagged `#NoDiscard`. Since 0.3.1.
-- **H2** · [`export let connect_with = func(authority: string, settings: Settings, config: tls_config.TlsConfig) -> Result<H2Connection>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L512)
+- **H2** · [`export let connect_with = func(authority: string, settings: Settings, config: tls_config.TlsConfig) -> Result<H2Connection>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L513)
   As `connect`, with explicit trust/credentials and a positive total handshake/preface deadline. `config` must be a client configuration offering exactly h2. Later sends use the same duration as a fresh per-operation deadline. Explicit trust/credential files also require the fs capability. Tagged `#NoDiscard`. Since 0.3.1.
-- **H2** · [`export let hpack_encode = func(fields: header_map.Headers) -> Result<uint8[list]>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L587)
+- **H2** · [`export let hpack_encode = func(fields: header_map.Headers) -> Result<uint8[list]>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L588)
   Compresses regular header fields as an independent HPACK block. Names are lowercased. Unlike the former stub, encoding returns a Result. See `hpack_encode_fields` for limits and state. Tagged `#NoDiscard`. Since 0.3.1.
-- **H2** · [`export let hpack_decode = func(block: uint8[list]) -> Result<header_map.Headers>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L598)
+- **H2** · [`export let hpack_decode = func(block: uint8[list]) -> Result<header_map.Headers>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L599)
   Decodes regular fields into Headers. A pseudo-header returns PROTOCOL_ERROR rather than reaching Headers' token-name trap; use `hpack_decode_fields` for complete HTTP/2 field sections. Tagged `#NoDiscard`. Since 0.3.1.
-- **H2** · [`export let hpack_encode_fields = func(fields: [string, string][list]) -> Result<uint8[list]>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L616)
+- **H2** · [`export let hpack_encode_fields = func(fields: [string, string][list]) -> Result<uint8[list]>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L617)
   Compresses lowercase name/value pairs, including pseudo-header names. Each call uses a new encoder with dynamic table size zero and no indexing. At most 256 fields and 65,536 total name/value bytes or encoded bytes; a conservative encoder allocation bound also applies. Invalid field text is PROTOCOL_ERROR, limits are hpack.limit, and an HTTP/2-disabled provider returns typed Unsupported. Tagged `#NoDiscard`. Since 0.3.1.
-- **H2** · [`export let hpack_decode_fields = func(block: uint8[list]) -> Result<[string, string][list]>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L635)
+- **H2** · [`export let hpack_decode_fields = func(block: uint8[list]) -> Result<[string, string][list]>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L636)
   Decodes a complete independent block with an initial 4,096-byte dynamic table, including RFC 7541 Huffman strings and table references created within this block. No table state survives a call. Bounds are those of `hpack_encode_fields`; malformed text/encoding is COMPRESSION_ERROR. Tagged `#NoDiscard`. Since 0.3.1.
-- **H2** · [`export let H2Settings = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L695)
+- **H2** · [`export let H2Settings = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L696)
   What an HTTP/2 connection of `H2Client` or `serve_connection` advertises and enforces. Tagged `#Final`, `#Immutable`. Since 0.3.1.
-- **H2.H2Settings** · [`export last header_list_limit: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L699)
+- **H2.H2Settings** · [`export last header_list_limit: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L700)
   SETTINGS_MAX_HEADER_LIST_SIZE: the largest header list accepted, measured as RFC 9113 section 6.5.2 does; 16,384 by default and at most `MaxHeaderListLimit`, so that gRPC metadata is not refused out of the box.
-- **H2.H2Settings** · [`export last max_streams: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L701)
+- **H2.H2Settings** · [`export last max_streams: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L702)
   SETTINGS_MAX_CONCURRENT_STREAMS of a server: the streams a client may open at once (100).
-- **H2.H2Settings** · [`export last stream_window: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L703)
+- **H2.H2Settings** · [`export last stream_window: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L704)
   SETTINGS_INITIAL_WINDOW_SIZE: how much the peer may send on a stream before it is read (65,535).
-- **H2.H2Settings** · [`export last max_body: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L705)
+- **H2.H2Settings** · [`export last max_body: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L706)
   The largest request body a server buffers per stream (1 MiB); past it the stream is reset.
-- **H2.H2Settings** · [`export let init = func`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L708)
+- **H2.H2Settings** · [`export let init = func`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L709)
   The defaults.
-- **H2.H2Settings** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L727)
+- **H2.H2Settings** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L728)
   The fields by name.
-- **H2** · [`export const MaxHeaderListLimit: int = 65536`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L734)
+- **H2** · [`export const MaxHeaderListLimit: int = 65536`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L735)
   The documented hard cap of `H2Settings.header_list_limit`, 64 KiB. Since 0.3.1.
-- **H2** · [`export let TcpTransport = class implements Transport<uint8[list], uint8[list]>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L738)
+- **H2** · [`export let TcpTransport = class implements Transport<uint8[list], uint8[list]>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L739)
   A `Transport` of bytes over a `TcpStream`, for `client_over` and `serve_connection`. Tagged `#Final`, `#NotThreadSafe`. Since 0.3.1.
-- **H2.TcpTransport** · [`export last stream: tcp.TcpStream`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L740)
+- **H2.TcpTransport** · [`export last stream: tcp.TcpStream`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L741)
   The stream.
-- **H2.TcpTransport** · [`export let init = func(connection: tcp.TcpStream)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L743)
+- **H2.TcpTransport** · [`export let init = func(connection: tcp.TcpStream)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L744)
   Wraps `connection`; closing the transport closes it.
-- **H2.TcpTransport** · [`export let receive = func -> Result<Optional<uint8[list]>>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L748)
+- **H2.TcpTransport** · [`export let receive = func -> Result<Optional<uint8[list]>>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L749)
   Up to 16,384 bytes, or `None` once the peer closed its side.
-- **H2.TcpTransport** · [`export let send = func(data: uint8[list]) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L756)
+- **H2.TcpTransport** · [`export let send = func(data: uint8[list]) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L757)
   Writes every byte.
-- **H2.TcpTransport** · [`export let close = func -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L759)
+- **H2.TcpTransport** · [`export let close = func -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L760)
   Closes the stream.
-- **H2.TcpTransport** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L762)
+- **H2.TcpTransport** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L763)
   "TcpTransport(STREAM)".
-- **H2** · [`export let StreamEvent = enum ( Fields([string, string][list]), Data(uint8[list]), Trailers([string, string][list]), End )`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L768)
+- **H2** · [`export let StreamEvent = enum ( Fields([string, string][list]), Data(uint8[list]), Trailers([string, string][list]), End )`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L769)
   What `H2Stream.next` returns: the response's header fields, a piece of its body, its trailers, or its end. Since 0.3.1.
-- **H2** · [`export let H2Stream = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L775)
+- **H2** · [`export let H2Stream = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L776)
   One request stream of an `H2Client`, sent and read in parts. Tagged `#Final`, `#NotThreadSafe`. Since 0.3.1.
-- **H2.H2Stream** · [`export let init = func(seal: Seal, owner: session.Session, opened: session.Stream)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L783)
+- **H2.H2Stream** · [`export let init = func(seal: Seal, owner: session.Session, opened: session.Stream)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L784)
   Created by `H2Client.open_stream`.
-- **H2.H2Stream** · [`export let id = func -> int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L789)
+- **H2.H2Stream** · [`export let id = func -> int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L790)
   The stream identifier.
-- **H2.H2Stream** · [`export let send = func(data: uint8[list], end_stream: bool) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L793)
+- **H2.H2Stream** · [`export let send = func(data: uint8[list], end_stream: bool) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L794)
   Sends `data`, ending the request when `end_stream`; waits for flow control as needed. Tagged `#NoDiscard`.
-- **H2.H2Stream** · [`export let next = func -> Result<StreamEvent>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L800)
+- **H2.H2Stream** · [`export let next = func -> Result<StreamEvent>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L801)
   The next event of the response. Reading pumps the connection, so frames of the connection's other streams are processed too. After `End` every call returns `End`; a reset stream fails with `http.h2_reset`, a stream the server will not process with `http.NotProcessed`. Tagged `#NoDiscard`.
-- **H2.H2Stream** · [`export let cancel = func`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L836)
+- **H2.H2Stream** · [`export let cancel = func`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L837)
   Resets the stream with CANCEL.
-- **H2.H2Stream** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L841)
+- **H2.H2Stream** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L842)
   "H2Stream(ID)".
-- **H2** · [`export let H2Client = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L847)
+- **H2** · [`export let H2Client = class`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L848)
   An HTTP/2 client connection, task-local. Its requests may run one after another, or as several `H2Stream`s at once read in any order. Tagged `#Final`, `#NotThreadSafe`. Since 0.3.1.
-- **H2.H2Client** · [`export last authority: string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L850)
+- **H2.H2Client** · [`export last authority: string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L851)
   The authority requests name when they carry no `host` field.
-- **H2.H2Client** · [`export last scheme: string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L852)
+- **H2.H2Client** · [`export last scheme: string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L853)
   "https" or "http".
-- **H2.H2Client** · [`export let init = func(seal: Seal, opened: session.Session, target: string, uri_scheme: string)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L855)
+- **H2.H2Client** · [`export let init = func(seal: Seal, opened: session.Session, target: string, uri_scheme: string)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L856)
   Created by `connect_client`, `connect_cleartext` or `client_over`.
-- **H2.H2Client** · [`export let open_stream = func(fields: [string, string][list], end_stream: bool, max_body: int) -> Result<H2Stream>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L864)
+- **H2.H2Client** · [`export let open_stream = func(fields: [string, string][list], end_stream: bool, max_body: int) -> Result<H2Stream>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L865)
   Opens a stream with `fields`, pseudo-fields first, all lowercase; it ends the request when `end_stream`. The response body is limited to `max_body` octets. Tagged `#NoDiscard`.
-- **H2.H2Client** · [`export let exchange = func(request: messages.HttpRequest<uint8[list]>, max_body: int) -> Result<messages.HttpResponse<uint8[list]>>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L876)
+- **H2.H2Client** · [`export let exchange = func(request: messages.HttpRequest<uint8[list]>, max_body: int) -> Result<messages.HttpResponse<uint8[list]>>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L877)
   Sends `request` and reads its whole response, whose body may be at most `max_body` octets. The request's `host` field, or the client's authority, becomes `:authority`; fields an HTTP/2 message cannot carry (`connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`, and `te` other than `trailers`) are left out. Informational responses are skipped. Response fields that `Headers` cannot hold fail with `PROTOCOL_ERROR`; a body past `max_body` with `http.body_limit`. Tagged `#NoDiscard`.
-- **H2.H2Client** · [`export let close = func -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L923)
+- **H2.H2Client** · [`export let close = func -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L924)
   Sends GOAWAY and closes the connection. Closing again does nothing. Tagged `#NoDiscard`.
-- **H2.H2Client** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L926)
+- **H2.H2Client** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L927)
   "H2Client(SCHEME://AUTHORITY)".
-- **H2** · [`export let client_over = func(transport: Transport<uint8[list], uint8[list]>, authority: string, scheme: string, settings: H2Settings) -> Result<H2Client>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L932)
+- **H2** · [`export let H2Transport = class implements http.Transport`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L935)
+  An `Http.Transport` over one `H2Client`, so that `Http.Client` runs over HTTP/2. It sends each request on a new stream of the connection; a request for another origin than the connection's fails with the Custom error `h2.authority`. A request's deadline is not applied: waits are the connection transport's timeouts. Response bodies are limited to `max_body` octets. Tagged `#Final`, `#NotThreadSafe`. Since 0.3.1.
+- **H2.H2Transport** · [`export last client: H2Client`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L937)
+  The connection.
+- **H2.H2Transport** · [`export last max_body: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L939)
+  The largest response body accepted.
+- **H2.H2Transport** · [`export let init = func(connection: H2Client, limit: int)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L942)
+  A transport over `connection`.
+- **H2.H2Transport** · [`export let fetch = func(request: http.ClientRequest) -> Result<http.Response>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L949)
+  Sends `request` on a new stream and returns its response. Tagged `#NoDiscard`.
+- **H2.H2Transport** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L970)
+  "H2Transport(CLIENT)".
+- **H2** · [`export let client_over = func(transport: Transport<uint8[list], uint8[list]>, authority: string, scheme: string, settings: H2Settings) -> Result<H2Client>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L976)
   A client connection over `transport`, already connected to `authority` with prior knowledge of HTTP/2: it sends the preface and SETTINGS. `scheme` is "http" or "https". Tagged `#NoDiscard`. Since 0.3.1.
-- **H2** · [`export let connect_cleartext = func(host: string, port: int, timeout: duration.Duration, settings: H2Settings) -> Result<H2Client>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L942)
+- **H2** · [`export let connect_cleartext = func(host: string, port: int, timeout: duration.Duration, settings: H2Settings) -> Result<H2Client>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L986)
   An h2c client connection to `host` and `port` with prior knowledge (RFC 9113 section 3.3), within `timeout` for the TCP connect. Needs the net capability. Tagged `#NoDiscard`. Since 0.3.1.
-- **H2** · [`export let connect_client = func(authority: string, settings: H2Settings) -> Result<H2Client>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L953)
+- **H2** · [`export let connect_client = func(authority: string, settings: H2Settings) -> Result<H2Client>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L997)
   A TLS client connection to `authority` with ALPN h2 and system trust, within a thirty-second handshake. The TLS stream's waits let other tasks run. Needs the net and clock capabilities. Tagged `#NoDiscard`. Since 0.3.1.
-- **H2** · [`export let connect_client_with = func(authority: string, settings: H2Settings, config: tls_config.TlsConfig) -> Result<H2Client>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L963)
+- **H2** · [`export let connect_client_with = func(authority: string, settings: H2Settings, config: tls_config.TlsConfig) -> Result<H2Client>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L1007)
   As `connect_client`, with explicit trust and credentials. `config` must be a client configuration offering exactly h2, with a positive handshake timeout. Tagged `#NoDiscard`. Since 0.3.1.
-- **H2** · [`export let serve_connection = func(transport: Transport<uint8[list], uint8[list]>, handler: func(messages.HttpRequest<uint8[list]>) -> Result<messages.HttpResponse<uint8[list]>>, settings: H2Settings) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L1005)
+- **H2** · [`export let serve_connection = func(transport: Transport<uint8[list], uint8[list]>, handler: func(messages.HttpRequest<uint8[list]>) -> Result<messages.HttpResponse<uint8[list]>>, settings: H2Settings) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/http/h2.nra#L1049)
   Serves one HTTP/2 connection over `transport`: reads the client's preface, then answers each request with `handler`, one at a time in stream order, until the client closes the connection. A handler `Err` is answered with 500 and an empty body. A request whose header list is over the limit is answered with 431; one whose fields `Headers` cannot hold, or whose method is not a token, with 400; a body past `settings.max_body` resets the stream. A response's trailers, when it has any, follow its body. Returns `Ok` when the client closes the connection, and the connection error otherwise. Tagged `#NoDiscard`. Since 0.3.1.
 <!-- END SOURCE API -->
 
