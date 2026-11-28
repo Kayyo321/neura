@@ -343,6 +343,14 @@ private:
 
     std::vector<SymbolId> variants(SymbolId enumeration) const { return children(enumeration, SymbolKind::Variant); }
 
+    // A UniquePointer has one owner; a field or method that reflection could
+    // read, set, pass or return it through would copy it where the ownership
+    // check cannot see (docs/lang/Neura0.3.1.md, UniquePointer).
+    bool holds_owner(const IrType& type) const {
+        if (type.kind == TypeKind::Object && pointer_class(program_, type.symbol) == PointerKind::Unique) return true;
+        return std::ranges::any_of(type.arguments, [&](const IrType& part) { return holds_owner(part); });
+    }
+
     std::vector<Member> fields(SymbolId cls) const {
         // Pointer backing references and view coordinates are implementation
         // details and never enter descriptor-driven field or codec walkers.
@@ -354,7 +362,7 @@ private:
         for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
             for (const auto id : children(*it, SymbolKind::Field)) {
                 const auto& item = symbol(id);
-                if (item.name.starts_with('$')) continue;
+                if (item.name.starts_with('$') || holds_owner(item.type)) continue;
                 Member member;
                 member.symbol = id;
                 member.name = item.name;
@@ -377,8 +385,14 @@ private:
 
     std::vector<SymbolId> constructors(SymbolId cls) const {
         std::vector<SymbolId> result;
+        // Reflection neither makes an owner nor passes one to a constructor.
+        if (pointer_class(program_, cls) == PointerKind::Unique) return result;
         for (const auto id : children(cls, SymbolKind::Function))
-            if (symbol(id).name == "init" && symbol(id).generics.empty()) result.push_back(id);
+            if (symbol(id).name == "init" && symbol(id).generics.empty() &&
+                std::ranges::none_of(symbol(id).parameters, [&](SymbolId parameter) {
+                    return valid(parameter) && holds_owner(symbol(parameter).type);
+                }))
+                result.push_back(id);
         return result;
     }
 
@@ -406,6 +420,11 @@ private:
                 const auto& item = symbol(id);
                 if (item.name == "init" || item.name == "deinit" || item.name.starts_with('$') ||
                     item.name.find('<') != std::string::npos || !item.generics.empty())
+                    continue;
+                if (holds_owner(item.type) ||
+                    std::ranges::any_of(item.parameters, [&](SymbolId parameter) {
+                        return valid(parameter) && holds_owner(symbol(parameter).type);
+                    }))
                     continue;
                 const auto pointer = pointer_class(program_, scope);
                 if ((pointer == PointerKind::Const && item.name == "read") ||

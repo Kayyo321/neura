@@ -1155,6 +1155,45 @@ let shift = func(owner: UniquePointer<Point>, by: int64) -> UniquePointer<Point>
                 self.run_modes(139, expected, "pointer-owned storage is released by collection", ("destroy",))
                 self.run_modes(134, expected, "invalid state: UniquePointer already borrowed", ("taken",))
 
+    def test_reflection_hides_unique_pointers(self):
+        # Std.Reflect does not list or set a field that holds a UniquePointer,
+        # and has no constructor or method that takes or returns one, so it
+        # cannot copy an owner where the ownership check cannot see. Before,
+        # the reflection code generated for such a class read the owner field
+        # as a value, which was E0461 in the library.
+        self.build(program("""
+        let holder = new Keeper();
+        let view = variants.of(holder);
+        console.println("{} {}", view.field_named("count").get<int64>(), view.invoke_named("size", new).get<int64>());
+        if (args.length != 0) {
+            if (args[0] == "field") {
+                let _ = view.field_named("owner");
+            } else {
+                let _ = view.invoke_named("give", new);
+            }
+        }
+""", """let variants = import:Std.Reflect.Dynamic.Variant;
+
+let Point = class (
+    export let x: int64 = 0;
+);
+
+let Keeper = class (
+    export let count: int64 = 3;
+    export let owner: UniquePointer<Point> = nil;
+
+    export let give = func -> UniquePointer<Point> {
+        let made: UniquePointer<Point> = new(new Point());
+        return made;
+    };
+
+    export let size = func -> int64 => count;
+);
+"""))
+        self.run_modes(0, "3 3\n")
+        self.run_modes(134, "3 3\n", "reflection: Keeper has no field owner", ("field",))
+        self.run_modes(134, "3 3\n", "reflection: Keeper has no method give", ("method",))
+
     def test_unique_pointer_specification_example(self):
         self.build(pathlib.Path(__file__).with_name("spec-unique.nra").read_text(encoding="utf-8"))
         self.run_modes(0, "10\n")
