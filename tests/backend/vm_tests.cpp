@@ -2,8 +2,12 @@
 // imports and their continuations, resource limits, and determinism.
 
 #include "fixtures.hpp"
+#include "decompiler/assembly.hpp"
+#include "nvm/tier1.hpp"
 #include "nvm/trace.hpp"
 
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <utility>
@@ -800,4 +804,142 @@ export let Main = module : program.Entry (
     check_equal(limited.output, std::string("first\nsecond\nthird\n"), "every operand ran before the trap");
 }
 
+} // namespace neura::testing
+
+namespace neura::testing {
+namespace {
+
+// Host completions are checked before they become values (machine.cpp,
+// host_to_value; docs/design/MemorySafety031.md, gap 15): a Boolean other
+// than 0 or 1, text that is not UTF-8, a collection given in the other
+// representation, and nesting past 128 levels trap InvalidCompletion, and a
+// valid completion of each shape completes. A forged replay trace reaches
+// the same checks.
+NEURA_TEST(vm, host_completions_are_checked_before_they_become_values) {
+    using Kind = nvr::TypeKind;
+    // One request whose success type is the last of `extra` (types added to
+    // garbage_collection_image's eight), answered with `value`.
+    const auto answer = [](const std::vector<nvr::Type>& extra, const nvm::HostValue& value) {
+        auto image = garbage_collection_image();
+        for (const auto& t : extra) image.types.push_back(t);
+        const auto result = static_cast<std::uint32_t>(image.types.size() - 1);
+        image.imports = {{"neura.test.get", 1, {}, result, 7}};
+        auto& function = image.functions.front();
+        function.frame_types = {3, result, 7};
+        nvr::Exit get;
+        get.kind = nvr::ExitKind::Host;
+        get.result_slot = 1;
+        get.resume = 1;
+        get.error_slot = 2;
+        get.error_resume = 1;
+        const auto done = function.blocks.back();
+        function.blocks = {one_exit(get), done};
+        image = nvr::load(nvr::encode(image));
+        nvm::Execution execution(image, std::vector<std::string>{});
+        auto event = execution.advance();
+        check(event.kind == nvm::Event::Kind::HostRequest, "the request is issued");
+        execution.complete(nvm::HostCompletion::ok(value));
+        return execution.advance();
+    };
+    const auto rejected = [&](const std::vector<nvr::Type>& extra, const nvm::HostValue& value, const std::string& detail) {
+        const auto event = answer(extra, value);
+        check(event.kind == nvm::Event::Kind::Trapped && event.trap.kind == TrapKind::InvalidCompletion &&
+                  event.trap.detail.find(detail) != std::string::npos,
+              "rejected: " + detail + (event.kind == nvm::Event::Kind::Trapped ? ", got " + event.trap.detail : ", not trapped"));
+    };
+    const auto accepted = [&](const std::vector<nvr::Type>& extra, const nvm::HostValue& value, const std::string& label) {
+        check(answer(extra, value).kind == nvm::Event::Kind::Completed, "accepted: " + label);
+    };
+
+    accepted({{Kind::Bool}}, {1, {}, {}}, "a Boolean 1");
+    rejected({{Kind::Bool}}, {2, {}, {}}, "Boolean completion is not zero or one");
+    accepted({{Kind::Text}}, {0, "h\xc3\xa9", {}}, "UTF-8 text");
+    rejected({{Kind::Text}}, {0, "\xff\xfe", {}}, "text completion is not valid UTF-8");
+    rejected({{Kind::Text}}, {0, "\xc3", {}}, "text completion is not valid UTF-8");
+    // A list of uint8 (type 8 is uint8 here) is bytes; a list of int32
+    // (type 1) is elements.
+    accepted({{Kind::Unsigned, 8}, {Kind::List, 0, 8}}, {0, "ab", {}}, "bytes as bytes");
+    rejected({{Kind::Unsigned, 8}, {Kind::List, 0, 8}}, {0, {}, {{1, {}, {}}}}, "the wrong collection representation");
+    accepted({{Kind::List, 0, 1}}, {0, {}, {{1, {}, {}}, {2, {}, {}}}}, "elements as elements");
+    rejected({{Kind::List, 0, 1}}, {0, "ab", {}}, "the wrong collection representation");
+    // 128 and 129 nested lists of int32: the innermost value is at depth 128
+    // or 129, and the limit is 128.
+    for (const unsigned levels : {128U, 129U}) {
+        std::vector<nvr::Type> nested{{Kind::List, 0, 1}};
+        for (unsigned k = 1; k < levels; ++k) nested.push_back({Kind::List, 0, static_cast<std::uint32_t>(8 + k - 1)});
+        nvm::HostValue value{7, {}, {}};
+        for (unsigned k = 0; k < levels; ++k) value = nvm::HostValue{0, {}, {value}};
+        if (levels == 128U) {
+            accepted(nested, value, "128 nested lists");
+        } else {
+            rejected(nested, value, "host value nesting exceeds 128");
+        }
+    }
+}
+
+// Hand-built images (tests/backend/runtime-checks/README.md;
+// docs/design/MemorySafety031.md, gaps 10, 13, 14, 17 and 29). A file whose
+// first line is `; expect: STATUS DETAIL` loads and its run traps with that
+// exit status and a detail containing DETAIL, the same at tier 0 and at tier
+// 2 with a tier cache, with one and two parallel workers, and twice in a row.
+// A file whose first line is `; expect-load: FRAGMENT` is rejected by the
+// loader as an invalid image with a message containing FRAGMENT.
+NEURA_TEST(vm, hand_built_images_are_refused_where_the_loader_or_the_runtime_checks_them) {
+    const auto directory = backend_dir(environment) / "runtime-checks";
+    std::vector<fs::path> files;
+    for (const auto& item : fs::directory_iterator(directory)) {
+        if (item.path().extension() == ".nvra") files.push_back(item.path());
+    }
+    std::sort(files.begin(), files.end());
+    std::size_t traps = 0;
+    std::size_t rejections = 0;
+    for (const auto& path : files) {
+        std::ifstream file(path);
+        const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        const auto label = path.filename().string();
+        const auto first = text.substr(0, text.find('\n'));
+        const std::string trap_prefix = "; expect: ";
+        const std::string load_prefix = "; expect-load: ";
+        if (first.rfind(load_prefix, 0) == 0) {
+            ++rejections;
+            const auto fragment = first.substr(load_prefix.size());
+            try {
+                nvr::load(nvr::encode(decompiler::assemble(text)));
+                fail(label + ": the loader accepted it");
+            } catch (const nvr::LoadError& error) {
+                const std::string message = error.what();
+                check(error.kind == nvr::LoadError::Kind::Invalid && message.find(fragment) != std::string::npos,
+                      label + ": rejected as an invalid image mentioning '" + fragment + "', got " + message);
+            }
+            continue;
+        }
+        check(first.rfind(trap_prefix, 0) == 0, label + ": starts with its expectation");
+        ++traps;
+        const auto line = first.substr(trap_prefix.size());
+        const auto space = line.find(' ');
+        const int status = std::stoi(line.substr(0, space));
+        const auto detail = line.substr(space + 1);
+        const auto image = nvr::load(nvr::encode(decompiler::assemble(text)));
+        for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}}) {
+            for (const std::uint32_t workers : {1U, 2U}) {
+                nvm::TierCache cache(image, {});
+                nvm::RunLimits limits;
+                limits.tier = tier;
+                limits.tier_cache = tier == 0 ? nullptr : &cache;
+                limits.parallel_workers = workers;
+                const auto where = label + " at tier " + std::to_string(tier) + " with " + std::to_string(workers) + " workers";
+                for (int repeat = 0; repeat < 2; ++repeat) {
+                    const auto run = run_captured(image, limits);
+                    check(!run.result.completed, where + ": traps");
+                    check_equal(nvm::exit_status(run.result.trap), status, where + ": exit status");
+                    check(run.result.trap.detail.find(detail) != std::string::npos,
+                          where + ": detail '" + run.result.trap.detail + "' contains '" + detail + "'");
+                }
+            }
+        }
+    }
+    check(traps >= 15 && rejections >= 15, "the corpus has its run-time and load-time cases");
+}
+
+} // namespace
 } // namespace neura::testing
