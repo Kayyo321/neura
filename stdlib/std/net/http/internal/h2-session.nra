@@ -210,6 +210,9 @@ export let H2Session = module (
         export let ended: bool = false;
         /// @brief Whether a server has handed the request to its handler.
         export let handled: bool = false;
+        /// @brief Whether the body is read as it arrives (a streaming call): it has no total limit, and its window
+        /// comes back only as its data is taken, so at most one window is ever buffered for it.
+        export let incremental: bool = false;
         /// @brief Whether the peer reset the stream.
         export let reset_by_peer: bool = false;
         /// @brief Whether the stream was granted the initial 65,535 octets because this end's lower stream window
@@ -586,6 +589,13 @@ export let H2Session = module (
             return custom(error_name(code), reason);
         };
 
+        /// @brief The transport the connection runs over.
+        export let transport = func -> Transport<uint8[list], uint8[list]> => wire;
+
+        /// @brief Ends the connection after an operation's wait failed (`pump` leaves it open then): GOAWAY with
+        /// INTERNAL_ERROR if the wire still takes it, then the wire is closed. Returns `problem`.
+        export let end_after = func(problem: Error) -> Error => abort(InternalError, problem);
+
         /// @brief Ends the connection after the wire failed or the peer stopped mid-frame: GOAWAY with `code` if the
         /// wire still takes it, then the wire is closed. Returns `problem`.
         let abort = func(code: int, problem: Error) -> Error {
@@ -670,7 +680,9 @@ export let H2Session = module (
                     received = got;
                 },
                 Result.Err(problem) => {
-                    return Result<bool>.Err(abort(InternalError, problem));
+                    // A read that timed out or was cancelled consumed nothing: it fails the operation that waited,
+                    // and the connection stays usable.
+                    return Result<bool>.Err(is_wait_failure(problem) ? problem : abort(InternalError, problem));
                 },
             }
             match (received) {
@@ -888,7 +900,7 @@ export let H2Session = module (
                     if (stream.expected_length >= 0 && stream.received > stream.expected_length) {
                         return stream_error(frame.stream, ProtocolError, "more DATA than the content-length");
                     }
-                    if (stream.received > (stream.max_body as int64)) {
+                    if (not stream.incremental && stream.received > (stream.max_body as int64)) {
                         stream.failure = Optional<Error>.Some(custom(BodyLimitCode,
                             "the body is larger than " .. stream.max_body.to_string() .. " octets"));
                         reset(stream, Cancel);
@@ -896,7 +908,7 @@ export let H2Session = module (
                     }
                     if (buffered + (body.length as int64) > (limits.connection_buffer as int64)) {
                         last reason = "the connection buffers " .. limits.connection_buffer.to_string() .. " octets at most";
-                        if (server) {
+                        if (server && not stream.incremental) {
                             // Before its handler ran, so never processed: the client may retry (section 8.7).
                             return stream_error(frame.stream, RefusedStream, reason);
                         }
@@ -913,7 +925,7 @@ export let H2Session = module (
                     }
                     // The window comes back as data arrives while the connection can still buffer, and otherwise as it
                     // is taken (take_data): so a client blocked in send_data keeps granting window.
-                    if (stream.receive_window * 2 <= (limits.stream_window as int64)
+                    if (not stream.incremental && stream.receive_window * 2 <= (limits.stream_window as int64)
                         && buffered < (limits.connection_buffer as int64) && stream.received < (stream.max_body as int64)) {
                         last increment = (limits.stream_window as int64) - stream.receive_window;
                         stream.receive_window += increment;
@@ -1364,6 +1376,14 @@ export let H2Session = module (
                 ? Result<Unit>.Err(custom(ResetCode, "the peer reset the stream")) : bytes.ok(),
         };
     );
+
+    /// @brief Whether a transport failure is a wait that ended: a read timeout or a cancellation, which consumed
+    /// nothing.
+    .NoDiscard
+    export let is_wait_failure = func(problem: Error) -> bool => match (problem) {
+        Error.Io { kind, message: _, path: _ } => kind == IoErrorKind.TimedOut || kind == IoErrorKind.Cancelled,
+        _ => false,
+    };
 
     /// @brief Why `fields` is a malformed request, response or trailer section (RFC 9113 section 8.2 and 8.3), or "".
     /// A response's first field is `:status`.
