@@ -1610,6 +1610,16 @@ if(BUILD_TESTING AND NEURA_SDK)
                 ${NEURA_SERVER_HOST_TEST_OPTIONS} --protocol h2c)
             set_tests_properties(server-host-h2c PROPERTIES TIMEOUT 300)
         endif()
+        if(TARGET neura_http2_test_client AND NEURA_SERVER_TEST_OPENSSL)
+            # Std.Net.Http.H2's own client and server against nghttp2 (the test client and
+            # neura-server-host --h2c), against each other over h2c and TLS, and against curl.
+            add_test(NAME stdlib-net-http-h2-interop COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-http-proto/h2-interop.py"
+                --neura "$<TARGET_FILE:neura>" --host "$<TARGET_FILE:neura-server-host>"
+                --source "${CMAKE_CURRENT_SOURCE_DIR}" --openssl "${NEURA_SERVER_TEST_OPENSSL}"
+                --http2-client "$<TARGET_FILE:neura_http2_test_client>")
+            set_tests_properties(stdlib-net-http-h2-interop PROPERTIES TIMEOUT 300)
+        endif()
     endif()
     foreach(suite IN ITEMS formatter_tests lsp_format_regressions test_protocol lsp_protocol lsp_editor_regressions lsp_parameters lsp_hooks lsp_scaling laws refactor_protocol debug_protocol coverage release_gate image_inspection)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/${suite}.py")

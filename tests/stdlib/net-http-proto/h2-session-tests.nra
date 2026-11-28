@@ -1,0 +1,204 @@
+// test-options: --allow-net
+// host-dependent-counts: the client and the server exchange bytes over a real loopback socket
+let h2 = import:Std.Net.Http.H2;
+let headers = import:Std.Net.Http.Headers;
+let listeners = import:Std.Net.TcpListener;
+let messages = import:Std.Net.Http.Message;
+let methods = import:Std.Net.Http.Method;
+let.promote _ = import:Std.Core.Optional;
+let.promote _ = import:Std.Core.Result;
+let strings = import:Std.Text.Strings;
+let streams = import:Std.Net.TcpStream;
+let test = import:Std.Test;
+let durations = import:Std.Time.Duration;
+let errors = import:Std.Core.Error;
+let accepted = import:Std.Net.AcceptedConnection;
+
+// An HTTP/2 client and server of Std.Net.Http.H2 talking h2c over loopback: a task serves the
+// connection it adopted while the test's task is the client.
+let H2SessionTests = module (
+    let text_of = func(data: uint8[list]) -> string => strings.from_bytes_lossy(data);
+
+    // /hello answers "hello"; /echo answers the request body; /trailers adds grpc-status trailers; /fail is a
+    // handler error.
+    let handle = func(request: messages.HttpRequest<uint8[list]>) -> Result<messages.HttpResponse<uint8[list]>> {
+        if (request.target == "/fail") {
+            return Result<messages.HttpResponse<uint8[list]>>.Err(errors.custom("test.fail", "the handler failed"));
+        }
+        last fields = new headers.Headers();
+        fields.add("content-type", "text/plain");
+        let body: uint8[list] = strings.to_bytes("hello");
+        if (request.target == "/echo") {
+            body = request.body;
+            fields.add("x-method", methods.name(request.method));
+            fields.add("x-host", test_host(request));
+        }
+        last response = new messages.HttpResponse<uint8[list]>(200, fields, body, messages.Version.Http2);
+        if (request.target == "/trailers") {
+            response.trailers.add("grpc-status", "0");
+            response.trailers.add("grpc-message", "fine");
+        }
+        return Result<messages.HttpResponse<uint8[list]>>.Ok(response);
+    };
+
+    let test_host = func(request: messages.HttpRequest<uint8[list]>) -> string => match (request.headers.get("host")) {
+        Optional.Some(value) => value,
+        Optional.None => "",
+    };
+
+    let serve = func(connection: accepted.AcceptedConnection) -> string {
+        match (streams.adopt(connection)) {
+            Result.Ok(stream) => {
+                return match (h2.serve_connection(new h2.TcpTransport(stream), handle, new h2.H2Settings())) {
+                    Result.Ok(_) => "served",
+                    Result.Err(problem) => "serve failed: " .. problem.to_string(),
+                };
+            },
+            Result.Err(problem) => {
+                return "adopt failed: " .. problem.to_string();
+            },
+        }
+    };
+
+    let request = func(method: methods.HttpMethod, target: string, body: uint8[list]) -> messages.HttpRequest<uint8[list]> =>
+        new messages.HttpRequest<uint8[list]>(method, target, new headers.Headers(), body, messages.Version.Http2);
+
+    // Runs `body` as the client of a fresh connection and returns what the server task reported.
+    let with_server = func(body: func(h2.H2Client) -> void) -> string {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let outcome = "";
+        scope {
+            last port = listener.local_port;
+            last client_task = spawn connect(port);
+            last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
+            last server_task = spawn serve(connection);
+            last client = client_task.join();
+            match (client) {
+                Result.Ok(opened) => {
+                    body(opened);
+                    let _ = opened.close();
+                },
+                Result.Err(problem) => {
+                    test.fail("connect failed: " .. problem.to_string());
+                },
+            }
+            outcome = server_task.join();
+        }
+        let _ = listener.close();
+        return outcome;
+    };
+
+    let connect = func(port: int) -> Result<h2.H2Client> =>
+        h2.connect_cleartext("127.0.0.1", port, durations.of_seconds(5), new h2.H2Settings());
+
+    export let test_exchanges_in_turn = func() -> void {
+        last outcome = with_server(func(client: h2.H2Client) -> void {
+            last hello = test.assert_ok<messages.HttpResponse<uint8[list]>>(
+                client.exchange(request(methods.HttpMethod.Get, "/hello", new), 1024));
+            test.assert_equal<int>(200, hello.status);
+            test.assert_equal_string("hello", text_of(hello.body));
+            test.assert_equal_string("text/plain", test.assert_some<string>(hello.headers.get("content-type")));
+            test.assert_equal<int>(0, hello.trailers.size());
+
+            // A body of 200,000 octets crosses the 65,535-octet stream windows both ways.
+            last big: uint8[list] = new;
+            for (let i = 0; i < 200000; i++) {
+                big.append((i % 251) as uint8);
+            }
+            last echoed = test.assert_ok<messages.HttpResponse<uint8[list]>>(
+                client.exchange(request(methods.HttpMethod.Post, "/echo", big), 300000));
+            test.assert_equal<int>(200000, echoed.body.length);
+            test.assert_equal<int>(199999 % 251, echoed.body[199999] as int);
+            test.assert_equal_string("POST", test.assert_some<string>(echoed.headers.get("x-method")));
+            test.assert_equal_string(client.authority, test.assert_some<string>(echoed.headers.get("x-host")));
+
+            last trailed = test.assert_ok<messages.HttpResponse<uint8[list]>>(
+                client.exchange(request(methods.HttpMethod.Get, "/trailers", new), 1024));
+            test.assert_equal_string("0", test.assert_some<string>(trailed.trailers.get("grpc-status")));
+            test.assert_equal_string("fine", test.assert_some<string>(trailed.trailers.get("grpc-message")));
+
+            last failed = test.assert_ok<messages.HttpResponse<uint8[list]>>(
+                client.exchange(request(methods.HttpMethod.Get, "/fail", new), 1024));
+            test.assert_equal<int>(500, failed.status);
+
+            // A response body past the limit fails that exchange only.
+            test.assert_err<messages.HttpResponse<uint8[list]>>(
+                client.exchange(request(methods.HttpMethod.Post, "/echo", big), 1000));
+            last again = test.assert_ok<messages.HttpResponse<uint8[list]>>(
+                client.exchange(request(methods.HttpMethod.Get, "/hello", new), 1024));
+            test.assert_equal<int>(200, again.status);
+        });
+        test.assert_equal_string("served", outcome);
+    };
+
+    export let test_streams_read_out_of_order = func() -> void {
+        last outcome = with_server(func(client: h2.H2Client) -> void {
+            last fields = func(path: string) -> [string, string][list] {
+                last list: [string, string][list] = new;
+                list.append([":method", "GET"]);
+                list.append([":scheme", "http"]);
+                list.append([":authority", client.authority]);
+                list.append([":path", path]);
+                return list;
+            };
+            last first = test.assert_ok<h2.H2Stream>(client.open_stream(fields("/hello"), true, 1024));
+            last second = test.assert_ok<h2.H2Stream>(client.open_stream(fields("/trailers"), true, 1024));
+            test.assert_equal<int>(1, first.id());
+            test.assert_equal<int>(3, second.id());
+            // The second stream is read first; the first's response waits in its buffer.
+            let saw_trailers = false;
+            let done = false;
+            while (not done) {
+                match (test.assert_ok<h2.StreamEvent>(second.next())) {
+                    h2.StreamEvent.Trailers(list) => {
+                        saw_trailers = list.length == 2;
+                    },
+                    h2.StreamEvent.End => {
+                        done = true;
+                    },
+                    _ => {},
+                }
+            }
+            test.assert(saw_trailers);
+            let body = "";
+            done = false;
+            while (not done) {
+                match (test.assert_ok<h2.StreamEvent>(first.next())) {
+                    h2.StreamEvent.Data(piece) => {
+                        body ..= text_of(piece);
+                    },
+                    h2.StreamEvent.End => {
+                        done = true;
+                    },
+                    _ => {},
+                }
+            }
+            test.assert_equal_string("hello", body);
+        });
+        test.assert_equal_string("served", outcome);
+    };
+
+    export let test_header_list_limit = func() -> void {
+        last outcome = with_server(func(client: h2.H2Client) -> void {
+            // 20,000 octets of fields pass the default 16 KiB limit: the server answers 431 and goes on.
+            last big = request(methods.HttpMethod.Get, "/hello", new);
+            for (let i = 0; i < 20; i++) {
+                big.headers.add("x-filler-" .. i.to_string(), strings.repeat("v", 1000));
+            }
+            last refused = test.assert_ok<messages.HttpResponse<uint8[list]>>(client.exchange(big, 1024));
+            test.assert_equal<int>(431, refused.status);
+            last after = test.assert_ok<messages.HttpResponse<uint8[list]>>(
+                client.exchange(request(methods.HttpMethod.Get, "/hello", new), 1024));
+            test.assert_equal<int>(200, after.status);
+        });
+        test.assert_equal_string("served", outcome);
+    };
+
+    export let test_settings_bounds = func() -> void {
+        last defaults = new h2.H2Settings();
+        test.assert_equal<int>(16384, defaults.header_list_limit);
+        test.assert_equal<int>(65536, h2.MaxHeaderListLimit);
+        last widest = new h2.H2Settings(65536, 1, 1, 0);
+        test.assert_equal<int>(65536, widest.header_list_limit);
+    };
+);
