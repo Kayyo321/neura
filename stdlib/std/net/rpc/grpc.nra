@@ -632,8 +632,8 @@ export let Grpc = module (
         /// needs. `timeout` is sent as `grpc-timeout`, and bounds each wait of the call for the server's frames
         /// (a per-read timeout): one that passes ends the call with DEADLINE_EXCEEDED. A call made in a task whose
         /// scope is cancelled, by `cancel` or by its deadline, ends with CANCELLED, or with DEADLINE_EXCEEDED once
-        /// the call's own timeout has passed on the clock; either way the stream is reset and the connection stays
-        /// usable. Over another transport the call is whole-body: the
+        /// the call's own timeout has passed on the clock: a caller who wants DEADLINE_EXCEEDED gives the call its
+        /// own timeout. Either way the stream is reset and the connection stays usable. Over another transport the call is whole-body: the
         /// messages are sent when the requests end (`ClientCall.close_send`, or the first `receive`).
         .[NoDiscard, Since("0.3.1")]
         export let open_call = func(path: calls.MethodPath, call_metadata: meta.Metadata,
