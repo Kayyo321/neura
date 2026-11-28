@@ -432,12 +432,22 @@
     }
 
     // Widen: the reference store of an element, which widens the storage
-    // first when the value does not fit it.
+    // first when the value does not fit it. The IR's bounds check runs
+    // before it (V10); the helper checks again, because Heap::set_element
+    // writes at `index` unchecked and this is the one place native code hands
+    // the heap an index (docs/design/MemorySafety031.md, gap 3). A failure
+    // here is a fault of tier 3, not of the program: the run ends with it.
     static tier3::Status tier3_set_element(tier3::Context* context, std::uint64_t handle, std::uint64_t index,
                                            std::uint64_t bits) {
         auto& self = tier3_self(context);
         try {
-            self.heap_.set_element(self.heap_.find(handle), static_cast<std::size_t>(index), bits);
+            const auto item = self.heap_.find(handle);
+            if (!item || (self.heap_.kind(item) != EntryKind::Array && self.heap_.kind(item) != EntryKind::List) ||
+                index >= self.heap_.length(item)) {
+                throw std::logic_error("tier 3 widened element " + std::to_string(index) + " of handle " +
+                                       std::to_string(handle) + ", which no bounds check covered");
+            }
+            self.heap_.set_element(item, static_cast<std::size_t>(index), bits);
             return tier3::Status::Ok;
         } catch (...) {
             self.region_exception_ = std::current_exception();
