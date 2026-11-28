@@ -108,10 +108,27 @@ private:
         return std::ranges::any_of(type.arguments, [&](const IrType& part) { return holds_owner(part); });
     }
 
+    static std::string shown(const IrType& type) {
+        const auto part = [&](std::size_t i) { return i < type.arguments.size() ? shown(type.arguments[i]) : "?"; };
+        switch (type.kind) {
+        case TypeKind::Array:
+            return part(0) + "[]";
+        case TypeKind::List:
+            return part(0) + "[list]";
+        case TypeKind::Tuple: {
+            std::string text = "[";
+            for (std::size_t i = 0; i < type.arguments.size(); ++i) text += (i ? ", " : "") + shown(type.arguments[i]);
+            return text + "]";
+        }
+        default:
+            return type.name;
+        }
+    }
+
     [[noreturn]] void misplaced(const Span& span, const IrType& type, const std::string& what) const {
         throw Diagnostic(span, "a UniquePointer cannot be " + what)
             .with_code("E0466")
-            .label("'" + type.name + "' would hold an owner the compiler cannot follow")
+            .label("'" + shown(type) + "' would hold an owner the compiler cannot follow")
             .note("a container, a tuple or an enum value can be copied with what it holds; a UniquePointer is a "
                   "local, a parameter, a result, a field or a global, and nil stands for no owner")
             .help("keep each owner in a field of a class");
@@ -234,8 +251,10 @@ private:
         // The state at the head is the merge of every way to reach it, found
         // by iterating to a fixed point; a use that is wrong at the fixed
         // point is wrong on the first iteration that reaches it.
+        // Each place can only go from owned towards moved, so the iteration
+        // ends after at most two rounds per place.
         State head = state;
-        for (int rounds = 0;; ++rounds) {
+        for (;;) {
             State entry = head;
             loops_.push_back({});
             for (const auto& condition : node.operands) value(condition, entry, Use::Value);
@@ -247,7 +266,7 @@ private:
             for (const auto& continued : frame.continues) body = merge(body, continued);
             statements(node.alternative, body);
             const State next = merge(head, body);
-            if (same(next, head) || rounds > 64) {
+            if (same(next, head)) {
                 // The loop leaves when its condition is false (for a `true`
                 // condition, only through a break) or at a break.
                 State left = constant_true(node) ? State{{}, false} : exit;

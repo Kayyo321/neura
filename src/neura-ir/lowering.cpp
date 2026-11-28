@@ -3564,6 +3564,9 @@ IrNode Lowering::binary(const Expr& expr, Context& context, const IrType* expect
             // (E0466): comparing does not copy it.
             const auto root = symbol(root_class()).type;
             right = value(rhs, context, unique_owner(left.type) ? nullptr : &root);
+            if (unique_owner(left.type) && !class_reference(right.type))
+                throw Diagnostic(rhs.span, "expected a class or interface reference, got " + describe(right.type))
+                    .with_code("E0403").label("compared with a " + describe(left.type));
         } else {
             right = value(rhs, context, &left.type);
         }

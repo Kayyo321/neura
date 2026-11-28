@@ -1,0 +1,23 @@
+// E0460: in 0.3.1 a with_mut callback that names an outer owner captures it,
+// which moves it (milestone M6 makes such a capture a borrow).
+let.promote _ = import:Std.Core.Pointer;
+
+let Point = class (
+    export let x: int64 = 0;
+);
+
+let take = func(p: UniquePointer<Point>) -> int64 => 1;
+
+let make = func -> UniquePointer<Point> {
+    let made: UniquePointer<Point> = new(new Point());
+    return made;
+};
+
+let run = func -> int64 {
+    let first = make();
+    let second = make();
+    first.with_mut(func(point: Point) {
+        point.x = second.with_read<int64>(func(other: Point) -> int64 => other.x);
+    });
+    return take(second);
+};
