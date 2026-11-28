@@ -92,7 +92,8 @@ class PointerTests(unittest.TestCase):
                 result = self.command("run", "--runtime=off", "--gpu=off", "--deny-native", "--stats",
                                       *tier_flags, *limits, self.image, "--", *args, env=env)
                 self.assertEqual(result.returncode, status, result.stderr)
-                self.assertEqual(result.stdout, output)
+                if output is not None:
+                    self.assertEqual(result.stdout, output)
                 if error:
                     self.assertIn(error, result.stderr)
                 results[name] = result
@@ -886,6 +887,36 @@ let measure = func(size: int) -> int {
         self.assert_counts_agree(self.run_modes(0, "3000 false true\n", limits=limits))
         self.image.write_bytes(unoptimized)
         self.assert_counts_agree(self.run_modes(0, "3000 false false\n", limits=limits))
+
+    def test_atomic_pointer_sequences_survive_collections(self):
+        # Neura0.3.1.md 6.3, item 13, in every mode this script runs (the
+        # backend test heap.atomic_pointer_sequences_survive_collections
+        # counts the collections at tiers 0 to 2). Each of its 1000 rounds per
+        # task allocates at least a new Version (3 cells: the entry and two
+        # fields) and its payload text "version N" (at least 10 cells: the
+        # entry and 9 bytes; NVM.md, heap cells), many times the smallest heap
+        # the run completes in, so collections ran during the sequences.
+        source = pathlib.Path(__file__).with_name("atomic-collections.nra").read_text(encoding="utf-8")
+        for flags in ((), ("--no-optimize",)):
+            self.build(source, *flags)
+            for args, quantum in (((), "1024"), (("tasks",), "1"), (("tasks",), "1024")):
+                with self.subTest(flags=flags, args=args, quantum=quantum):
+                    def completes(cells):
+                        result = self.command("run", "--runtime=off", "--gpu=off", "--deny-native", "--tier=0",
+                                              "--jit=off", "--task-quantum", quantum, "--max-heap-cells", cells,
+                                              self.image, "--", *args, env=dict(os.environ, NEURA_TIER3="off"))
+                        return result.returncode == 0
+                    limit = self.soft_limit(100, 1 << 20, completes)
+                    rounds = 1000 * (4 if args else 1)
+                    self.assertGreater(13 * rounds, 5 * limit)
+                    limits = ("--task-quantum", quantum, "--max-heap-cells", str(limit))
+                    first = self.run_modes(0, None, args=args, limits=limits)
+                    outputs = {result.stdout for result in first.values()}
+                    self.assertEqual(len(outputs), 1, outputs)
+                    again = self.run_modes(0, outputs.pop(), args=args, limits=limits)
+                    self.assert_counts_agree(again)
+                    self.run_modes(137, "", "heap limit exceeded", args,
+                                   limits=("--task-quantum", quantum, "--max-heap-cells", str(limit - 1)))
 
     def test_soft_pointers_cross_tasks_with_immutable_targets(self):
         self.build(program("""

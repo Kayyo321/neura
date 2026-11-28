@@ -898,4 +898,41 @@ NEURA_TEST(heap, semantic_heap_limit_holds_with_soft_eviction) {
     check(smallest["owned"] > smallest["plain"] + 400, "a target that an owner claim holds is not evicted");
 }
 
+// Neura0.3.1.md section 6.3, item 13: collections run between and inside
+// AtomicPointer swap, compare_exchange and store sequences, while their old
+// targets and claims become unreachable, in a heap only just large enough.
+// Every tier completes with the same output, repeated runs are identical,
+// and one cell less traps.
+NEURA_TEST(heap, atomic_pointer_sequences_survive_collections) {
+    const auto image = build_program({environment.source_dir / "tests" / "pointer" / "atomic-collections.nra"});
+    for (const auto& arguments : {std::vector<std::string>{}, std::vector<std::string>{"tasks"}}) {
+        const auto mode = arguments.empty() ? std::string("one task") : std::string("four tasks");
+        for (const auto quantum : {std::uint64_t{1}, std::uint64_t{1024}}) {
+            std::optional<std::uint64_t> agreed;
+            std::optional<std::string> output;
+            for (auto [name, limits] : tier_limits()) {
+                const auto what = mode + ", quantum " + std::to_string(quantum) + ", " + name;
+                limits.task_quantum = quantum;
+                const auto cells = smallest_heap(image, limits, arguments);
+                if (agreed) check_equal(cells, *agreed, what + ": the smallest heap is the same in every tier");
+                agreed = cells;
+                limits.max_heap_cells = cells;
+                const auto first = observe(image, limits, arguments);
+                const auto second = observe(image, limits, arguments);
+                check(completed(first), what + " completes");
+                // Each of the 1000 rounds per task allocates at least a new
+                // Version, its payload text, a SharedPointer and its group,
+                // far more than the heap holds, so collections ran.
+                check(first.collections > 10, what + ": collections ran during the sequences");
+                check_equal(second.output, first.output, what + ": a repeated run is identical");
+                check_equal(second.collections, first.collections, what + ": and collects at the same points");
+                if (output) check_equal(first.output, *output, what + ": the output is the same in every tier");
+                output = first.output;
+                limits.max_heap_cells = cells - 1;
+                check(heap_trap(observe(image, limits, arguments)), what + ": one cell less traps with HeapLimit");
+            }
+        }
+    }
+}
+
 } // namespace neura::testing
