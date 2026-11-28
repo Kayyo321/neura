@@ -90,6 +90,8 @@ A handle that is not live traps:
 
 The collector does not move entries ([NVM](../runtime/NVM.md), line 279: "a non-moving tracing collector"). Widening and list growth move an entry's *element storage*, but never its header (`heap.hpp:1338,1355`, S).
 
+**Compile-time storage rules are not part of the bound.** The compiler's storage and borrow rules reject most uses of released storage before a run, but the run-time check above is what bounds the access. Lane lang's finding F3 shows the difference: a `&int` borrow of a local, put in an enum payload and stored in a class field, is returned from its function and read in `main`. It builds, and the run traps `released storage accessed` (status 139). That is memory-safe but a missed compile-time rejection (gap 30).
+
 **Storage handles (aliases).** `retain-cell-storage` (NVR 1.11) gives an entry a second handle (NVR.md:371).
 
 - Both handles name the same data. The data is released only when the last handle in the group is dropped (group bookkeeping `heap.hpp:574-602` @2d54fe4b, S; `drop_handle` at `1517-1543` @2d54fe4b, R).
@@ -575,6 +577,12 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* section 2.8. The test grep found no case for Take's stash check, the channel lookup and element type, the select send arm, GuardEnter's slot type or the parallel-finish type. Join is pinned. A hand-built image can reach each of them.
     - *Owner:* mine.
     - *Fix:* assembled-image cases in `backend-concurrency`.
+
+30. **A borrow escapes through an enum payload in a class field.**
+    - *Kind:* missing compile-time rejection; memory-safe at run time.
+    - *Location:* lane lang's finding F3 (probe p14, in lane lang's build tree). The program builds and traps `released storage accessed` at run time (section 1.3).
+    - *Owner:* lane lang (the storage and borrow rules).
+    - *Fix:* reject at compile time; this lane adds the probe to the regression corpus once the rejection lands.
 
 **Questions for the lead.**
 
