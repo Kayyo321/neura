@@ -635,4 +635,33 @@ foreach(tier IN LISTS timer_tiers)
     endif()
 endforeach()
 
+# The deadline a task armed by taking `_` ends with the task, unless another
+# task waits on the timer: an orphaned 60 s timer leaves a deadlock at once,
+# without a clock reading, and a handed-over one is armed again by its new
+# waiter and fires. The same traces in every tier.
+must("armed-task" build "${SOURCE_DIR}/tests/concurrency/armed-task.nra" -o armed-task.nvr)
+unset(orphan_reference)
+unset(handed_reference)
+foreach(tier IN LISTS timer_tiers)
+    string(REPLACE "|" ";" tier_options "${tier}")
+    neura(orphan run --allow-clock --virtual-time ${tier_options} --record orphan.trace armed-task.nvr -- orphan)
+    file(READ "${TEST_DIR}/orphan.trace" orphan_trace)
+    if(NOT orphan_status STREQUAL "134" OR NOT orphan_stderr MATCHES "deadlock: all tasks are parked" OR
+       orphan_trace MATCHES "\nclock ")
+        message(FATAL_ERROR "armed-task orphan ${tier}: status ${orphan_status}\n${orphan_stderr}\n${orphan_trace}")
+    endif()
+    neura(handed run --allow-clock --virtual-time ${tier_options} --record handed.trace armed-task.nvr -- handed)
+    file(READ "${TEST_DIR}/handed.trace" handed_trace)
+    if(NOT handed_status STREQUAL "0" OR NOT handed_stdout STREQUAL "armed through _: true\nthe handed timer: Fired\n" OR
+       NOT handed_trace MATCHES "\nclock [0-9]+ 60000000000\n")
+        message(FATAL_ERROR "armed-task handed ${tier}: status ${handed_status}\n${handed_stdout}\n${handed_trace}")
+    endif()
+    if(NOT DEFINED orphan_reference)
+        set(orphan_reference "${orphan_trace}")
+        set(handed_reference "${handed_trace}")
+    elseif(NOT orphan_trace STREQUAL orphan_reference OR NOT handed_trace STREQUAL handed_reference)
+        message(FATAL_ERROR "armed-task ${tier}: a trace differs between tiers")
+    endif()
+endforeach()
+
 message(STATUS "concurrency programs: ${fixture_count} fixtures, ${compared} quantum comparisons")

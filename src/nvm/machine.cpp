@@ -1038,6 +1038,14 @@ private:
         // Selects this task has committed. A scan starts at this count
         // modulo the number of arms, so no ready arm starves another.
         std::uint64_t selects = 0;
+        // Timers this task's selects armed by taking `_`; released when the
+        // task finishes, unless another task waits on one. Entries of timers
+        // that fired are pruned when the list doubles, so it stays within
+        // twice the armed timers, which the heap limit bounds.
+        // Each entry is the timer's handle and its number, which no later
+        // timer shares, so a reused handle never names another timer.
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> armed_timers;
+        std::size_t armed_timers_pruned = 0;
         // A received value or a selected join's result, until Take.
         bool stashed = false;
         std::uint64_t stash = 0;
@@ -3310,7 +3318,19 @@ private:
                 // becomes ready in a select that keeps taking `_`.
                 committed = {count, Outcome::Done};
                 for (const auto& arm : arms) {
-                    if (arm.kind == nvr::SelectArm::Timer) arm_timer(arm.handle, timer(arm.handle));
+                    if (arm.kind != nvr::SelectArm::Timer) continue;
+                    auto& target = timer(arm.handle);
+                    if (target.armed || target.fired) continue;
+                    arm_timer(arm.handle, target);
+                    if (task.armed_timers.size() >= std::max<std::size_t>(16, 2 * task.armed_timers_pruned)) {
+                        std::erase_if(task.armed_timers, [&](const auto& entry) {
+                            const auto found = scheduler_->timers.find(entry.first);
+                            return found == scheduler_->timers.end() || found->second.number != entry.second ||
+                                   !found->second.armed;
+                        });
+                        task.armed_timers_pruned = task.armed_timers.size();
+                    }
+                    task.armed_timers.emplace_back(arm.handle, target.number);
                 }
             }
             if (!committed && cancelled(task.context)) {
@@ -3359,6 +3379,19 @@ private:
         child.frames = FrameStack{};
         std::vector<TaskScope>().swap(child.scopes);
         child.stashed = false;
+        // The deadlines this task armed by taking `_` end with it: a timer no
+        // task waits on is disarmed, and parking on it later arms it again.
+        for (const auto& [handle, number] : child.armed_timers) {
+            const auto found = scheduler_->timers.find(handle);
+            if (found == scheduler_->timers.end() || found->second.number != number) continue;
+            auto& armed = found->second;
+            if (armed.armed && !armed.fired && armed.waiters.empty()) {
+                disarm(armed.deadline, false, handle);
+                armed.armed = false;
+            }
+        }
+        decltype(child.armed_timers)().swap(child.armed_timers);
+        child.armed_timers_pruned = 0;
         --scheduler_->live;
         const auto result_type = child.result_type;
         const auto parent_id = child.parent;
