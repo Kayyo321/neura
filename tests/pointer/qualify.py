@@ -340,12 +340,15 @@ let use = func(pointer: {kind}) {{
                 self.assertTrue(diagnostic["notes"], diagnostic)
         for kind in self.SHAREABLE + self.TASK_LOCAL:
             with self.subTest(item=kind):
+                # A UniquePointer is not a type argument (E0466), which is
+                # found before any task rule.
+                owner = kind.startswith("UniquePointer")
                 self.reject(self.KINDS_HEADER + f"""
 let read = func(pointer: {kind}) -> int => 1;
 let use = func(pointers: {kind}[]) {{
     let _ = parallel.map<{kind}, int>(pointers, read, parallel.limits(1000, 1000));
 }};
-""", "E0602", "given to a parallel item", "parallel.map")
+""", "E0466" if owner else "E0602", "a type argument" if owner else "given to a parallel item", "parallel.map")
             with self.subTest(worker_global=kind):
                 self.reject(self.KINDS_HEADER + f"""
 const shared: {kind} = nil;

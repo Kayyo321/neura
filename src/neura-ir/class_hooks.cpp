@@ -4,6 +4,7 @@
 #include "attributes.hpp"
 #include "kernel_signature.hpp"
 #include "nominal.hpp"
+#include "ownership.hpp"
 #include "purity.hpp"
 #include "task_analysis.hpp"
 
@@ -551,6 +552,7 @@ void elaborate_class_hooks(IrProgram& program) {
     // checked again on the elaborated program (case 52).
     check_pure_tags(program, {}, true);
     check_task_safety(program);
+    check_ownership(program);
 }
 
 } // namespace neura

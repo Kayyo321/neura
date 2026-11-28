@@ -1,6 +1,7 @@
 #include "specialize.hpp"
 
 #include "frozen.hpp"
+#include "ownership.hpp"
 #include "pointer_safety.hpp"
 #include "any.hpp"
 #include "reference_storage.hpp"
@@ -293,6 +294,32 @@ private:
         return result;
     }
 
+    // E0466 (docs/lang/Neura0.3.1.md, UniquePointer): a generic can copy what
+    // its type parameter stands for, so a UniquePointer is never a type
+    // argument, nor part of one: not of Optional, Cell, a collection, a task
+    // or a generic function. Checked on each instantiation.
+    bool holds_owner(const IrType& type) const {
+        if (type.kind == TypeKind::Object && pointer_class(program_, type.symbol) == PointerKind::Unique) return true;
+        // A function type that takes or returns an owner holds none.
+        if (type.kind == TypeKind::Callable) return false;
+        return std::ranges::any_of(type.arguments, [&](const IrType& part) { return holds_owner(part); });
+    }
+
+    void check_owner_arguments(const std::string& name, const std::vector<IrType>& arguments, const Span& where,
+                               const Origin& origin) {
+        for (const auto& argument : arguments) {
+            if (!holds_owner(argument)) continue;
+            auto error = Diagnostic(where, "a UniquePointer cannot be a type argument")
+                .with_code("E0466").label("'" + name + "' would hold an owner the compiler cannot follow");
+            if (!origin.span.file.empty() && origin.span.offset != where.offset)
+                error.label(origin.span, "instantiated here");
+            error.note("a generic type or function can copy what its type parameter stands for; a UniquePointer "
+                       "is a local, a parameter, a result, a field or a global, and nil stands for no owner");
+            error.help("keep the owner in a field of a class, or pass the value its with_read callback returns");
+            throw error;
+        }
+    }
+
     // The targets each pointer kind accepts (docs/lang/Neura0.3.1.md, section
     // 2): UniquePointer owns a class instance; SharedPointer, WeakPointer, and
     // SoftPointer share a managed object, which an array or list also is; an
@@ -473,6 +500,7 @@ private:
         const auto display_name = copy.name + display(arguments);
         const Origin origin = context.copying ? context.origin : Origin{where, display_name};
         check_limits(display_name, 1 + depth(arguments), where, origin);
+        check_owner_arguments(display_name, arguments, where, origin);
 
         copy.name = display_name;
         copy.generics.clear();
@@ -603,6 +631,7 @@ private:
         const auto display_name = program_.symbols[generic].name + display(arguments);
         const Origin origin = context.copying ? context.origin : Origin{where, display_name};
         check_limits(display_name, depth(arguments), where, origin);
+        check_owner_arguments(display_name, arguments, where, origin);
         Substitution substitution;
         if (const auto found = instance_of_.find(owner); found != instance_of_.end()) {
             const auto& class_generics = program_.symbols[found->second.first].generics;
@@ -1286,8 +1315,12 @@ void specialize(IrProgram& program, const SpecializationLimits& limits) {
     // spawns; the guard operations are then part of what the isolation
     // checks see.
     lower_synchronized(program);
-    // Hooked programs get their implicit calls during hook elaboration.
-    if (!has_class_hooks(program)) check_task_safety(program);
+    // Hooked programs get their implicit calls during hook elaboration, and
+    // are checked there.
+    if (!has_class_hooks(program)) {
+        check_task_safety(program);
+        check_ownership(program);
+    }
     PointerConstruction(program).check();
 }
 

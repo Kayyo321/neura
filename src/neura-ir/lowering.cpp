@@ -552,6 +552,9 @@ private:
     IrNode propagate(const Expr& expr, Context& context);
     // The type any and the scope-bound conversion rule (lowering_any.inc).
     void reject_erasure(const IrType& actual, const IrType& target, const Span& span) const;
+    bool unique_owner(const IrType& type) const;
+    void reject_owner_erasure(const IrType& actual, const IrType& target, const Span& span) const;
+    void reject_owner_test(const IrType& subject, const Span& span) const;
     void reserve_any(const std::string& name, const Span& span, std::string_view what) const;
     IrNode pack_any(IrNode inner, const Span& span);
     IrNode pack_expression(const Expr& expr, Context& context, bool call_argument);
@@ -3557,8 +3560,10 @@ IrNode Lowering::binary(const Expr& expr, Context& context, const IrType* expect
         left = value(lhs, context, comparison ? nullptr : expected);
         if (equality && class_reference(left.type)) {
             if (rhs.kind == ExprKind::Nil) return nil_test(std::move(left), expr.span, op == "==");
+            // An owner is compared as itself, not converted to `class`
+            // (E0466): comparing does not copy it.
             const auto root = symbol(root_class()).type;
-            right = value(rhs, context, &root);
+            right = value(rhs, context, unique_owner(left.type) ? nullptr : &root);
         } else {
             right = value(rhs, context, &left.type);
         }
@@ -4217,6 +4222,7 @@ IrNode Lowering::expression_node(const Expr& expr, Context& context, const IrTyp
         if (class_reference(source.type) && class_reference(target)) {
             const auto test = expr.kind == ExprKind::TypeTest;
             if (!test) reject_erasure(source.type, target, expr.span);
+            else reject_owner_test(source.type, expr.span);
             auto result = node(test ? IrOp::ClassIs : IrOp::ClassCast, expr.span, test ? bool_type : target);
             if (test) result.type_arguments.push_back(target);
             result.operands.push_back(std::move(source));

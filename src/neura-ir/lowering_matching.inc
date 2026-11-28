@@ -388,6 +388,7 @@ Lowering::IsCover Lowering::is_pattern(const PatternSyntax& pattern, const IrNod
     auto tested = type(*pattern.type, context);
     if (is_primitive_reference(tested))
         throw Diagnostic(pattern.type->span, "a primitive reference is not a match.is pattern").with_code("E0490");
+    reject_owner_test(subject, pattern.span);
     const bool reference = class_reference(tested) && tested.kind == TypeKind::Object;
     if (scalar_subject(subject)) {
         if (tested != subject) throw never(article(describe(tested)));
