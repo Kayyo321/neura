@@ -150,9 +150,18 @@ export let TcpStream = module (
     /// @brief The stream of a connection another task accepted with `TcpListener.accept_handle` (Concurrency.md
     /// section 8.4). It succeeds once per connection: a later adoption, by any task and through any copy of the
     /// handle, fails with the Custom error `AcceptedConnection.AdoptedCode`, and one after the connection was
-    /// closed fails with Closed. The stream's read timeout starts at zero, as an accepted stream's does.
+    /// closed fails with Closed. A handle of `TlsAcceptor.accept_handle` fails with
+    /// `AcceptedConnection.KindCode` and stays unadopted. The stream's read timeout starts at zero, as an accepted
+    /// stream's does.
     .[NoDiscard, Since("0.3.1")]
     export let adopt = func(connection: AcceptedConnection) -> Result<TcpStream> {
+        match (connection.kind) {
+            ConnectionKind.Tls => {
+                return Result<TcpStream>.Err(
+                    errors.custom(KindCode, "a TLS connection is adopted with TlsStream.adopt"));
+            },
+            ConnectionKind.Tcp => {},
+        }
         handoff.claim(handoff.KindTcp, connection.id, connection.label)?;
         return Result<TcpStream>.Ok(new TcpStream(new socket.Handle(connection.id, connection.label)));
     };

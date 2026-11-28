@@ -102,7 +102,7 @@ export let TcpListener = module (
             }
             return match (handoff.detach(handoff.KindTcp, id, handle.id)) {
                 host.DoneOutcome.Ok => Result<AcceptedConnection>.Ok(
-                    new AcceptedConnection(new socket.Handle(id, ""), ConnectionKind.Tcp)),
+                    new AcceptedConnection(new socket.Handle(id, ""))),
                 host.DoneOutcome.Error(code) => detach_failed(id, code, handle.address),
             };
         };

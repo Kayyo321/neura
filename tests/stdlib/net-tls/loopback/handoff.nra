@@ -1,0 +1,112 @@
+// The TLS half of the connection hand-off (Concurrency.md section 8.4), driven
+// by tests/stdlib/net-tls/loopback.py. The main task accepts two connections
+// with TlsAcceptor.accept_handle, which takes only the TCP connection, and
+// hands each to a task that runs the handshake with TlsStream.adopt. The first
+// client connects and never speaks; the second completes TLS and sends "ping".
+// The second is served while the first handshake still waits, which a
+// handshake in the accepting task could not do, and the first fails in its own
+// task with TimedOut once the acceptor's two-second handshake timeout passes.
+let accepted = import:Std.Net.AcceptedConnection;
+let acceptors = import:Std.Net.Tls.TlsAcceptor;
+let channels = import:Std.Concurrent.Channel;
+let config = import:Std.Net.Tls.TlsConfig;
+let console = import:Std.Io.Console;
+let duration = import:Std.Time.Duration;
+let errors = import:Std.Core.Error;
+let optional = import:Std.Core.Optional;
+let program = import:Std.Program;
+let result = import:Std.Core.Result;
+let socket_addr = import:Std.Net.Core.SocketAddr;
+let streams = import:Std.Net.Tls.TlsStream;
+let tcp_streams = import:Std.Net.TcpStream;
+
+let describe = func(failure: errors.Error) -> string => match (failure) {
+    errors.Error.Custom(detail) => detail.code(),
+    errors.Error.Io { kind, message: _, path: _ } => kind.to_string(),
+    _ => "other",
+};
+
+// Adopts the connection, reads "ping" and answers "pong"; reports on `out`.
+let serve = func(name: string, connection: accepted.AcceptedConnection, out: channels.Sender<string>) {
+    match (streams.adopt(connection)) {
+        result.Result.Err(failure) => {
+            out.send(name + " handshake: " + describe(failure));
+        },
+        result.Result.Ok(stream) => {
+            let got: uint8[list] = new;
+            let failed = "";
+            while (got.length < 4 && failed == "") {
+                match (stream.receive()) {
+                    result.Result.Ok(optional.Optional.Some(chunk)) => {
+                        for (let b in chunk) {
+                            got.append(b);
+                        }
+                    },
+                    result.Result.Ok(optional.Optional.None) => {
+                        failed = "end";
+                    },
+                    result.Result.Err(failure) => {
+                        failed = describe(failure);
+                    },
+                }
+            }
+            if (failed == "") {
+                let pong: uint8[list] = new(['p', 'o', 'n', 'g']);
+                let _ = stream.write(pong);
+                out.send(name + " served " + got.length.to_string() + " bytes over " + stream.alpn);
+            } else {
+                out.send(name + " read: " + failed);
+            }
+            let _ = stream.close();
+        },
+    }
+};
+
+let next = func(incoming: channels.Receiver<string>) -> string => match (incoming.receive()) {
+    channels.Received.Value(text) => text,
+    _ => "nothing",
+};
+
+let run = func(certificate: string, key: string) -> result.Result<string> {
+    last builder = config.builder();
+    builder.set_certificate(certificate, key);
+    builder.set_alpn(new(["h2"]));
+    builder.set_handshake_timeout(duration.of_seconds(2));
+    last listener = acceptors.bind(socket_addr.parse("127.0.0.1:0")?, builder.build_server()?)?;
+    console.print_line(listener.address().to_string());
+    let [reports, reported, _] = channels.open<string>(2);
+    scope {
+        last silent = listener.accept_handle()?;
+        // A TLS handle is not a TCP stream; the failed attempt leaves it unadopted.
+        match (tcp_streams.adopt(silent)) {
+            result.Result.Ok(_) => {
+                console.print_line("a TLS handle became a TCP stream");
+            },
+            result.Result.Err(failure) => {
+                console.print_line("as TCP: " + describe(failure));
+            },
+        }
+        spawn serve("silent", silent, reports);
+        last speaking = listener.accept_handle()?;
+        spawn serve("speaking", speaking, reports);
+        console.print_line(next(reported));
+        console.print_line(next(reported));
+    }
+    let _ = listener.close();
+    return result.Result<string>.Ok("done");
+};
+
+export let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        match (run(args[0], args[1])) {
+            result.Result.Ok(text) => {
+                console.print_line(text);
+                return program.ExitCode.Ok;
+            },
+            result.Result.Err(failure) => {
+                console.print_line("failed: " + describe(failure) + " " + failure.to_string());
+                return program.ExitCode.Failure;
+            },
+        }
+    };
+);

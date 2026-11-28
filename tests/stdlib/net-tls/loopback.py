@@ -124,6 +124,37 @@ def buffered_server(runner, openssl, certificate, key, client_certificate, clien
                         server.kill()
 
 
+def handoff_server(neura, openssl, certificate, key, root):
+    """TlsAcceptor.accept_handle and TlsStream.adopt (loopback/handoff.nra): a silent client's handshake waits
+    in its own task while a second client is served, then times out there alone."""
+    image = root / "handoff.nvr"
+    run([str(neura), "build", str(pathlib.Path(__file__).with_name("loopback") / "handoff.nra"), "-o", str(image)])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        with subprocess.Popen([str(neura), "run", str(image), "--", str(certificate), str(key)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as server:
+            try:
+                address = pool.submit(server.stdout.readline).result(timeout=8).strip()
+                if not address.startswith("127.0.0.1:"):
+                    output, error = server.communicate(timeout=8)
+                    raise AssertionError(f"invalid Neura server address: {address!r}\n{output}\n{error}")
+                host, port = address.split(":")
+                with socket.create_connection((host, int(port)), timeout=5):
+                    client = subprocess.run([str(openssl), "s_client", "-quiet", "-alpn", "h2", "-connect", address,
+                                             "-servername", "localhost", "-verify_hostname", "localhost",
+                                             "-verify_return_error", "-CAfile", str(certificate)],
+                                            text=True, input="ping", capture_output=True, timeout=10)
+                    output, error = server.communicate(timeout=15)
+                assert server.returncode == 0, f"Neura server failed: {output}\n{error}"
+                assert client.returncode == 0 and client.stdout == "pong", (client.stdout, client.stderr)
+                expected = ["as TCP: net.handoff_kind", "speaking served 4 bytes over h2",
+                            "silent handshake: TimedOut", "done"]
+                assert output.splitlines() == expected, (output, error)
+                print("PASS handoff-handshake-in-the-adopting-task")
+            finally:
+                if server.poll() is None:
+                    server.kill()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--neura", type=pathlib.Path, required=True)
@@ -151,6 +182,7 @@ def main():
         run([str(args.neura), "build", str(source), "-o", str(image)])
         runner = [str(args.neura), "run", str(image)]
         buffered_server(runner, args.openssl, certificate, key, client_certificate, client_key)
+        handoff_server(args.neura, args.openssl, certificate, key, root)
         trace = root / "tls.trace"
         cases = {"round-trip": "pong", "orderly-close": "end", "untrusted": "PermissionDenied",
                  "wrong-name": "PermissionDenied", "handshake-timeout": "TimedOut", "truncated-record": "ConnectionReset",

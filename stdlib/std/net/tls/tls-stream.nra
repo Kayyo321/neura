@@ -1,4 +1,6 @@
+let.promote _ = import:Std.Net.AcceptedConnection;
 let bytes = import:Std.Io.Internal.Bytes;
+let handoff = import:Std.Net.Internal.Handoff;
 let.promote _ = import:Std.Time.Duration;
 let host = import:Std.Net.Socket.Internal.HostCalls;
 let host_error = import:Std.Core.Internal.HostError;
@@ -28,6 +30,22 @@ export let TlsStream = module (
     let tls_write_bounded = func(stream: int64, data: uint8[list], timeout: int64) -> host.CountOutcome
         host("neura.net.tls.write", 2);
 
+    let tls_read_overlapped = func(stream: int64, maximum: int, timeout: int64) -> host.BytesOutcome
+        host("neura.net.tls.read_overlapped", 1);
+
+    let tls_write_overlapped = func(stream: int64, data: uint8[list], timeout: int64) -> host.CountOutcome
+        host("neura.net.tls.write_overlapped", 1);
+
+    let tls_shutdown_overlapped = func(stream: int64, timeout: int64) -> host.DoneOutcome
+        host("neura.net.tls.shutdown_write_overlapped", 1);
+
+    let tls_handshake = func(socket: int64, certificate: string, key: string, protocols: string[list], timeout: int64,
+        lowest: int, highest: int, client_ca: string, offload: bool) -> host.TlsOutcome
+        host("neura.net.tls.handshake_overlapped", 1);
+
+    /// @brief The read timeout of an overlapped stream whose read timeout is zero: 30 s, the provider default.
+    const DefaultReadNanos: int64 = 30000000000;
+
     let ChainOutcome = enum (Ok(uint8[list][list]), Error(uint32));
     let tls_peer_chain = func(stream: int64) -> ChainOutcome host("neura.net.tls.peer_chain", 1);
 
@@ -50,6 +68,9 @@ export let TlsStream = module (
         let open_now: bool = true;
         let write_closed: bool = false;
         let write_error: uint32 = 0;
+        /// @brief Whether the stream uses the overlapped services, as an adopted stream does: its waits let other
+        /// tasks run.
+        last overlapped: bool;
 
         let write_failure = func -> Error => host_error.io(write_error,
             host_error.kind_of(write_error) == IoErrorKind.Unsupported
@@ -62,6 +83,15 @@ export let TlsStream = module (
             label = opened.address;
             peer = dialed;
             alpn = selected;
+            overlapped = false;
+        }
+        /// @brief As the other form, choosing the overlapped services.
+        or func(opened: socket.Handle, dialed: Optional<SocketAddr>, selected: string, overlapping: bool) {
+            id = opened.id;
+            label = opened.address;
+            peer = dialed;
+            alpn = selected;
+            overlapped = overlapping;
         };
 
         /// @brief Up to `max` decrypted bytes; an empty list once the peer has closed the stream. A maximum
@@ -70,7 +100,10 @@ export let TlsStream = module (
         export let read = func(max: int) -> Result<uint8[list]> {
             bytes.check_maximum(max);
             return Result<uint8[list]>.Err(bytes.closed("stream", label)) unless open_now;
-            return match (host.tls_read(id, max, timeout_nanos)) {
+            last outcome = overlapped
+                ? tls_read_overlapped(id, max, timeout_nanos == 0 ? DefaultReadNanos : timeout_nanos)
+                : host.tls_read(id, max, timeout_nanos);
+            return match (outcome) {
                 host.BytesOutcome.Ok(chunk) => Result<uint8[list]>.Ok(chunk),
                 host.BytesOutcome.Error(code) => Result<uint8[list]>.Err(host_error.io(code, host_error.kind_of(code) == IoErrorKind.Unsupported
                     ? "TLS operation is unavailable in this runtime"
@@ -85,7 +118,10 @@ export let TlsStream = module (
             return Result<Unit>.Err(write_failure()) unless write_error == 0;
             let remaining = data;
             while (remaining.length > 0) {
-                match (tls_write_bounded(id, remaining, write_timeout_nanos)) {
+                last outcome = overlapped
+                    ? tls_write_overlapped(id, remaining, write_timeout_nanos)
+                    : tls_write_bounded(id, remaining, write_timeout_nanos);
+                match (outcome) {
                     host.CountOutcome.Ok(count) => {
                         if (count <= 0) {
                             return Result<Unit>.Err(bytes.no_progress("TLS write failed", label));
@@ -168,7 +204,10 @@ export let TlsStream = module (
                 return Result<Unit>.Err(host_error.io(13 as uint32, "TLS read shutdown is unsupported", label));
             }
             if (not write_closed) {
-                match (tls_shutdown_write(id, write_timeout_nanos)) {
+                last outcome = overlapped
+                    ? tls_shutdown_overlapped(id, write_timeout_nanos)
+                    : tls_shutdown_write(id, write_timeout_nanos);
+                match (outcome) {
                     host.DoneOutcome.Ok => {
                         write_closed = true;
                     },
@@ -213,4 +252,38 @@ export let TlsStream = module (
             return "TlsStream(" .. side .. (alpn.byte_length > 0 ? ", alpn " .. alpn : "") .. ")";
         };
     );
+
+    /// @brief The TLS server stream of a connection another task accepted with `TlsAcceptor.accept_handle`
+    /// (Concurrency.md section 8.4). It claims the connection once, as `TcpStream.adopt` does, then runs the server
+    /// handshake in the calling task with the acceptor's settings and within its handshake deadline; the wait
+    /// overlaps and is cancellable. A failed handshake closes the connection and fails this call alone: with
+    /// PermissionDenied when the client's certificate is missing or not trusted, TimedOut past the deadline, and
+    /// the I/O error otherwise. A handle of `TcpListener.accept_handle` fails with `AcceptedConnection.KindCode`
+    /// and stays unadopted. The stream uses the overlapped read, write and shutdown services, so its waits let
+    /// other tasks run; a read timeout of zero means 30 seconds. Needs the net and fs capabilities.
+    .[NoDiscard, Since("0.3.1")]
+    export let adopt = func(connection: AcceptedConnection) -> Result<TlsStream> {
+        match (connection.kind) {
+            ConnectionKind.Tcp => {
+                return Result<TlsStream>.Err(custom(KindCode, "a TCP connection is adopted with TcpStream.adopt"));
+            },
+            ConnectionKind.Tls => {},
+        }
+        handoff.claim(handoff.KindTcp, connection.id, connection.label)?;
+        last outcome = tls_handshake(connection.id, connection.certificate_file, connection.key_file,
+            handoff.unpack(connection.protocols), connection.handshake_nanos, connection.lowest_version,
+            connection.highest_version, connection.client_ca_file, connection.kernel_offload);
+        match (outcome) {
+            host.TlsOutcome.Ok(opened) => {
+                let [stream, selected] = opened;
+                return Result<TlsStream>.Ok(
+                    new TlsStream(new socket.Handle(stream, connection.label), Optional<SocketAddr>.None, selected, true));
+            },
+            host.TlsOutcome.Error(code) => {
+                return Result<TlsStream>.Err(host_error.io(code, host_error.kind_of(code) == IoErrorKind.Unsupported
+                    ? "TLS operation is unavailable in this runtime"
+                    : "TLS handshake failed", connection.label));
+            },
+        }
+    };
 );

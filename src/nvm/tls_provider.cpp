@@ -116,6 +116,11 @@ HostSignature connect_overlapped() {
     return sig;
 }
 
+HostSignature handshake_overlapped() {
+    return signature("neura.net.tls.handshake_overlapped", {int64(), text(), text(), text_list(), int64(), int32(),
+                     int32(), text(), boolean()}, stream_result());
+}
+
 HostSignature read_overlapped() {
     return signature("neura.net.tls.read_overlapped", {int64(), int32(), int64()}, byte_list());
 }
@@ -743,6 +748,115 @@ void add_tls_services(const Adder& add, const OverlapAdder& cancellable, Standar
     add(signature("neura.net.tls.accept", {int64(), text(), text(), text_list(), int64()}, stream_result()), accept);
     add(accept_extended(), accept);
 
+    // The server handshake on a TCP connection a task adopted after another
+    // task accepted it (TlsAcceptor.accept_handle, TlsStream.adopt;
+    // Concurrency.md section 8.4). The accepting task only takes the TCP
+    // connection, so a slow client delays nobody but the task that adopted
+    // it. Arguments as neura.net.tls.accept version 2, with the adopted
+    // socket's ID in place of the listener's. The socket leaves the socket
+    // table at once, so a failed handshake has closed it; the stream it
+    // becomes uses the overlapped read, write and write-shutdown services.
+    using Handshake = std::shared_ptr<std::unique_ptr<TlsStream>>;
+    const auto prepare_handshake = [=](const HostRequest& request) -> std::variant<HostCompletion, Handshake> {
+        if (!granted->net || !granted->fs) return denied();
+        const auto& args = request.arguments;
+        const auto socket_id = as_int64(args.at(0));
+        auto certificate = args.at(1).bytes;
+        auto key = args.at(2).bytes;
+        const auto alpn = alpn_wire(args.at(3));
+        const auto timeout = as_int64(args.at(4));
+        const auto low = as_int32(args.at(5));
+        const auto high = as_int32(args.at(6));
+        auto client_ca = args.at(7).bytes;
+        const bool kernel = as_bool(args.at(8));
+        const auto socket = state->sockets.find(socket_id);
+        if (socket == state->sockets.end() || socket->second.listener || socket->second.datagram ||
+            socket->second.pipe || socket->second.raw || state->unadopted.contains({0, socket_id}) ||
+            !usable_text(certificate) || !usable_text(key) || !alpn || timeout <= 0 || !valid_versions(low, high)) {
+            return fail(host_error::invalid_input);
+        }
+        if (const auto error = permitted_paths(*granted, *allowed_paths, {&certificate, &key, &client_ca})) return fail(error);
+        if (state->tls.size() >= max_open_ids) return fail(host_error::other);
+        // The stream owns the descriptor from here on: any failure below closes it.
+        auto handshake = std::make_shared<std::unique_ptr<TlsStream>>(std::make_unique<TlsStream>());
+        auto* stream = handshake->get();
+        stream->descriptor = socket->second.descriptor;
+        state->sockets.erase(socket);
+        stream->overlapping = true;
+        stream->write_timeout = timeout;
+        if (!prepare_socket(stream->descriptor) || !init_context(*stream, true, low, high, kernel)) {
+            return fail(host_error::other);
+        }
+        if (!load_identity(stream->context, certificate, key)) return fail(host_error::invalid_input);
+        if (!client_ca.empty()) {
+            if (!load_trust(stream->context, client_ca)) return fail(host_error::invalid_input);
+            SSL_CTX_set_verify(stream->context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+            if (!tls_material::client_names(stream->context, client_ca)) return fail(host_error::invalid_input);
+        }
+        stream->alpn = *alpn;
+        if (!alpn->empty()) SSL_CTX_set_alpn_select_cb(stream->context, server_alpn, &stream->alpn);
+        if (!attach_socket(*stream)) return fail(host_error::other);
+        return handshake;
+    };
+    // One step of the handshake: the stream's entry when it is done, nullopt while
+    // OpenSSL waits for the socket (`events` says which way), or the failure.
+    const auto step_handshake = [=](TlsStream& stream, short& events) -> std::optional<HostCompletion> {
+        const auto step = step_tls(stream.ssl, [&] { return SSL_accept(stream.ssl); });
+        if (step.events != 0) {
+            events = step.events;
+            return std::nullopt;
+        }
+        if (step.result > 0) return HostCompletion::ok();
+        if (SSL_get_verify_result(stream.ssl) != X509_V_OK ||
+            ERR_GET_REASON(ERR_peek_last_error()) == SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE) {
+            return fail(host_error::permission_denied);
+        }
+        return fail(step.error ? step.error : host_error::connection_reset);
+    };
+    // Moves the finished stream into the TLS table.
+    const auto keep = [=](const Handshake& handshake) {
+        if (state->tls.size() >= max_open_ids) return fail(host_error::other);
+        return remember(std::move(*handshake));
+    };
+    cancellable(handshake_overlapped(),
+        [=](const HostRequest& request) {
+            auto prepared = prepare_handshake(request);
+            if (auto* done = std::get_if<HostCompletion>(&prepared)) return std::move(*done);
+            auto handshake = std::get<Handshake>(std::move(prepared));
+            const auto deadline = deadline_of(as_int64(request.arguments.at(4)));
+            for (;;) {
+                short events = 0;
+                if (auto done = step_handshake(**handshake, events)) return done->success ? keep(handshake) : *done;
+                const int ready = wait_for((*handshake)->descriptor, events, deadline);
+                if (ready <= 0) {
+                    return fail(ready == 0 ? host_error::timed_out : socket_error(platform::last_socket_error().code));
+                }
+            }
+        },
+        [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
+            auto prepared = prepare_handshake(request);
+            if (auto* done = std::get_if<HostCompletion>(&prepared)) return std::move(*done);
+            auto handshake = std::get<Handshake>(std::move(prepared));
+            auto events = std::make_shared<short>(platform::poll_in);
+            if (auto done = step_handshake(**handshake, *events)) return done->success ? keep(handshake) : *done;
+            PendingOperation pending;
+            pending.wait_source = PosixWait{{}, [=] {
+                const auto descriptor = *handshake ? static_cast<std::intptr_t>((*handshake)->descriptor) : -1;
+                return PosixWait::Interest{descriptor,
+                    *events == platform::poll_in ? PosixWait::Events::Read : PosixWait::Events::Write};
+            }};
+            const auto timeout = as_int64(request.arguments.at(4));
+            pending.deadline = deadline_after(request.now, timeout);
+            pending.attempt = [=](bool cancelled) -> std::optional<HostCompletion> {
+                if (cancelled) return cancelled_answer();
+                if (!*handshake) return fail(host_error::invalid_input);
+                if (auto done = step_handshake(**handshake, *events)) return done->success ? keep(handshake) : *done;
+                return std::nullopt;
+            };
+            pending.expire = [] { return fail(host_error::timed_out); };
+            return pending;
+        });
+
     // Addressed datagram engines preserve the caller's DatagramSocket abstraction.
     // The BIO's receive source address is installed only after matching the actual
     // sender supplied by receive_from; untrusted packet bytes never choose it.
@@ -1136,7 +1250,7 @@ void add_tls_services(const Adder& add, const OverlapAdder& cancellable, Standar
 
     add(local_address(), [=](const HostRequest& request) {
         if (!granted->net) return denied();
-        const auto* stream = find(request.arguments.at(0));
+        const auto* stream = find_stream(as_int64(request.arguments.at(0)));
         if (!stream || stream->descriptor == invalid_native_socket) return fail(host_error::invalid_input);
         if (stream->terminal_error) return fail(stream->terminal_error);
         sockaddr_storage address{};
@@ -1356,6 +1470,7 @@ void add_tls_services(const Adder& add, const OverlapAdder& cancellable, Standar
     cancellable(read_overlapped(), unsupported, begin_unsupported);
     cancellable(write_overlapped(), unsupported, begin_unsupported);
     cancellable(shutdown_write_overlapped(), unsupported, begin_unsupported);
+    cancellable(handshake_overlapped(), unsupported, begin_unsupported);
     add(connect_extended(), unsupported);
     add(accept_extended(), unsupported);
     add(signature("neura.net.tls.kernel_offload", {int64()}, void_type()), unsupported);
