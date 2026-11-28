@@ -6,7 +6,7 @@
     check-test-inventory.py ran INVENTORY LISTING REPORT [SHARDING]
     check-test-inventory.py update INVENTORY LISTING
 
-    SHARDING: --shards N --shard I [--weights FILE] [--dedicated REGEX]
+    SHARDING: --shards N --shard I [--weights FILE] [--dedicated REGEX [--dedicated-shards K]]
 
 INVENTORY is tests/inventory/<configuration>.txt: the exact set of CTest
 entries that configuration registers, one name per line. A line
@@ -23,10 +23,14 @@ or with SHARDING, those of shard I of N. Shards are a pure function of
 INVENTORY and the weights, so jobs that each select their own shard together
 run every entry exactly once. The weights file gives one entry's measured
 cost per line (`name seconds`, then an optional `# source`); an entry
-without one weighs 10. Entries matching `--dedicated` all go to shard N; the
-others are spread over shards 1 to N-1 (or 1 to N without `--dedicated`) by
-largest weight first, each to the lightest shard so far, ties to the lower
-shard and then by name.
+without one weighs 10. Entries matching `--dedicated` go to the last K shards
+(`--dedicated-shards`, 1 by default), and the others to the shards before
+them (all N without `--dedicated`). Within each group, entries are placed by
+largest weight first, each in the group's lightest shard so far, ties to the
+lower shard and then by name.
+
+INVENTORY may also be a json-v1 listing, for a configuration without an
+inventory file: every entry it lists is selected.
 
 `ran` reads REPORT (the JUnit file of `ctest --output-junit`) and fails
 unless the entries in it are exactly the selected ones, plus the fixture
@@ -61,6 +65,8 @@ class InputError(Exception):
 
 def read_inventory(path: Path) -> dict[str, str | None]:
     """Each registered name, with its not-run reason or None."""
+    if path.suffix == ".json":
+        return {name: None for name in read_listing(path)}
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError as error:
@@ -120,25 +126,24 @@ def read_weights(path: Path | None) -> dict[str, float]:
     return weights
 
 
-def shard_of(names: list[str], weights: dict[str, float], shards: int, dedicated: str | None) -> dict[str, int]:
+def shard_of(names: list[str], weights: dict[str, float], shards: int, dedicated: str | None,
+             dedicated_shards: int = 1) -> dict[str, int]:
     """The shard (1 to `shards`) of each name."""
-    assignment = {}
-    spread = shards
+    groups = [(sorted(names), 1, shards)]
     if dedicated is not None:
+        if not 1 <= dedicated_shards < shards:
+            raise InputError("--dedicated needs more shards than --dedicated-shards, and at least one of each")
         pattern = re.compile(dedicated)
-        if shards < 2:
-            raise InputError("--dedicated needs at least two shards")
-        spread = shards - 1
-        for name in names:
-            if pattern.search(name):
-                assignment[name] = shards
-    loads = [0.0] * spread
-    rest = sorted((name for name in names if name not in assignment),
-                  key=lambda name: (-weights.get(name, DEFAULT_WEIGHT), name))
-    for name in rest:
-        lightest = min(range(spread), key=lambda index: (loads[index], index))
-        loads[lightest] += weights.get(name, DEFAULT_WEIGHT)
-        assignment[name] = lightest + 1
+        chosen = sorted(name for name in names if pattern.search(name))
+        others = sorted(name for name in names if not pattern.search(name))
+        groups = [(others, 1, shards - dedicated_shards), (chosen, shards - dedicated_shards + 1, dedicated_shards)]
+    assignment = {}
+    for members, first, count in groups:
+        loads = [0.0] * count
+        for name in sorted(members, key=lambda name: (-weights.get(name, DEFAULT_WEIGHT), name)):
+            lightest = min(range(count), key=lambda index: (loads[index], index))
+            loads[lightest] += weights.get(name, DEFAULT_WEIGHT)
+            assignment[name] = first + lightest
     return assignment
 
 
@@ -148,7 +153,8 @@ def selected(inventory: dict[str, str | None], arguments: argparse.Namespace) ->
         return names
     if not 1 <= arguments.shard <= arguments.shards:
         raise InputError(f"--shard must be between 1 and {arguments.shards}")
-    assignment = shard_of(names, read_weights(arguments.weights), arguments.shards, arguments.dedicated)
+    assignment = shard_of(names, read_weights(arguments.weights), arguments.shards, arguments.dedicated,
+                          arguments.dedicated_shards)
     return [name for name in names if assignment[name] == arguments.shard]
 
 
@@ -223,6 +229,7 @@ def main() -> int:
     parser.add_argument("--shard", type=int)
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--dedicated")
+    parser.add_argument("--dedicated-shards", type=int, default=1)
     arguments = parser.parse_args()
     if (arguments.shards is None) != (arguments.shard is None) or (arguments.shards is not None and arguments.shards < 1):
         parser.error("--shards and --shard go together, with at least one shard")

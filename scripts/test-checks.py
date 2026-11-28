@@ -554,6 +554,16 @@ def inventory_shards() -> None:
          str(module.shard_of(list(reversed(names)), weights, 3, "^crypto-") == assignment), "True")
     loads = [sum(weights[name] for name, shard in assignment.items() if shard == index) for index in (1, 2)]
     same("inventory shards: the others are balanced", str(abs(loads[0] - loads[1]) <= max(weights.values())), "True")
+    two = module.shard_of(names, weights, 4, "^crypto-", 2)
+    same("inventory shards: two dedicated shards share the dedicated entries",
+         ",".join(f"{name}:{two[name]}" for name in ("crypto-a", "crypto-b")), "crypto-a:4,crypto-b:3")
+    same("inventory shards: the others keep the first shards",
+         str(sorted({shard for name, shard in two.items() if not name.startswith("crypto-")})), "[1, 2]")
+    with tempfile.TemporaryDirectory() as directory:
+        listing = Path(directory) / "listing.json"
+        listing.write_text(json.dumps(INVENTORY_LISTING), encoding="utf-8")
+        same("inventory from a listing: every listed entry, none left out",
+             str(module.read_inventory(listing)), str({"setup": None, "a": None, "b": None, "c": None, "crypto-x": None}))
     same("inventory regex: dots and pluses are literal", module.regex(["a.b", "c+d", "e-f"]), r"^(a\.b|c\+d|e-f)$")
 
 
