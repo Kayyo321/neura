@@ -1,5 +1,8 @@
+let.promote _ = import:Std.Net.AcceptedConnection;
 let bytes = import:Std.Io.Internal.Bytes;
 let.promote _ = import:Std.Io.Closeable;
+let handoff = import:Std.Net.Internal.Handoff;
+let host = import:Std.Net.Socket.Internal.HostCalls;
 let host_error = import:Std.Core.Internal.HostError;
 let.promote _ = import:Std.Core.Result;
 let socket = import:Std.Net.Internal.Socket;
@@ -14,6 +17,9 @@ let.promote _ = import:Std.Core.Unit;
 /// cancelling the task's scope while it waits ends it with an Io error of kind Cancelled, unless a connection
 /// arrived first, in which case `accept` returns that stream. A cancelled `accept` takes no connection from the
 /// queue. `bind` and `close` do not wait and are not cancellable. Without tasks `accept` waits as before.
+///
+/// `accept_handle` accepts the same way but returns an `AcceptedConnection`, which crosses a spawn, so one task
+/// can accept while other tasks each serve a connection of their own (Concurrency.md section 8.4).
 /// @see [Std.Net.TcpListener](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-TcpListener)
 .Since("0.1.0")
 export let TcpListener = module (
@@ -45,6 +51,19 @@ export let TcpListener = module (
         .Since("0.2.0")
         export last local_port: int;
 
+        /// @brief The most connections `accept_handle` keeps accepted and not yet adopted; at the limit it fails
+        /// with `AcceptedConnection.LimitCode` and takes no connection. 64 by default; a value outside 1 through
+        /// 65,536 traps with "invalid argument: max_unadopted".
+        .Since("0.3.1")
+        export let max_unadopted: int = DefaultMaxUnadopted;
+            | get: max_unadopted;
+            | set: {
+                if (value < 1 || value > 65536) {
+                    trap_with_message("invalid argument: max_unadopted");
+                }
+                max_unadopted = value;
+            };
+
         /// @brief Use bind; the handle comes from the library.
         export let init = func(opened: socket.Handle, bound_port: int) {
             handle = opened;
@@ -62,6 +81,29 @@ export let TcpListener = module (
             return match (accept_socket(handle.id)) {
                 IdOutcome.Ok(id) => Result<TcpStream>.Ok(new TcpStream(new socket.Handle(id, ""))),
                 IdOutcome.Error(code) => Result<TcpStream>.Err(host_error.io(code, "accept failed", handle.address)),
+            };
+        };
+
+        /// @brief Waits for the next connection, as `accept` does, and returns it as a handle for another task to
+        /// adopt with `TcpStream.adopt`. Fails with `AcceptedConnection.LimitCode` at once, taking no connection,
+        /// while `max_unadopted` connections it accepted are still unadopted and open.
+        .[NoDiscard, Since("0.3.1")]
+        export let accept_handle = func -> Result<AcceptedConnection> {
+            return Result<AcceptedConnection>.Err(bytes.closed("listener", handle.address)) unless open_now;
+            handoff.check_limit(handoff.KindTcp, handle.id, max_unadopted, handle.address)?;
+            last id: int64;
+            match (accept_socket(handle.id)) {
+                IdOutcome.Ok(accepted) => {
+                    id = accepted;
+                },
+                IdOutcome.Error(code) => {
+                    return Result<AcceptedConnection>.Err(host_error.io(code, "accept failed", handle.address));
+                },
+            }
+            return match (handoff.detach(handoff.KindTcp, id, handle.id)) {
+                host.DoneOutcome.Ok => Result<AcceptedConnection>.Ok(
+                    new AcceptedConnection(new socket.Handle(id, ""), ConnectionKind.Tcp)),
+                host.DoneOutcome.Error(code) => detach_failed(id, code, handle.address),
             };
         };
 
@@ -98,6 +140,12 @@ export let TcpListener = module (
             PortOutcome.Ok(bound) => Result<TcpListener>.Ok(new TcpListener(new socket.Handle(id, address), bound)),
             PortOutcome.Error(code) => close_after(id, code, address),
         };
+    };
+
+    /// @brief Closes a connection the host refused to mark unadopted, then reports the error.
+    let detach_failed = func(id: int64, code: uint32, address: string) -> Result<AcceptedConnection> {
+        close_socket(id);
+        return Result<AcceptedConnection>.Err(host_error.io(code, "accept failed", address));
     };
 
     /// @brief Closes a newly bound socket after a port query fails, then reports the query error.

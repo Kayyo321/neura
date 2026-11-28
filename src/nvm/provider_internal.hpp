@@ -71,6 +71,10 @@ struct StandardServices::Tables {
     // TLS streams of neura.net.tls.*, numbered on their own.
     std::map<std::int64_t, std::unique_ptr<provider::TlsStream, provider::TlsDeleter>> tls;
     std::int64_t next_tls = 1;
+    // Accepted connections handed off to another task and not adopted yet
+    // (handoff_provider.cpp): (kind, ID) to the ID of the listener that
+    // accepted them. Kind 0 is a socket of `sockets`, kind 1 a stream of `tls`.
+    std::map<std::pair<std::int32_t, std::int64_t>, std::int64_t> unadopted;
     // Native memory and libraries of Std.DynamicForeign. Arena 0 is the
     // global arena, released at the end of the run.
     using Upcall = provider::Upcall;
@@ -205,6 +209,8 @@ void add_tls_services(const Adder& add, const OverlapAdder& cancellable, Standar
                       const Capabilities& capabilities,
                       const std::vector<ResolvedPath>& prefixes);
 void close_tls(StandardServices::Tables& tables);
+// The hand-off of accepted connections between tasks (neura.net.handoff.*).
+void add_handoff_services(const Adder& add, StandardServices::Tables& tables, const Capabilities& capabilities);
 void add_doq_services(const Adder& add, const Capabilities& capabilities,
                       const std::vector<ResolvedPath>& prefixes);
 

@@ -241,6 +241,7 @@ The networking contracts, TCP streams and listeners, and the packages added in 0
 
 | Module | Detailed contracts | Exported declarations |
 | --- | --- | --- |
+| [`Std.Net.AcceptedConnection`](Stdlib-Net-AcceptedConnection) | [Contracts](Stdlib-Net-AcceptedConnection#detailed-contracts) | [Declarations](Stdlib-Net-AcceptedConnection#exported-declarations) |
 | [`Std.Net.Connector`](Stdlib-Net-Connector) | [Contracts](Stdlib-Net-Connector#detailed-contracts) | [Declarations](Stdlib-Net-Connector#exported-declarations) |
 | [`Std.Net.Core.ByteRing`](Stdlib-Net-Core-ByteRing) | [Contracts](Stdlib-Net-Core-ByteRing#detailed-contracts) | [Declarations](Stdlib-Net-Core-ByteRing#exported-declarations) |
 | [`Std.Net.Core.CidrBlock`](Stdlib-Net-Core-CidrBlock) | [Contracts](Stdlib-Net-Core-CidrBlock#detailed-contracts) | [Declarations](Stdlib-Net-Core-CidrBlock#exported-declarations) |

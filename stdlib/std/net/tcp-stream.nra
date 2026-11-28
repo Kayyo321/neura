@@ -1,7 +1,9 @@
+let.promote _ = import:Std.Net.AcceptedConnection;
 let bytes = import:Std.Io.Internal.Bytes;
 let.promote _ = import:Std.Io.Closeable;
 let.promote _ = import:Std.Time.Duration;
 let errors = import:Std.Core.Error;
+let handoff = import:Std.Net.Internal.Handoff;
 let host_error = import:Std.Core.Internal.HostError;
 let.promote _ = import:Std.Core.Result;
 let socket = import:Std.Net.Internal.Socket;
@@ -143,6 +145,16 @@ export let TcpStream = module (
             IdOutcome.Ok(id) => Result<TcpStream>.Ok(new TcpStream(new socket.Handle(id, address))),
             IdOutcome.Error(code) => Result<TcpStream>.Err(host_error.io(code, "connect failed", address)),
         };
+    };
+
+    /// @brief The stream of a connection another task accepted with `TcpListener.accept_handle` (Concurrency.md
+    /// section 8.4). It succeeds once per connection: a later adoption, by any task and through any copy of the
+    /// handle, fails with the Custom error `AcceptedConnection.AdoptedCode`, and one after the connection was
+    /// closed fails with Closed. The stream's read timeout starts at zero, as an accepted stream's does.
+    .[NoDiscard, Since("0.3.1")]
+    export let adopt = func(connection: AcceptedConnection) -> Result<TcpStream> {
+        handoff.claim(handoff.KindTcp, connection.id, connection.label)?;
+        return Result<TcpStream>.Ok(new TcpStream(new socket.Handle(connection.id, connection.label)));
     };
 
     /// @brief Connects to `host` and `port` without a time limit, runs `body` with the stream, and closes the

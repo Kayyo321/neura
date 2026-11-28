@@ -287,6 +287,7 @@ set(neura_nvm_sources
     src/nvm/layered.cpp
     src/nvm/machine.cpp
     src/nvm/net_provider.cpp
+    src/nvm/handoff_provider.cpp
     src/nvm/pending_requests.cpp
     src/nvm/placement.cpp
     src/nvm/providers.cpp

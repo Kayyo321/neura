@@ -1,0 +1,73 @@
+let bytes = import:Std.Io.Internal.Bytes;
+let handoff = import:Std.Net.Internal.Handoff;
+let host = import:Std.Net.Socket.Internal.HostCalls;
+let host_error = import:Std.Core.Internal.HostError;
+let.promote _ = import:Std.Core.Result;
+let socket = import:Std.Net.Internal.Socket;
+let.promote _ = import:Std.Core.Unit;
+
+/// @brief A connection that a listener accepted for another task to serve (Concurrency.md section 8.4).
+///
+/// `TcpListener.accept_handle` returns one. It is an `#Immutable` handle: it holds the host's connection ID and
+/// its address text, so it crosses a spawn or a channel. The serving task turns it into a stream with
+/// `TcpStream.adopt`, which succeeds once. The host decides which adoption is first, so of two tasks that
+/// adopt copies of one handle, exactly one gets the stream and the other fails with the Custom error
+/// `AdoptedCode`. Adopting a closed connection fails with Closed, and adopting it as the wrong kind of stream
+/// with `KindCode`. The host never gives a closed connection's ID to a later one, so a stale handle cannot reach
+/// another connection.
+///
+/// A listener keeps at most its `max_unadopted` connections (64 by default) accepted and not yet adopted; at
+/// that limit `accept_handle` fails with `LimitCode` without taking a connection, which waits in the system's
+/// queue. `close` releases a connection no task will serve, and the end of the run closes any that are left.
+///
+/// After adoption the stream has one owner, the task that adopted it, so the hand-off shares no program state
+/// and leaves the memory model of section 5.4 unchanged. A handle is not for a parallel map item: a worker
+/// cannot make the host request that adopts it. Needs the net capability.
+/// @see [Std.Net.AcceptedConnection](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-AcceptedConnection)
+.Since("0.3.1")
+export let AcceptedConnection = module (
+    /// @brief The stream a connection becomes: TCP for `TcpStream.adopt`.
+    export let ConnectionKind = enum (Tcp);
+
+    /// @brief The default of `TcpListener.max_unadopted`.
+    export const DefaultMaxUnadopted: int = 64;
+    /// @brief The code of the Custom error of a second adoption: "net.adopted".
+    export const AdoptedCode: string = "net.adopted";
+    /// @brief The code of the Custom error of an accept at the listener's limit: "net.unadopted_limit".
+    export const LimitCode: string = "net.unadopted_limit";
+    /// @brief The code of the Custom error of an adoption as the wrong kind of stream: "net.handoff_kind".
+    export const KindCode: string = "net.handoff_kind";
+
+    /// @brief An accepted connection waiting for the task that will serve it.
+    .[Final, Immutable]
+    export let AcceptedConnection = class (
+        /// @brief The kind of stream it becomes.
+        export last kind: ConnectionKind;
+        /// @brief The host's connection ID, never reused within a run.
+        export last id: int64;
+        /// @brief The address text used in error messages.
+        export last label: string;
+
+        /// @brief Only the library creates one: its argument comes from an internal module.
+        export let init = func(opened: socket.Handle, connection_kind: ConnectionKind) {
+            kind = connection_kind;
+            id = opened.id;
+            label = opened.address;
+        };
+
+        /// @brief Adopts the connection and closes it, for a connection no task will serve. Fails as `adopt`
+        /// does, and then closes nothing: a connection another task adopted stays that task's.
+        .NoDiscard
+        export let close = func -> Result<Unit> {
+            handoff.claim(handoff.KindTcp, id, label)?;
+            return match (host.close(id)) {
+                host.DoneOutcome.Ok => bytes.ok(),
+                host.DoneOutcome.Error(code) => Result<Unit>.Err(host_error.io(code, "connection close failed", label)),
+            };
+        };
+
+        /// @brief "AcceptedConnection(Tcp, ID)".
+        export let.override to_string = func -> string =>
+            "AcceptedConnection(" .. kind.to_string() .. ", " .. id.to_string() .. ")";
+    );
+);

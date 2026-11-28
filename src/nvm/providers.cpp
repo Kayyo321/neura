@@ -1421,6 +1421,7 @@ StandardServices::StandardServices(ConsoleSink& output, ConsoleSink& error, Cons
     };
     add_net_services(adder, overlap, *tables_, capabilities_);
     add_socket_services(adder, overlap, *tables_, capabilities_);
+    add_handoff_services(adder, *tables_, capabilities_);
     const OverlapAdder fetch_adder = [this](HostSignature signature, FunctionService::Handler handler,
                                           FunctionService::Begin begin) {
         services_.push_back(std::make_unique<FunctionService>(std::move(signature), std::move(handler),
@@ -1466,6 +1467,7 @@ void StandardServices::end_run() {
     close_files(*tables_);
     close_tls(*tables_);
     close_sockets(*tables_);
+    tables_->unadopted.clear();
     close_native(*tables_);
 }
 

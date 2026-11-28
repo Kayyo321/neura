@@ -550,6 +550,19 @@ The parameters and results of a monitor's methods may have any type. A method ru
 
 A monitor may keep a `Guarded<T>` field for a collection and expose methods that call `with` on it, which gives a collection an API of methods.
 
+### 8.4 Accepted connections: a single-owner hand-off
+
+A listener and a stream are `#NotThreadSafe` class instances, so they stay in the task that holds them (section 5.1). A server that serves each connection in a task of its own hands the connection over before it becomes a stream. `TcpListener.accept_handle` accepts a connection and returns an `AcceptedConnection` (`Std.Net.AcceptedConnection`): an `#Immutable` handle of transferable fields, the host's connection ID and its address text, which only the library can create. It crosses a spawn or a channel, and the serving task calls `TcpStream.adopt` on it to get the stream.
+
+- **The host decides the one adoption.** A handle can be copied into several tasks, so its type cannot make adoption happen once. The host marks the accepted connection unadopted, and `TcpStream.adopt` claims it with `neura.net.handoff.adopt`, which does not overlap and so completes before another task runs ([NVM](NVM#host-services)). Of two tasks that adopt copies of one handle, the first request gets the stream; the other fails with the Custom error `net.adopted`, or with Closed when the stream was already closed. `tests/concurrency/io/handoff-tests.nra` checks this under 16 explored schedules (section 14.4).
+- **IDs are never reused** within a run, so a stale handle cannot reach a later connection.
+- **Unadopted connections are bounded.** A listener keeps at most its `max_unadopted` connections (64 by default) accepted and not yet adopted. At the limit, `accept_handle` fails at once with the Custom error `net.unadopted_limit` and takes no connection, which waits in the system's queue. `AcceptedConnection.close` releases a connection no task will serve, and the end of the run closes any that are left, as it closes every socket.
+- **One owner.** After adoption only the adopting task uses the stream, so the hand-off shares no program state and needs no rule for concurrent operations on one stream. The memory model of section 5.4 is unchanged.
+- **Record and replay.** The hand-off requests are host requests like any other, recorded and replayed (section 11). `concurrency-io` replays a run with a hand-off and an adoption race and compares the output.
+- **Not a parallel item.** The transfer rules accept an `AcceptedConnection` as a `Parallel.map` item, since it is `#Immutable`, but a worker cannot adopt one: adopting is a host request, which a worker may not make (section 12). The call is rejected with E0601, `the worker of a parallel map must compute in isolation` (`tests/ui/concurrency/handoff-parallel-worker.nra`).
+
+Serving a connection's streams, as HTTP/2 does, stays inside the one task that adopted it.
+
 ## 9. `Std.Concurrent`
 
 One module per type, as in the rest of the [library](Stdlib-Design#42-source-layout). `Std.Concurrent` sits after `Std.Time` in the dependency order and imports only `Std.Core` and `Std.Time`.

@@ -219,6 +219,9 @@ NEURA_TEST(host, ungranted_groups_return_capability_denied) {
     denied("neura.net.read", {i64(1), i32(4), i64(0)});
     denied("neura.net.write", {i64(1), bytes("x")});
     denied("neura.net.close", {i64(1)});
+    denied("neura.net.handoff.detach", {i32(0), i64(1), i64(1)});
+    denied("neura.net.handoff.pending", {i32(0), i64(1)});
+    denied("neura.net.handoff.adopt", {i32(0), i64(1)});
     denied("neura.ffi.abi", {});
     denied("neura.ffi.arena.open", {});
     denied("neura.ffi.arena.close", {i64(1)});
@@ -642,6 +645,60 @@ NEURA_TEST(host, socket_ids_are_limited_and_released_when_a_run_ends) {
     check_equal(open_descriptors(), baseline, "descriptors released");
     (void)client;
     (void)server;
+}
+
+// The hand-off of accepted connections (src/nvm/handoff_provider.cpp): a
+// connection is marked unadopted once, adopted once, counted per listener while
+// unadopted and open, and closed by the end of the run like any other.
+NEURA_TEST(host, handoff_adopts_once_and_the_run_end_closes_what_is_left) {
+    const auto baseline = open_descriptors();
+    Host host(everything());
+    const auto [listener, client, server] = connected(host);
+    const auto pending = [&] {
+        return as_i32(host.call("neura.net.handoff.pending", {i32(0), i64(listener)}).value);
+    };
+    check_equal(pending(), 0, "nothing unadopted yet");
+    expect_ok(host.call("neura.net.handoff.detach", {i32(0), i64(server), i64(listener)}), "detach");
+    expect_error(host.call("neura.net.handoff.detach", {i32(0), i64(server), i64(listener)}),
+                 host_error::invalid_input, "detach twice");
+    expect_error(host.call("neura.net.handoff.detach", {i32(0), i64(listener), i64(listener)}),
+                 host_error::invalid_input, "a listener is not a connection");
+    expect_error(host.call("neura.net.handoff.detach", {i32(2), i64(client), i64(listener)}),
+                 host_error::invalid_input, "unknown kind");
+    expect_error(host.call("neura.net.handoff.detach", {i32(1), i64(server), i64(listener)}),
+                 host_error::invalid_input, "a socket is not a TLS stream");
+    check_equal(pending(), 1, "one unadopted");
+    expect_error(host.call("neura.net.handoff.adopt", {i32(1), i64(server)}), host_error::invalid_input,
+                 "adopted as the wrong kind");
+    expect_ok(host.call("neura.net.handoff.adopt", {i32(0), i64(server)}), "adopt");
+    expect_error(host.call("neura.net.handoff.adopt", {i32(0), i64(server)}), host_error::busy, "adopt twice");
+    check_equal(pending(), 0, "adopted");
+    expect_ok(host.call("neura.net.close", {i64(server)}), "close the adopted stream");
+    expect_error(host.call("neura.net.handoff.adopt", {i32(0), i64(server)}), host_error::invalid_input,
+                 "adopt after close");
+
+    // A connection closed while unadopted no longer counts, and its ID is not reused.
+    const auto port = host.call("neura.net.local_port", {i64(listener)}).value;
+    expect_ok(host.call("neura.net.connect", {text("127.0.0.1"), port, i64(0)}), "second client");
+    const auto second = as_i64(host.call("neura.net.accept", {i64(listener)}).value);
+    check(second > server, "IDs only grow");
+    expect_ok(host.call("neura.net.handoff.detach", {i32(0), i64(second), i64(listener)}), "detach the second");
+    expect_ok(host.call("neura.net.close", {i64(second)}), "close it unadopted");
+    check_equal(pending(), 0, "a closed connection does not count");
+    expect_error(host.call("neura.net.handoff.adopt", {i32(0), i64(second)}), host_error::invalid_input,
+                 "adopt a connection closed while unadopted");
+
+    // The end of the run closes an unadopted connection with the rest.
+    expect_ok(host.call("neura.net.connect", {text("127.0.0.1"), port, i64(0)}), "third client");
+    const auto third = as_i64(host.call("neura.net.accept", {i64(listener)}).value);
+    expect_ok(host.call("neura.net.handoff.detach", {i32(0), i64(third), i64(listener)}), "detach the third");
+    check_equal(pending(), 1, "the third is unadopted");
+    host.services.end_run();
+    check_equal(host.services.open_sockets(), std::size_t{0}, "nothing open after the run");
+    check_equal(open_descriptors(), baseline, "descriptors released");
+    expect_error(host.call("neura.net.handoff.adopt", {i32(0), i64(third)}), host_error::invalid_input,
+                 "nothing to adopt after the run");
+    (void)client;
 }
 
 NEURA_TEST(host, trace_files_round_trip) {
