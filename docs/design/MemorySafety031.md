@@ -416,16 +416,19 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
    - *Location:* V10 accepts `BoundsProven` unconditionally (`tier3_verify.cpp:1373`), and it accepts any dominating `CheckIndex` or `Guard` without checking that it compares the same index against the same entry's length (`tier3_verify.cpp:1367-1385`, R).
    - *Owner:* mine.
    - *Fix:* record the removed check's operands with the flag, and make V10 compare them with the access. Test first: a hand-built Tier 3 function whose guard checks another index, which V10 must reject.
+   - *Status:* **closed** in `b9ae3e76` (phase 2), by a different route than the fix proposed above. Recording the removed check would have meant keeping a dead instruction alive through compaction and inlining. Instead, `tier3_bounds.hpp` defines when a CheckIndex covers an access: the same index, or for an aggregate component the element index, against the length of the entry the access reads. V10 checks that, and the range pass removes or hoists a check only when it covers every access that names it. So `BoundsProven` always means "the check that covered this access was proved", in release builds too. Tests: `backend-tier3` `the_verifier_ties_each_heap_access_to_its_own_checks` and `the_range_pass_keeps_a_bounds_check_that_another_index_names`. A preheader Guard is checked to compare against the accessed entry's length; that its left side bounds the index stays the range analysis' proof.
 3. **`Widen` has no run-time or verifier bound.**
    - *Kind:* missing check.
    - *Location:* `tier3_set_element` (`tier3_steps.inc:434-445`, R) calls `heap_.set_element(heap_.find(handle), …)` with no null or index check; `set_element` stores at `data + index*width` (`heap.hpp:252-261`, R).
    - *Owner:* mine.
    - *Fix:* check `find` and `index < length` in the helper, which is the rare path of a widening store, and give `Widen` a guard operand checked by V10. Test: a verifier negative case, and a backend case that calls the helper out of range.
+   - *Status:* **closed**. The helper checks the handle, the kind and the index (`bdba5a4e`); the builder makes Widen name its bounds check and V10 checks it (`b9ae3e76`). Test: `backend-tier3` `a_value_wider_than_a_narrow_collection_widens_it_and_the_widened_storage_is_read_inline` now also mutates the Widen. The helper's own check has no test of its own, because no well-formed IR reaches it and the helper is a private member of the executor.
 4. **No rule ties field, length or data loads to a lookup.**
    - *Kind:* missing check.
    - *Location:* `LoadField`, `LoadLength`, `LoadData`, `LoadStorage`, `LoadTag` and `CheckInit` rest on builder order (`tier3_build.cpp:963-972`, S).
    - *Owner:* mine.
    - *Fix:* add a verifier rule (V12) requiring a dominating `Lookup` and `CheckKind` on the same handle, with a negative test.
+   - *Status:* **closed** in `b9ae3e76`. V12 requires a nil-deoptimizing Lookup and a dominating CheckKind whose type test admits only entries that have the accessed words: objects whose every admitted layout has the field and the assumed initialized-word count, a collection for the length, data and storage, a list for the version. Test: `backend-tier3` `the_verifier_ties_each_heap_access_to_its_own_checks` (four mutations). Append's inline path is not covered by V12: it names its list entry and checks capacity itself.
 5. **The sanitizers cannot see native code.**
    - *Kind:* argued only.
    - *Location:* Tier 2 and Tier 3 machine code is not instrumented, and under ASan the inline allocation and append paths never run (section 2.1).
@@ -553,6 +556,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* `decode_names` accepts any index up to 2^20 per record and resizes for it (`names.cpp:55-84`, R). A section of n records can ask for about n × 2^20 strings. It is decoded for images with tasks at start-up (`machine.cpp:1879`, S) and for diagnostics.
     - *Owner:* mine (`src/nvr/names.cpp`).
     - *Fix:* bound each index by the image's own counts (functions, layouts, globals, fields per layout and slots per function) and drop the section otherwise. Test first, with a bounded probe that counts the requested size rather than allocating it. No allocation-bomb run on this Mac.
+    - *Status:* **closed** in `b762ce09`. It was reproduced first: one 22-byte record decoded into 1,048,577 lists of 1,048,577 names. Every index is now bounded by the image's own counts. Test: `backend-format` `names_outside_the_image_make_the_section_unreadable`.
 
 27. **Region tokens are tracked at load time only through slots.**
     - *Kind:* argued only.
