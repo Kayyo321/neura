@@ -404,9 +404,16 @@ private:
         default:
             break;
         }
+        // Any other operation. This is conservative, not default-deny:
+        // - one with a body or an alternative, whose control flow this pass
+        //   does not know, stops the compilation (the CLI reports the
+        //   logic_error as an error), since an owner could be used out of
+        //   order there;
+        // - one with operands only evaluates them left to right as values,
+        //   so an owner among them moves. That can reject a program that is
+        //   correct, never accept one that uses a moved owner; it does not
+        //   check that the operation is one this pass was written for.
         if (!node.body.empty() || !node.alternative.empty()) {
-            // Every operation with a body is handled above; one added later
-            // must be taught here before a UniquePointer can flow through it.
             throw std::logic_error("ownership check: an operation with a body that it does not handle");
         }
         for (const auto& operand : node.operands) value(operand, state, Use::Value);
