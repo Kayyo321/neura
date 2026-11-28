@@ -219,15 +219,23 @@ Tiers 0, 1 and 2 do every heap access through the reference `state()` (`machine.
 
 The nil receiver hint (`NILP`) is metadata, but it removes only `CheckNotNil`, and `Lookup` still fails on handle 0. Tier 0 also re-checks receivers whatever the hint says (`machine.cpp:1843-1851`, R). Test: `expressions-nil-elision` with a wrong hint (S). `LIFT` hints are proved again by the runner: "A hint is a claim, never evidence" (`src/lift/hints.hpp`; `lift.cpp:112-176`, S). Tests: `backend-tier` `a_wrong_hint_falls_back_to_the_reference` and `a_corrupted_section_is_ignored`; `lift-proof` (S).
 
-**Independent checkers run only when asked.** Tier 3's IR verifier (rules V1 to V11, `tier3_verify.cpp`) and the register-allocation checker (`mir::check`) run when `verify_enabled()` is true. That holds in a build without `NDEBUG`, or with `NEURA_TIER3_VERIFY=1` (`tier3_build.cpp:2075-2086`, R). Release and RelWithDebInfo define `NDEBUG`, so:
+**Independent checkers run only when asked.** Tier 3's IR verifier (rules V1 to V11, `tier3_verify.cpp`) and the register-allocation checker (`mir::check`) run when `verify_enabled()` is true. That holds in a build without `NDEBUG`, or with `NEURA_TIER3_VERIFY=1` (`tier3_build.cpp:2075-2086`, R). The repository does not set `NDEBUG` itself (no match in `CMakeLists.txt`, R), so CMake's defaults apply. This lane's build cache has `CMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG` and `CMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -g -DNDEBUG` (`build/CMakeCache.txt:43,46`, R). CMake gives GCC the same defaults on CI (I). So:
 - the default Linux x86-64 configuration, Tier 3 native, runs with neither checker;
 - in the sanitizer shards the checkers run only in the entries that set `NEURA_TIER3_VERIFY=1` themselves (R by grep): `program-fuzz`'s Tier 3 modes, `expressions-nil-elision`, `hook-references`, `backend-tier3-guarded-preheader`, `lifetime-programs`' `eager-verify` mode, `pointer-qualification`, and the matching and parameter equivalence programs.
 
-**Verification changes what runs.** `verify_enabled()` also forces full frames: `tier3_full_frames_` is set when `tier3::verify_enabled()` is true (`machine.cpp:490-495`, R). A verified run therefore does not run the sparse frames that a release run uses. The survey reports one exception: hook builds with a frame seed verify sparse frames too (`tier3_build.cpp:1985`, S). Evidence about release Tier 3 therefore needs runs with the verifier off as well as on, and section 5.1's `jit on` mode is the one that has it.
+**Verification changes what runs.** `verify_enabled()` also forces full frames: `tier3_full_frames_` is set when `tier3::verify_enabled()` is true (`machine.cpp:490-495`, R). A verified run therefore does not run the sparse frames that a release run uses. The survey reports one exception: hook builds with a frame seed verify sparse frames too (`tier3_build.cpp:1985`, S). Evidence about release Tier 3 therefore needs runs with the verifier off as well as on, and without `--profile`. No `program-fuzz` mode has both (below).
 
 Safety of Tier 3's inline accesses in a release build therefore rests on the builder and the passes being correct (gap 1). Two kinds of evidence back that today:
-- `program-fuzz`'s modes with `NEURA_TIER3_VERIFY=1` (full frames), and its `jit on` mode, which is the unverified default on Linux x86-64 with sparse frames (section 5.1);
-- the verifier's negative tests in `backend-tier3`, for every rule including V6, V7 and V10 (S).
+- `program-fuzz`, whose Tier 3 runs on Linux x86-64 are differential but **not of the shipped variant** (section 5.1);
+- the verifier's negative tests in `backend-tier3`, for every rule including V6, V7 and V10 (S);
+- the expected-output suites, such as `stdlib-*`, `doc-examples` and `lifetime-programs`. They run `neura run` in its default configuration on Linux x86-64 CI, but they compare against fixed outputs, not across tiers.
+
+**Which variant ships.** `tier3_variant()` (`tier3_steps.inc:34-42`, R) picks one of four variants:
+- `Profile` under `--profile`, which inlines nothing and whose heap writes and allocations go through the reference operations (`tests/backend/tier3_heap_tests.cpp:58-59`, R);
+- `Checkable` under `NEURA_TIER_CHECK=1`;
+- otherwise `Standard` when frames are full, and `SparseFrames` when they are not.
+
+A plain `neura run` on Linux x86-64 runs `SparseFrames` with the verifier off. Every `program-fuzz` mode either passes `--profile` (`program-fuzz.py:1507`, R), which includes its `default-jit-on` modes, or sets `NEURA_TIER3_VERIFY=1`, which forces full frames (the `-inline` modes, `program-fuzz.py:1460-1464`, R). So **no differential test runs the shipped variant**. The one entry that runs sparse frames, `backend-tier3-frame-recovery`, forces verification through its frame seed (S). This is part of gap 1.
 
 **Executable memory.** Code is mapped read-write, copied, then made read-execute, and is never writable and executable at once. On Apple arm64 it uses `MAP_JIT` with `pthread_jit_write_protect_np` (`src/jit/jit.cpp:217-260`, S).
 
@@ -322,13 +330,13 @@ The loader checks a scheduler operation's arity, operand types, transferability 
 
 | Operation | Run-time check | Pinning test | San. |
 | --- | --- | --- | --- |
-| Join and IsFinished | `child_task(id)`. For Join, the result slot is absent exactly when the task returns void, and is otherwise assignable from the task's result type, else `InvalidTaskOperation` "join result does not match the task" (`machine.cpp:2909-2917`, R) | `backend-concurrency` (S) | yes |
-| Take | A value is stashed and assignable to the result slot (`machine.cpp:3100-3104`, R) | `backend-concurrency` (S) | yes |
-| Channel send and try-send | `channel(handle)` must name an open channel in the scheduler's map, else `InvalidTaskOperation` (`machine.cpp:2297-2303`, R); the value's type must be assignable to the element type (`machine.cpp:3117-3122`, R) | `backend-concurrency` (S) | yes |
-| Select send arm | The element type (`machine.cpp:3241`, S) | `backend-concurrency` (S) | yes |
-| GuardEnter | `guard(handle)` lookup (`machine.cpp:2574`, R); the guarded type must be assignable to the result slot (`machine.cpp:3178-3184`, R) | `backend-concurrency`, `concurrency-schedules` (S) | yes |
-| Parallel finish | The result element type (`machine.cpp:2870-2873`, S) | `concurrency-parallel` (S) | yes |
-| Region tokens | The loader marks slots that hold an `enter-region` token and follows them through slot moves only (`loader.cpp:1886-1915`, R in part), so a token moved through lanes or a field is not seen at load (S). At run time `region_index` finds the token among the task's live regions or traps `InvalidRegion` "not a live region of this task" (`machine.cpp:1438-1445`, R), and frame ownership is checked at release (`machine.cpp:4237-4240`, S) | `backend-tier` `storage_region_traps_are_the_same_in_every_tier`; `backend-format` region cases (S) | yes |
+| Join and IsFinished | `child_task(id)`. For Join, the result slot is absent exactly when the task returns void, and is otherwise assignable from the task's result type, else `InvalidTaskOperation` "join result does not match the task" (`machine.cpp:2909-2917`, R) | `backend-concurrency` `join_slot_must_match_the_child_result` | yes |
+| Take | A value is stashed and assignable to the result slot (`machine.cpp:3100-3104`, R) | **none found** (gap 29) | yes |
+| Channel send and try-send | `channel(handle)` must name an open channel in the scheduler's map, else `InvalidTaskOperation` (`machine.cpp:2297-2303`, R); the value's type must be assignable to the element type (`machine.cpp:3117-3122`, R) | **none found** for either message (gap 29) | yes |
+| Select send arm | The element type (`machine.cpp:3241`, S) | **none found** (gap 29) | yes |
+| GuardEnter | `guard(handle)` lookup (`machine.cpp:2574`, R); the guarded type must be assignable to the result slot (`machine.cpp:3178-3184`, R) | **none found** for the message (gap 29) | yes |
+| Parallel finish | The result element type (`machine.cpp:2870-2873`, S) | **none found** for the run-time trap (gap 17 covers the other item refusals) | yes |
+| Region tokens | The loader marks slots that hold an `enter-region` token and follows them through slot moves only (`loader.cpp:1886-1915`, R in part), so a token moved through lanes or a field is not seen at load (S). At run time `region_index` finds the token among the task's live regions or traps `InvalidRegion` "not a live region of this task" (`machine.cpp:1438-1445`, R), and frame ownership is checked at release (`machine.cpp:4237-4240`, S) | `backend-tier` `storage_region_traps_are_the_same_in_every_tier`, whose case 5 expects "is not a live region of this task" (`tests/backend/tier_programs_tests.cpp:1096`, R) | yes |
 
 The run-time lookups bound the memory a forged or misrouted operand could reach. Scheduler objects live in maps keyed by handle, and a region token is matched against a sorted list. The load-time tracking adds diagnostics, not safety (gap 27).
 
@@ -341,7 +349,7 @@ The argument has two halves, one for tasks and one for parallel workers. Neither
 1. **One OS thread for the program.** All tasks of a run share one `State` and one heap on one thread (Concurrency.md 10.2; `machine.cpp:2203-2211`, S). No C++ data race between tasks is possible. Some providers start host threads of their own, as Concurrency.md 10.4 allows: it says only that the driver starts none. They are TLS connection workers (`tls_provider.cpp:520,658-670`, S), a detached DNS resolver (`client_socket.cpp:201-215`, R) and the HTTP fetch pool (`http_fetch_provider.cpp:1064-1129`, S). They capture provider state by `shared_ptr` or by copy, and no provider holds a heap reference (section 2.6). Their results reach the program only as completions on the run's thread, so they cannot touch program memory. Their own synchronization is part of gap 8.
 2. **Every access is checked against the heap as it is at that moment** (sections 2.2 and 2.3). Another task's actions before the access are like any earlier action of the same task. They can free an entry, grow a list or trigger a collection, and the check then traps.
 3. **No compiled code survives a task switch.** A switch happens only when a task parks, finishes, or reaches a poll that finds its quantum spent (Concurrency.md 10.2).
-   - A Tier 2 region checks a `Budget` at each checkpoint: if the scheduler's quantum could be reached inside the region, the region deoptimizes before it starts. "The step limit, the scheduler's quantum, and the caller's allowance cannot be reached inside the region, so the trap or the park happens at the same block, at tier 1" (`tier2_steps.inc:8-14` and `326-340`, R).
+   - Tier 2 checks a `Budget` at each checkpoint. If the scheduler's quantum could be reached before the next checkpoint, the region or function program ends at that block, and tier 1 runs on. "The step limit, the scheduler's quantum, and the caller's allowance cannot be reached inside the region, so the trap or the park happens at the same block, at tier 1" (`tier2_steps.inc:8-14`, R). Interpreted regions do this at `326-340` (R) and function programs at `583-605` (R). For Tier 2 machine code (`--jit`) this lane did not read the emitted budget check; that it does the same is inferred from the shared region code (I).
    - A scheduler exit ends a region (`tier2.cpp:832`, S).
    - **Tier 3 never runs with a scheduler**: `tier3_ready()` is `tier3_ && !scheduler_` (`tier3_steps.inc:27-32`, R).
 
@@ -401,7 +409,8 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
    - *Fix:*
      - make gaps 2 to 4 hold as checks, not only as verify rules;
      - in phase 2, fuzz native and interpreted Tier 3 both with and without `NEURA_TIER3_VERIFY=1`, since a verified run forces full frames (section 2.4);
-     - decide whether a cheap subset (V6, V10 and the new rules) always runs. Its cost cannot be measured on this Mac, so the owner or CI must judge it.
+     - decide whether a cheap subset (V6, V10 and the new rules) always runs. Its cost cannot be measured on this Mac, so the owner or CI must judge it;
+     - add `program-fuzz` modes with no `--profile` and no verifier, compared with a tier 0 reference also run without `--profile`, so that the shipped `SparseFrames` variant is fuzzed. No differential test runs it today (section 2.4).
 2. **V10 does not tie a guard to its access.**
    - *Kind:* missing check.
    - *Location:* V10 accepts `BoundsProven` unconditionally (`tier3_verify.cpp:1373`), and it accepts any dominating `CheckIndex` or `Guard` without checking that it compares the same index against the same entry's length (`tier3_verify.cpp:1367-1385`, R).
@@ -557,6 +566,12 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - **`console.read`'s pending operation** captures `this` and the raw descriptor (`providers.cpp:1236-1270`, R). Safety needs the services to outlive every pending operation; this lane did not check that order (U). *Owner:* Net.
     - **Untriaged (S only):** `ServerExchange*` is not owned by the services (`app_provider.cpp:82`); `FileTransfer` holds the table's raw descriptor and validates it on each attempt (`socket_provider.cpp:1568-1572`); `unix.receive_from` parses addresses of either family into `sockaddr_storage` (`socket_provider.cpp:763-775,909`).
 
+29. **The run-time typing of scheduler operations has no tests.**
+    - *Kind:* missing test.
+    - *Location:* section 2.8. The test grep found no case for Take's stash check, the channel lookup and element type, the select send arm, GuardEnter's slot type or the parallel-finish type. Join is pinned. A hand-built image can reach each of them.
+    - *Owner:* mine.
+    - *Fix:* assembled-image cases in `backend-concurrency`.
+
 **Questions for the lead.**
 
 - **Q1:** which definition of "safe" (gap 12, section 1.2)?
@@ -578,7 +593,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
 - the shadow oracle (`NEURA_TIER_CHECK=2`);
 - Tier 3 `interp` and `native`, each with `NEURA_TIER3_VERIFY=1`, `NEURA_TIER3_AFTER=7`, `NEURA_TIER3_PASSES=0` and the region check (`NEURA_TIER_CHECK=1`).
 
-It then sweeps `--max-steps`, `--max-heap-cells`, `--max-stack-cells`, `--max-frames` and, for programs with tasks, `--task-quantum` 1 to 4, so that a trap and a deoptimization land on every block. The unverified release configuration of Tier 3 is the `jit on` mode on Linux x86-64.
+It then sweeps `--max-steps`, `--max-heap-cells`, `--max-stack-cells`, `--max-frames` and, for programs with tasks, `--task-quantum` 1 to 4, so that a trap and a deoptimization land on every block. Some modes pin `NEURA_TIER3=off`. The `default-*` modes leave Tier 3 at its default, which is native on Linux x86-64, but pass `--profile`. So no mode runs the shipped `SparseFrames` variant with the verifier off (section 2.4).
 
 **The oracle is differential only.** A memory error shows only as a difference or a crash, or as a sanitizer report in a sanitized build.
 
