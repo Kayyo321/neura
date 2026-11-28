@@ -1,6 +1,8 @@
 // A QUIC client in an image without tasks (quic-loopback.py): it writes the
-// given number of bytes on one stream and then either closes the connection or
-// just ends, which leaves the flushing to the run's end.
+// given number of bytes on one stream and then either closes the connection,
+// just ends, which leaves the flushing to the run's end, or computes until it
+// is killed, which leaves the sending to the driver's background work between
+// slices of the computation.
 let config = import:Std.Net.Quic.QuicConfig;
 let connections = import:Std.Net.Quic.QuicConnection;
 let console = import:Std.Io.Console;
@@ -55,6 +57,12 @@ export let Main = module:program.Entry (
                 result.Result.Err(failure) => {
                     console.print_line("client close failed: " .. errors.message(failure));
                 },
+            }
+        } else if (args[3] == "compute") {
+            console.print_line("client computing");
+            let spins = 0;
+            while (true) {
+                spins = (spins + 1) % 1000;
             }
         } else {
             console.print_line("client ends without closing");

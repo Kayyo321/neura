@@ -13,7 +13,11 @@ replays it with every capability denied, and checks the trace:
    reused its provider slot with a new generation;
 4. a second read on a stream with a read pending fails at once (quic.busy);
 5. the peer's application close code reaches a reader, and the trace records
-   it in the read's success value ([bytes, ending 2, code 7]).
+   it in the read's success value ([bytes, ending 2, code 7]);
+6. images without tasks deliver every byte written through close and the
+   run's end, and a client that writes and then computes, with or without a
+   parked task, acknowledges what the server sends it, because its connection
+   is serviced between slices of the computation.
 """
 
 import argparse
@@ -86,9 +90,8 @@ def check_close_payload(trace):
 
 
 def no_tasks(neura, root, cert, key, mode, size):
-    """Images without tasks: nothing services a connection between calls, so
-    a client that writes and then closes, or that just ends, relies on close
-    and on the run's end flushing what OpenSSL accepted."""
+    """Images without tasks: a client that writes and then closes, or that just
+    ends, relies on close and on the run's end flushing what OpenSSL accepted."""
     images = {}
     here = pathlib.Path(__file__).parent / "loopback"
     for name in ("no-task-server", "no-task-client"):
@@ -110,6 +113,45 @@ def no_tasks(neura, root, cert, key, mode, size):
             server.kill()
     assert server.returncode == 0, (server.returncode, out, err)
     return client, out
+
+
+def computing_client(neura, root, cert, key, client_name, mode, size):
+    """A client that writes and then computes until it is killed. The server
+    reads what it wrote, writes back and finishes its stream, which completes
+    acknowledged only when the client's stack has processed the datagrams and
+    sent its acknowledgments: only the driver's background work between slices
+    of the computation does that. The client must still be computing then.
+    (Data the client writes is no test: the write call itself sends it on a
+    loopback path, 3,000,000 bytes included.)"""
+    here = pathlib.Path(__file__).parent / "loopback"
+    images = {}
+    for name in ("no-task-server", client_name):
+        images[name] = root / f"{name}.nvr"
+        if not images[name].exists():
+            run([str(neura), "build", str(here / f"{name}.nra"), "-o", str(images[name])])
+    server = subprocess.Popen([str(neura), "run", "--allow-net", "--allow-fs", str(images["no-task-server"]), "--",
+                               str(cert), str(key), str(size), "ack"], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+    client = None
+    try:
+        line = server.stdout.readline()
+        port = re.fullmatch(r"PORT (\d+)\n", line)
+        assert port, line
+        client = subprocess.Popen([str(neura), "run", "--allow-net", "--allow-fs", str(images[client_name]), "--",
+                                   port.group(1), str(cert), str(size)] + ([mode] if mode else []),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err = server.communicate(timeout=90)
+        computing = client.poll() is None
+    finally:
+        if server.poll() is None:
+            server.kill()
+        if client is not None and client.poll() is None:
+            client.kill()
+    client_out, client_err = client.communicate(timeout=30)
+    assert server.returncode == 0, (server.returncode, out, err)
+    assert computing, ("the client stopped before the server had read everything", client_out, client_err)
+    assert client_out == f"client wrote {size} bytes\nclient computing\n", (client_out, client_err)
+    return out
 
 
 def main():
@@ -155,6 +197,11 @@ def main():
             assert client == f"client wrote {size} bytes\n{expected}\n", client
             assert server == f"server read {size} bytes\n", server
         print("PASS without tasks, close and the run's end both deliver every byte written", flush=True)
+        for client_name, mode, label in (("no-task-client", "compute", "without tasks"),
+                                         ("task-compute-client", None, "with a task parked")):
+            server = computing_client(args.neura, root, cert, key, client_name, mode, 16)
+            assert server == "server read 16 bytes\nserver acknowledged true\n", (label, server)
+        print("PASS a computing client's connection is serviced, without tasks and with a task parked", flush=True)
 
 
 if __name__ == "__main__":
