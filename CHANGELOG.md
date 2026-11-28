@@ -40,6 +40,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Changed
 
+- Tier 3 ties each heap access to its own checks. A widening element store names its index check, and the heap's store checks the handle, the kind and the index again before it writes. The range pass removes an index check only when every access that names it is the access the check is about. Under `NEURA_TIER3_VERIFY=1`, rule V10 now checks that an element access's check compares its own index with the length of the entry it accesses, and the new rule V12 checks that every fixed-offset read or write of an entry is dominated by a kind check that admits only entries with those words.
 - `Std.Text.Strings.join` accepts parts and separators up to the maximum text length and reports when the accumulated byte count exceeds that limit.
 - In a `let` or `const` initializer, bare `law()` starts a law declaration and requires a claim. Parenthesize the callee as `(law)()` to call a zero-argument function named `law`.
 - Empty tag groups (`#[]` and `.[]`) are now rejected with `E0910`.

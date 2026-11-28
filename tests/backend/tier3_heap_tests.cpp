@@ -351,6 +351,27 @@ void a_value_wider_than_a_narrow_collection_widens_it_and_the_widened_storage_is
             ++examined;
             check(count_ops(*ir, t3::Op::Widen) == 1, label + ": the store of a wide value goes through the heap");
             check(count_ops(*ir, t3::Op::LoadElement) == 2, label + ": both reads are inline");
+            // V10 (docs/design/MemorySafety031.md, gap 3): the widening store
+            // names the bounds check of its own index, and is rejected
+            // without it or with the check of another index.
+            const auto widen = static_cast<std::uint32_t>(
+                std::find_if(ir->insts.begin(), ir->insts.end(), [](const t3::Inst& in) { return in.op == t3::Op::Widen; }) -
+                ir->insts.begin());
+            const auto guard = ir->insts[widen].guard;
+            check(guard != t3::none && ir->insts[guard].op == t3::Op::CheckIndex,
+                  label + ": the widening store names its bounds check");
+            const auto clean = t3::verify(image, *ir);
+            check(clean.empty(), label + ": the IR verifies" + (clean.empty() ? "" : ": " + clean.front()));
+            const auto v10 = [&](const t3::Function& broken) {
+                const auto violations = t3::verify(image, broken);
+                return std::any_of(violations.begin(), violations.end(), [](const std::string& v) { return v.rfind("V10:", 0) == 0; });
+            };
+            auto unchecked = *ir;
+            unchecked.insts[widen].guard = t3::none;
+            check(v10(unchecked), label + ": V10 rejects a widening store without its check");
+            auto other = *ir;
+            other.insts[widen].operands[1] = other.insts[widen].operands[2];
+            check(v10(other), label + ": V10 rejects a widening store of another index than its check's");
         }
         check_equal(examined, std::size_t{1}, label + ": function 1 has a native program");
         check(cache.statistics().native.entered > 0, label + ": native code ran");
