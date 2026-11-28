@@ -57,6 +57,25 @@ void set_accept_handshake_bound_for_testing(std::int64_t nanos) {
 }
 } // namespace neura::nvm::tls_internal
 
+#ifdef NEURA_NVM_TLS
+namespace neura::nvm::dtls_internal {
+
+bool same_datagram_address(const BIO_ADDR* left, const BIO_ADDR* right) {
+    // BIO_ADDR_rawaddress does not bound its output by *l (OpenSSL's
+    // BIO_ADDR(3)), and an AF_UNIX address is longer than these buffers, so
+    // only the IP families, whose raw addresses are at most 16 bytes, reach it.
+    if (!left || !right) return false;
+    const auto family = BIO_ADDR_family(left);
+    if ((family != AF_INET && family != AF_INET6) || BIO_ADDR_family(right) != family) return false;
+    unsigned char a[16], b[16];
+    std::size_t as = sizeof a, bs = sizeof b;
+    return BIO_ADDR_rawport(left) == BIO_ADDR_rawport(right) && BIO_ADDR_rawaddress(left, a, &as) &&
+        BIO_ADDR_rawaddress(right, b, &bs) && as == bs && std::memcmp(a, b, as) == 0;
+}
+
+} // namespace neura::nvm::dtls_internal
+#endif
+
 namespace neura::nvm::provider {
 
 namespace {
@@ -389,13 +408,6 @@ DatagramAddress datagram_address(const std::string& host, std::int32_t port) {
     return {nullptr, BIO_ADDR_free};
 }
 
-bool same_datagram_address(const BIO_ADDR* left, const BIO_ADDR* right) {
-    unsigned char a[16], b[16];
-    std::size_t as = sizeof a, bs = sizeof b;
-    return left && right && BIO_ADDR_family(left) == BIO_ADDR_family(right) &&
-        BIO_ADDR_rawport(left) == BIO_ADDR_rawport(right) && BIO_ADDR_rawaddress(left, a, &as) &&
-        BIO_ADDR_rawaddress(right, b, &bs) && as == bs && std::memcmp(a, b, as) == 0;
-}
 
 // Zero is bounded as well: a quiet/lost peer cannot retain the scheduler indefinitely.
 constexpr std::int64_t dtls_default_timeout = 30000000000LL;
@@ -843,7 +855,7 @@ void add_tls_services(const Adder& add, const OverlapAdder& cancellable, Standar
         // Compare parsed numeric addresses, so IPv6 spelling cannot bypass filtering.
         auto sender = inbound.empty() ? DatagramAddress(nullptr, BIO_ADDR_free)
                                       : datagram_address(args.at(3).bytes, as_int32(args.at(4)));
-        const bool admitted = sender && same_datagram_address(sender.get(), stream.datagram_peer);
+        const bool admitted = sender && dtls_internal::same_datagram_address(sender.get(), stream.datagram_peer);
         const bool expired = Clock::now() >= stream.deadline;
         // A read that expires leaves the association usable; an unfinished
         // handshake, write, close or key update does not. A peer datagram

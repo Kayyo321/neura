@@ -1794,6 +1794,42 @@ export let Check = module:program.Entry (
 
 
 #ifdef NEURA_NVM_TLS
+// The DTLS engine admits a datagram only from its peer's address
+// (dtls_internal::same_datagram_address). Only IPv4 and IPv6 addresses are
+// compared: an AF_UNIX address is longer than the comparison's 16-byte
+// buffers, and BIO_ADDR_rawaddress does not bound its output by their size,
+// so a Unix address is never the peer and is not copied.
+NEURA_TEST(host, dtls_address_comparison_takes_only_ip_families) {
+    using nvm::dtls_internal::same_datagram_address;
+    const auto make = [](int family, const void* where, std::size_t length, std::uint16_t port) {
+        BIO_ADDR* address = BIO_ADDR_new();
+        check(address != nullptr && BIO_ADDR_rawmake(address, family, where, length, htons(port)) == 1,
+              "BIO_ADDR_rawmake");
+        return std::unique_ptr<BIO_ADDR, decltype(&BIO_ADDR_free)>(address, BIO_ADDR_free);
+    };
+    const unsigned char v4[4] = {127, 0, 0, 1};
+    const unsigned char other_v4[4] = {127, 0, 0, 2};
+    unsigned char v6[16] = {};
+    v6[15] = 1;
+    const auto a = make(AF_INET, v4, sizeof v4, 4433);
+    check(same_datagram_address(a.get(), make(AF_INET, v4, sizeof v4, 4433).get()), "the same IPv4 address and port");
+    check(!same_datagram_address(a.get(), make(AF_INET, v4, sizeof v4, 4434).get()), "another port");
+    check(!same_datagram_address(a.get(), make(AF_INET, other_v4, sizeof other_v4, 4433).get()), "another address");
+    const auto b = make(AF_INET6, v6, sizeof v6, 4433);
+    check(same_datagram_address(b.get(), make(AF_INET6, v6, sizeof v6, 4433).get()), "the same IPv6 address");
+    check(!same_datagram_address(a.get(), b.get()), "IPv4 against IPv6");
+    check(!same_datagram_address(a.get(), nullptr) && !same_datagram_address(nullptr, a.get()), "no address");
+#ifndef _WIN32
+    // A path of 100 bytes: copied into a 16-byte buffer it would overflow it.
+    const std::string path(100, 'p');
+    const auto unix_left = make(AF_UNIX, path.data(), path.size(), 0);
+    const auto unix_right = make(AF_UNIX, path.data(), path.size(), 0);
+    check(!same_datagram_address(unix_left.get(), unix_right.get()), "two Unix addresses are never the peer");
+    check(!same_datagram_address(a.get(), unix_left.get()) && !same_datagram_address(unix_left.get(), a.get()),
+          "a Unix address against an IP one");
+#endif
+}
+
 // TLS tests generate a synthetic certificate used only on the loopback interface.
 struct LoopbackTlsKeys {
     TemporaryDirectory dir{"tls"};
