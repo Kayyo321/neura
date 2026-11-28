@@ -250,6 +250,13 @@ export let H2Session = module (
         export let.override to_string = func -> string => "Stream(" .. id.to_string() .. ", " .. state.to_string() .. ")";
     );
 
+    /// @brief Asked before each read of a session's transport: it sets how long the read may wait, or fails it with a
+    /// wait failure (an Io TimedOut), which leaves the connection usable as a read timeout does.
+    export let ReadGuard = interface (
+        /// @brief Prepares the next read, with `open_streams` streams open on the connection.
+        let before_read = func(open_streams: int) -> Result<Unit>;
+    );
+
     /// @brief One HTTP/2 connection, client or server side.
     .[Final, NotThreadSafe]
     export let Session = class (
@@ -317,6 +324,8 @@ export let H2Session = module (
         /// `serve_streams`): then the streams queued behind a running handler buffer at most a window each, which
         /// `stream_window` × `max_streams` ≤ `connection_buffer` bounds, and never crowd out a live stream.
         export let hold_queued: bool = false;
+        /// @brief Asked before each read of the transport, when set.
+        export let guard: Optional<ReadGuard> = Optional<ReadGuard>.None;
         /// @brief Whether the peer acknowledged this end's SETTINGS: until then a stream window this end lowered
         /// still allows the initial 65,535 octets (section 6.5.3).
         let settings_acked: bool = false;
@@ -690,6 +699,12 @@ export let H2Session = module (
                 input_at = 0;
             }
             let received: Optional<uint8[list]> = Optional<uint8[list]>.None;
+            match (guard) {
+                Optional.Some(asked) => {
+                    asked.before_read(streams.length)?;
+                },
+                Optional.None => {},
+            }
             match (wire.receive()) {
                 Result.Ok(got) => {
                     received = got;
