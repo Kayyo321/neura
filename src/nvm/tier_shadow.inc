@@ -542,6 +542,18 @@
             d.note("static region handles", "one set", "another");
             return d.text;
         }
+        // Soft pointers (NVR 1.13): the run and the shadow collect at the
+        // same points (the collection threshold is compared above), so they
+        // register, sweep and clear the same cells in the same order.
+        if (d.differs(soft_evictions_, other.soft_evictions_, [] { return std::string("soft cells cleared"); }) ||
+            d.differs(soft_cells_.size(), other.soft_cells_.size(),
+                      [] { return std::string("registered soft cells"); })) {
+            return d.text;
+        }
+        if (soft_cells_ != other.soft_cells_) {
+            d.note("registered soft cells", "one sequence", "another");
+            return d.text;
+        }
         if (released_handles_ != other.released_handles_) {
             d.note("released handles", "one set", "another");
             return d.text;
@@ -1253,6 +1265,17 @@
             break;
         case Perturb::LiveCells:
             ++live_cells_;
+            done = true;
+            break;
+        case Perturb::SoftCells:
+            // A second registration of the latest cell, which eviction
+            // tolerates (it clears a cell once).
+            if (soft_cells_.empty()) break;
+            soft_cells_.push_back(soft_cells_.back());
+            done = true;
+            break;
+        case Perturb::SoftEvictions:
+            ++soft_evictions_;
             done = true;
             break;
         case Perturb::StackCells:

@@ -61,6 +61,11 @@ struct TierShadowHooks {
         StorageHandle,
         // The live heap cells: one more.
         LiveCells,
+        // The registered soft cells (NVR 1.13): the latest one registered
+        // again.
+        SoftCells,
+        // The soft cells cleared at the heap limit: one more.
+        SoftEvictions,
         // The live stack cells (NVR 1.7): one more.
         StackCells,
         // The innermost open storage region of the running task (NVR 1.7):
