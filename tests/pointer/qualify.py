@@ -1124,6 +1124,11 @@ let shift = func(owner: UniquePointer<Point>, by: int64) -> UniquePointer<Point>
         if (args.length != 0) {
             if (args[0] == "moved") {
                 console.println("{}", x_of(holder.owner.move()));
+            } else if (args[0] == "destroy") {
+                let again = held(1);
+                again.owner.with_mut(func(point: Point) {
+                    destroy point;
+                });
             } else if (args[0] == "nested") {
                 let again = held(1);
                 again.owner.with_mut(func(point: Point) {
@@ -1147,6 +1152,7 @@ let shift = func(owner: UniquePointer<Point>, by: int64) -> UniquePointer<Point>
                 # by the owner when they run.
                 self.run_modes(134, expected, "invalid state: moved UniquePointer", ("moved",))
                 self.run_modes(134, expected, "invalid state: UniquePointer already borrowed", ("nested",))
+                self.run_modes(139, expected, "pointer-owned storage is released by collection", ("destroy",))
                 self.run_modes(134, expected, "invalid state: UniquePointer already borrowed", ("taken",))
 
     def test_unique_pointer_specification_example(self):
