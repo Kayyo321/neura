@@ -358,8 +358,9 @@ std::string selected_alpn(SSL* ssl) {
     return selected ? std::string(reinterpret_cast<const char*>(selected), length) : std::string();
 }
 
-// The peer's address of a connection as [numeric text, port]; empty and 0
-// when the stack does not report one.
+// The peer's address of a connection as [numeric text, port], without an
+// IPv6 zone (the library's addresses have none); empty and 0 when the stack
+// does not report one.
 std::pair<std::string, std::int32_t> peer_of(SSL* ssl) {
     std::unique_ptr<BIO_ADDR, decltype(&BIO_ADDR_free)> address(BIO_ADDR_new(), BIO_ADDR_free);
     if (!address || SSL_get_peer_addr(ssl, address.get()) != 1) return {};
@@ -367,6 +368,7 @@ std::pair<std::string, std::int32_t> peer_of(SSL* ssl) {
     if (!text) return {};
     std::string host(text);
     OPENSSL_free(text);
+    if (const auto zone = host.find('%'); zone != std::string::npos) host.resize(zone);
     return {host, static_cast<std::int32_t>(ntohs(BIO_ADDR_rawport(address.get())))};
 }
 

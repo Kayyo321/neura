@@ -30,6 +30,7 @@ let socket_addr = import:Std.Net.Core.SocketAddr;
 let streams = import:Std.Net.Quic.QuicStream;
 let strings = import:Std.Text.Strings;
 let tickets = import:Std.Net.Quic.SessionTicket;
+let timers = import:Std.Concurrent.Timer;
 let tls = import:Std.Net.Tls.TlsConfig;
 
 let describe = func(failure: errors.Error) -> string => match (failure) {
@@ -91,9 +92,10 @@ let tls_settings = func(server: bool, certificate: string, key: string, server_n
 let serve = func(endpoint: endpoints.QuicEndpoint, rounds: int, lines: channels.Sender<string>) {
     let round = 0;
     while (round < rounds) {
-        // Without a limit: a client's attempt at another address of a name
-        // may take a whole handshake timeout first.
-        match (endpoint.accept_within(durations.of_seconds(0))) {
+        // Longer than any client step, which may spend a whole handshake
+        // timeout at another address of a name first; bounded, so that a
+        // failed client step ends the run instead of leaving it waiting.
+        match (endpoint.accept_within(durations.of_seconds(20))) {
             result.Result.Ok(connection) => {
                 match (connection.accept()) {
                     result.Result.Ok(stream) => {
@@ -175,8 +177,13 @@ let ticket_of = func(connection: connections.QuicConnection) -> optional.Optiona
                 return optional.Optional<tickets.SessionTicket>.None;
             },
         }
-        // Another exchange gives the stack a chance to process what arrived.
-        let _ = exchange(connection);
+        // A short wait lets the ticket arrive; each call processes what did.
+        match (timers.after(durations.of_millis(5))) {
+            result.Result.Ok(timer) => {
+                let _ = timer.wait();
+            },
+            result.Result.Err(_) => {},
+        }
         attempts = attempts + 1;
     }
     return optional.Optional<tickets.SessionTicket>.None;

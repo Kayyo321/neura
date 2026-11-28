@@ -223,8 +223,9 @@ export let QuicConnection = module (
     /// TLS settings give the server name, CA file, ALPN and, for mutual TLS, the client certificate and key; its
     /// idle timeout and maximum datagram size are requested as transport parameters. A name is resolved by the
     /// system resolver (`Std.Net.Dns.SystemResolver`, which holds up every task while it waits), and its
-    /// addresses are tried in the resolver's order until one connects; only a timeout, a refusal or a reset
-    /// moves on to the next. The server name verified is the configuration's, or `host_name`
+    /// addresses are tried in the resolver's order until one connects; a failure that would repeat at every
+    /// address (an invalid argument, a rejected certificate or name, a missing capability, a cancellation) stops
+    /// at once, and any other moves on to the next. The server name verified is the configuration's, or `host_name`
     /// when the configuration has none. Each handshake is bounded by the TLS handshake timeout; later waiting
     /// operations use the configuration's `read_timeout`. With a ticket from `session_ticket` the handshake
     /// resumes that session when the server accepts it (`resumed()`), and falls back to a full handshake when it
@@ -312,13 +313,15 @@ export let QuicConnection = module (
         return bytes.ok();
     };
 
-    /// @brief True for a failure another address of the same name may not have: a timeout, a refusal or a
-    /// reset.
+    /// @brief True unless the failure would repeat at every address of the name: an invalid argument, a
+    /// certificate or name the client rejected, a missing capability, or a cancellation. Anything else, such as a
+    /// timeout, a refusal, a reset or an address family the host cannot use, moves on to the next address.
     .Pure
     let next_address_may_work = func(failure: errors.Error) -> bool {
         return match (failure) {
-            errors.Error.Io { kind, message: _, path: _ } => kind == errors.IoErrorKind.TimedOut
-                || kind == errors.IoErrorKind.ConnectionRefused || kind == errors.IoErrorKind.ConnectionReset,
+            errors.Error.Io { kind, message: _, path: _ } => kind != errors.IoErrorKind.InvalidInput
+                && kind != errors.IoErrorKind.PermissionDenied && kind != errors.IoErrorKind.CapabilityDenied
+                && kind != errors.IoErrorKind.Cancelled,
             _ => false,
         };
     };
@@ -330,12 +333,18 @@ export let QuicConnection = module (
     export let connection_of = func(seal: host.Seal, opened: [int64, string, bool, string, int], label: string,
         is_client: bool, nanos: int64, server_name: string) -> Result<QuicConnection> {
         let [id, protocol, resumed, peer_host, peer_port] = opened;
-        return match (ips.parse(peer_host)) {
-            Result.Ok(ip) => Result<QuicConnection>.Ok(new QuicConnection(seal, id, label, is_client, protocol, nanos,
-                new SocketAddr(ip, peer_port), resumed, server_name)),
-            Result.Err(_) => Result<QuicConnection>.Err(errors.Error.Io { kind: errors.IoErrorKind.Other,
-                message: "the QUIC stack reported no usable peer address", path: label }),
-        };
+        match (ips.parse(peer_host)) {
+            Result.Ok(ip) => {
+                return Result<QuicConnection>.Ok(new QuicConnection(seal, id, label, is_client, protocol, nanos,
+                    new SocketAddr(ip, peer_port), resumed, server_name));
+            },
+            Result.Err(_) => {
+                // No handle will hold the connection, so it is closed here and never leaks.
+                let _ = host.close(id, 0, "", 0);
+                return Result<QuicConnection>.Err(errors.Error.Io { kind: errors.IoErrorKind.Other,
+                    message: "the QUIC stack reported no usable peer address", path: label });
+            },
+        }
     };
 
     /// @brief `Ok` when the pinned QUIC stack can honour `config`, else the typed `Unsupported` of the first

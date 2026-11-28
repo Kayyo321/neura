@@ -537,6 +537,73 @@ int main(int argc, char** argv) {
         expect_code(f.take(connect_with(ticket, {"other"})), host_error::invalid_input, "ticket for another ALPN");
         std::cout << "PASS tickets that are not a session, are cut short, or name another ALPN are refused\n";
         assert(f.now("close", {number(endpoint), number(0), text(""), number(2 * seconds)}).success);
+
+        // A server that cannot use the ticket (a new endpoint, so new ticket
+        // keys) makes a full handshake instead; one whose certificate the
+        // client does not trust is still refused with 2, ticket or not.
+        const auto relisten = [&](const std::string& certificate, const std::string& private_key) {
+            const auto again = f.now("listen", {text("127.0.0.1"), int32_value(0), text(certificate),
+                                                text(private_key), texts({"spike"}), number(30 * seconds),
+                                                int32_value(1200), text("")});
+            assert(again.success);
+            return std::pair{as_int64(again.value.elements.at(0)), as_int32(again.value.elements.at(1))};
+        };
+        const auto connect_to = [&](std::int32_t to, std::string with) {
+            return f.start("connect", {text("127.0.0.1"), int32_value(to), number(10 * seconds), text("localhost"),
+                                       texts({"spike"}), text(cert), number(30 * seconds), int32_value(1200),
+                                       text(""), text(""), text(std::move(with))});
+        };
+        {
+            const auto [fresh, fresh_port] = relisten(cert, key);
+            const auto accepting = f.start("accept", {number(fresh), number(10 * seconds)});
+            const auto full = f.take(connect_to(fresh_port, ticket));
+            const auto full_server = f.take(accepting);
+            assert(full.success && full_server.success);
+            assert(!as_bool(full.value.elements.at(2)) && !as_bool(full_server.value.elements.at(2)));
+            assert(f.now("close", {number(as_int64(full.value.elements.at(0))), number(0), text(""),
+                                   number(2 * seconds)}).success);
+            assert(f.now("close", {number(fresh), number(0), text(""), number(2 * seconds)}).success);
+        }
+        {
+            const auto [untrusted, untrusted_port] = relisten(client_cert, client_key);
+            const auto refused = f.start("accept", {number(untrusted), number(seconds)});
+            expect_code(f.take(connect_to(untrusted_port, ticket)), host_error::permission_denied,
+                        "ticket offered to a server whose certificate is not trusted");
+            static_cast<void>(f.take(refused));
+            assert(f.now("close", {number(untrusted), number(0), text(""), number(2 * seconds)}).success);
+        }
+        std::cout << "PASS a server that cannot resume makes a full handshake, and an untrusted one is refused\n";
+
+        // Program-supplied session bytes reach d2i_SSL_SESSION
+        // (SessionTicket.create is public): a ticket with one byte flipped,
+        // at every 32nd position, is refused or used, never more.
+        {
+            const auto [mutated, mutated_port] = relisten(cert, key);
+            int refused = 0;
+            int used = 0;
+            for (std::size_t at = 0; at < ticket.size(); at += 32) {
+                auto flipped = ticket;
+                flipped[at] = static_cast<char>(flipped[at] ^ 0x5a);
+                const auto accepting = f.start("accept", {number(mutated), number(2 * seconds)});
+                const auto answer = f.take(connect_to(mutated_port, flipped));
+                const auto server_answer = f.take(accepting);
+                if (answer.success) {
+                    ++used;
+                    assert(f.now("close", {number(as_int64(answer.value.elements.at(0))), number(0), text(""),
+                                           number(2 * seconds)}).success);
+                } else {
+                    ++refused;
+                }
+                if (server_answer.success) {
+                    assert(f.now("close", {number(as_int64(server_answer.value.elements.at(0))), number(0),
+                                           text(""), number(2 * seconds)}).success);
+                }
+            }
+            std::cout << "  (flipped tickets: " << refused << " refused, " << used << " connected)\n";
+            assert(refused + used > 0);
+            assert(f.now("close", {number(mutated), number(0), text(""), number(2 * seconds)}).success);
+        }
+        std::cout << "PASS tickets with a flipped byte are refused or used, never more\n";
     }
     fs::remove_all(dir);
     return 0;
