@@ -1569,10 +1569,15 @@ def isolation_suite(work: Work) -> None:
         (work.root / f"file{i}.txt").exists() for i in range(8))), "isolation: eight launches run at once")
     pids = set(assigned_workers(work))
     results = [process.communicate(b"\n", timeout=60) for process in processes]
-    check(all(out == f"launch{i}: launches 1, count 1000\n".encode() for i, (out, _) in enumerate(results)),
-          "isolation: each launch has its own globals and statics")
-    check(all((work.root / f"file{i}.txt").read_text() == f"launch{i}" for i in range(8)),
-          "isolation: each launch wrote its own file")
+    isolated = all(out == f"launch{i}: launches 1, count 1000\n".encode() for i, (out, _) in enumerate(results))
+    if not isolated:
+        # Say how each launch ended, so a failed launch is told apart from a slow one.
+        for index, (process, (out, err)) in enumerate(zip(processes, results)):
+            print(f"isolation: launch{index} exited {process.returncode}; stdout {out[-400:]!r}; "
+                  f"stderr {err[-2000:].decode(errors='replace')!r}")
+    check(isolated, "isolation: each launch has its own globals and statics")
+    check(all((work.root / f"file{i}.txt").exists() and (work.root / f"file{i}.txt").read_text() == f"launch{i}"
+              for i in range(8)), "isolation: each launch wrote its own file")
     seen = set(pids)
     for _ in range(4):
         process = subprocess.Popen([str(work.neura), "run", "--runtime=required", state, "--", "again", "again.txt"],
