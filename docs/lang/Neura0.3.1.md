@@ -501,7 +501,7 @@ Static use of a managed pointer at the `Std.DynamicForeign` boundary is an error
 
 | Type | Target type | Between tasks | Constructor and operations |
 | --- | --- | --- | --- |
-| `UniquePointer<T>` | A class or interface (E0418 otherwise) | Stays in its task (`#NotThreadSafe`) | Moves and placement implemented (section 2.4); the escape and conflict checks of borrows are milestone M6 |
+| `UniquePointer<T>` | A class or interface (E0418 otherwise) | Stays in its task (`#NotThreadSafe`) | Moves, placement and borrows of callbacks and deferred calls implemented (section 2.4); the escape and read-only checks of borrows are planned |
 | `SharedPointer<T>`, `WeakPointer<T>` | A class, interface, array, or list (E0418 otherwise) | Shared when `T` is deeply immutable and transferable; otherwise stays in its task (E0602) | Implemented (sections 2.5 and 2.6) |
 | `SoftPointer<T>` | A class, interface, array, or list (E0418 otherwise) | Shared when `T` is deeply immutable and transferable; otherwise stays in its task (E0602) | Implemented (section 2.7) |
 | `AtomicPointer<T>` | An `#Immutable` class (E0418 for any other type, E0580 for a mutable class) | Shared | Implemented (section 2.8) |
@@ -591,7 +591,11 @@ The library must not simulate exclusive ownership solely through runtime referen
 - `new(target)` takes a value that nothing else refers to (E0465): a new object whose constructor does not keep its receiver, or a local whose only definition is one and whose only use is this argument.
 - An owner is never somewhere it could be copied without the compiler seeing (E0466): a type argument, including `Optional`, `Cell`, a collection, a task's result and a generic function's; an element of an array, a list or a tuple; an enum payload; a conversion to `class`, an interface or `any`, also as an overloaded function's argument or an extension call's receiver; the subject of a type test; or the target type of a cast, a type test or a type pattern. `nil` stands for "no owner". A generator cannot keep an owner across a `yield` or take one as a parameter (E0477). `Std.Reflect` does not list or set a field that holds an owner, and has no constructor or method that takes or returns one: reading such a field by name fails as for a field that does not exist. These restrictions are lifted when generic containers can move out what they hold, in a later release.
 - A `UniquePointer` stays in its task (`#NotThreadSafe`, E0602). Since a task's result is a type argument of `Task<T>`, a task cannot return one in 0.3.1.
-- In 0.3.1 a closure that captures an owner moves it, also a `with_read` or `with_mut` callback that names an outer owner. Milestone M6 adds the borrow checks of rules 4 to 7: a borrowed value that escapes its callback, a callback that the compiler cannot check, and a use of an owner while a borrow of it runs. Until then, rules 5 and 7 are checked only at run time, and rule 6 not at all.
+- A closure that captures an owner moves it, except a callback written at a call of `with_read` or `with_mut`: that callback borrows the other owners it names for the call, which keep their owner afterwards. Inside it, `move()` on such an owner, or any use of the owner whose `with_read` or `with_mut` is running, is E0463.
+- `defer owner.with_read(...)` and `defer owner.with_mut(...)` borrow the owner until the block of the `defer` ends, when the deferred call runs: moving or assigning the owner before then is E0463.
+- A nil test of a `UniquePointer` field read through a binding that is never assigned, such as `if (holder.owner) { holder.owner.move(); }`, narrows the field for the nil analysis (W0006) until the field is assigned. Nothing else can hold that owner, and the owner's run-time checks remain the backstop.
+- `Std.Reflect` does not show a `UniquePointer`'s `move`, `with_read` or `with_mut`.
+- The remaining borrow checks of rules 4 to 7 are a later milestone of 0.3.1: a borrowed value that escapes its callback (rule 6), a callback that the compiler cannot check, and a `with_read` callback that changes its target. Until then, rule 6 is not checked, and a conflicting borrow through a field (rules 5 and 7) only at run time.
 
 ### Safety guarantees
 
