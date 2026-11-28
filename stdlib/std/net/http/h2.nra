@@ -1148,6 +1148,63 @@ export let H2 = module (
         last authority = host.byte_length > 0 && strings.index_of(host, ":") >= 0
             ? "[" .. host .. "]:" .. port.to_string() : host .. ":" .. port.to_string();
         return client_over(new TcpTransport(stream), authority, "http", settings);
+    }
+    /// @brief As the other form, with `authority` as `host`, `host:port`, or an IPv6 address in brackets with an
+    /// optional `:port` (`[::1]:8080`); the port defaults to 80. A malformed authority fails with the Custom
+    /// error `h2.authority`.
+    or func(authority: string, timeout: duration.Duration, settings: H2Settings) -> Result<H2Client> {
+        let host = authority;
+        let port_text = "";
+        if (authority.byte_length > 0 && authority.byte_at(0) == '[') {
+            last close = strings.index_of(authority, "]");
+            if (close < 0) {
+                return Result<H2Client>.Err(error.custom("h2.authority", "an IPv6 authority without its closing bracket: "
+                    .. authority));
+            }
+            host = authority.slice(1, close);
+            last rest = authority.slice(close + 1, authority.byte_length);
+            if (rest.byte_length > 0) {
+                if (rest.byte_at(0) != ':') {
+                    return Result<H2Client>.Err(error.custom("h2.authority", "text after an IPv6 authority's bracket: "
+                        .. authority));
+                }
+                port_text = rest.slice(1, rest.byte_length);
+            }
+        } else {
+            last colon = strings.last_index_of(authority, ":");
+            if (colon >= 0) {
+                host = authority.slice(0, colon);
+                port_text = authority.slice(colon + 1, authority.byte_length);
+            }
+        }
+        let port = 80;
+        if (port_text.byte_length > 0) {
+            match (int32_parse(port_text)) {
+                Optional.Some(value) => {
+                    port = value;
+                },
+                Optional.None => {
+                    return Result<H2Client>.Err(error.custom("h2.authority", "an invalid port in " .. authority));
+                },
+            }
+        }
+        return connect_cleartext(host, port, timeout, settings);
+    };
+
+    /// @brief The value of a port of at most five decimal digits, or `None`.
+    let int32_parse = func(text: string) -> Optional<int> {
+        if (text.byte_length == 0 || text.byte_length > 5) {
+            return Optional<int>.None;
+        }
+        let value = 0;
+        for (let i = 0; i < text.byte_length; i++) {
+            last b = text.byte_at(i);
+            if (b < '0' || b > '9') {
+                return Optional<int>.None;
+            }
+            value = value * 10 + ((b - '0') as int);
+        }
+        return value > 65535 ? Optional<int>.None : Optional<int>.Some(value);
     };
 
     /// @brief A TLS client connection to `authority` with ALPN h2 and system trust, within a thirty-second

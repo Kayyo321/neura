@@ -9,6 +9,7 @@
   that runs its handshake.
 - curl against our server, h2c with prior knowledge and TLS, when curl is installed with HTTP/2; skipped otherwise.
 - A recorded run of our client replays identically with no capability.
+- gRPC over TLS with ALPN h2: `Grpc.connect_with` against `Grpc.serve_tls_on` (interop/grpc-tls.nra).
 """
 
 import argparse
@@ -171,6 +172,14 @@ def main():
         our_client_against_our_server(args, server_image, ["tls", str(certificate), str(key)],
                                       [root / "client.nvr", "tls", "ADDRESS", str(certificate)], "TLS")
         curl_against_our_server(args, server_image, certificate, key)
+        grpc_image = root / "grpc-tls.nvr"
+        run([args.neura, "build", str(here / "grpc-tls.nra"), "-o", str(grpc_image)])
+        with Server([args.neura, "run", str(grpc_image), "--", "server", str(certificate), str(key)]) as server:
+            reply = run([args.neura, "run", str(grpc_image), "--", "client", server.address, str(certificate)]).decode()
+            assert reply.strip() == "OVER TLS", reply
+            server.process.wait(timeout=20)
+            assert server.process.returncode == 0, server.process.returncode
+            print("PASS gRPC over TLS: Grpc.connect_with against Grpc.serve_tls_on")
 
 
 if __name__ == "__main__":

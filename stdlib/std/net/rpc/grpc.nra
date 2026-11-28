@@ -1,15 +1,26 @@
+let accepted = import:Std.Net.AcceptedConnection;
+let acceptors = import:Std.Net.Tls.TlsAcceptor;
 let base64 = import:Std.Encoding.Base64;
 let calls = import:Std.Net.Rpc.Call;
 let.promote _ = import:Std.Time.Duration;
 let codecs = import:Std.Net.Rpc.Codec;
 let errors = import:Std.Core.Error;
 let framing = import:Std.Net.Rpc.Framing;
+let h2 = import:Std.Net.Http.H2;
+let http_headers = import:Std.Net.Http.Headers;
+let listeners = import:Std.Net.TcpListener;
+let messages = import:Std.Net.Http.Message;
 let meta = import:Std.Net.Rpc.Metadata;
 let optional = import:Std.Core.Optional;
 let.promote _ = import:Std.Core.Result;
 let.promote _ = import:Std.Net.Service;
 let statuses = import:Std.Net.Rpc.Status;
+let socket_addr = import:Std.Net.Core.SocketAddr;
 let strings = import:Std.Text.Strings;
+let tcp_streams = import:Std.Net.TcpStream;
+let tls_config = import:Std.Net.Tls.TlsConfig;
+let tls_streams = import:Std.Net.Tls.TlsStream;
+let.promote _ = import:Std.Net.Transport;
 let.promote _ = import:Std.Core.Unit;
 let web = import:Std.Net.Rpc.GrpcWeb;
 
@@ -20,8 +31,16 @@ let web = import:Std.Net.Rpc.GrpcWeb;
 /// RpcResponse>` over a transport `Service<WireRequest, WireResponse>`, so filters such as
 /// `Std.Net.Rpc.Deadline.DeadlineFilter` wrap it. Over an in-memory transport (a server's `as_transport`) every
 /// call kind runs for real with whole bodies: unary, server streaming, client streaming, and bidirectional
-/// streaming in which all requests are sent before responses are read. HTTP/2 and HTTP/3 transports, which would
-/// interleave requests and responses on a live stream, are stubs: the runtime has no HTTP/2 or HTTP/3 service.
+/// streaming in which all requests are sent before responses are read.
+///
+/// **Over HTTP/2 (0.3.1).** `connect` opens an `Std.Net.Http.H2` connection (TLS with ALPN h2, or h2c with prior
+/// knowledge) and returns a channel over `H2Transport`, which sends each call on a stream of its own: its
+/// headers and whole body, then the response's headers, body and trailers, a Trailers-Only answer carrying its
+/// status in the headers. `serve` and `serve_tls` accept connections and serve each in a task of its own, with a
+/// server that task builds from the given factory: servers are not shared between connections, so state that
+/// several connections use goes through a monitor or `Std.Concurrent` handles. A factory that captures a
+/// `GrpcServer`, or any other value that cannot cross a spawn, is rejected with E0602. Each connection's calls are
+/// served one at a time (`H2.serve_connection`). HTTP/3 returns a typed `Unsupported`.
 /// @see [Std.Net.Rpc.Grpc](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Rpc-Grpc)
 .Since("0.3.0")
 export let Grpc = module (
@@ -184,10 +203,12 @@ export let Grpc = module (
         export let as_transport = func -> Service<calls.WireRequest, calls.WireResponse> =>
             new ServerTransport(new bound(handle));
 
-        /// @brief Serves on a host HTTP/2 or HTTP/3 listener at `port` until the listener closes.
-        .NoDiscard
-        export let serve = func(port: int, protocol: Protocol) -> Result<Unit> =>
-            host_serve(port, protocol, new bound(handle));
+        /// @brief Serves gRPC on one HTTP/2 connection over `transport`, one call at a time, until the client
+        /// closes it (`H2.serve_connection`): each request goes to `handle`, and its answer's status travels in the
+        /// trailers, or in the headers of a Trailers-Only answer.
+        .[NoDiscard, Since("0.3.1")]
+        export let serve_connection = func(transport: Transport<uint8[list], uint8[list]>, settings: h2.H2Settings)
+            -> Result<Unit> => serve_h2(transport, new bound(handle), settings);
 
         /// @brief The number of methods.
         export let.override to_string = func -> string => "GrpcServer(" .. paths.length.to_string() .. " methods)";
@@ -306,6 +327,17 @@ export let Grpc = module (
                 Result.Ok(answer) => calls.decode_response(answer, max_message_size),
                 Result.Err(e) => Result<calls.RpcResponse>.Err(as_status_error(e)),
             };
+        };
+
+        /// @brief Closes the channel's connection when it has one of its own (a channel of `connect`,
+        /// `connect_with` or `channel_over`); an injected transport is left to its owner. Closing again does
+        /// nothing.
+        .[NoDiscard, Since("0.3.1")]
+        export let close = func -> Result<Unit> {
+            if (transport is that: H2Transport) {
+                return that.client.close();
+            }
+            return Result<Unit>.Ok(Unit.Value);
         };
 
         /// @brief A unary call: exactly one response message on OK, otherwise the status as an error.
@@ -445,33 +477,274 @@ export let Grpc = module (
         export let.override to_string = func -> string => "BytesHandler";
     );
 
-    /// @brief A channel over a host HTTP/2 or HTTP/3 connection to `authority` (`host:port`), TLS when `tls`.
+    /// @brief A gRPC transport over one `H2Client`: each call is one stream.
+    .[Final, NotThreadSafe]
+    export let H2Transport = class implements Service<calls.WireRequest, calls.WireResponse> (
+        /// @brief The connection.
+        export last client: h2.H2Client;
+        /// @brief The largest response body accepted, framing included.
+        export last max_body: int;
+
+        /// @brief A transport over `connection`, accepting response bodies of at most `limit` octets.
+        export let init = func(connection: h2.H2Client, limit: int) {
+            client = connection;
+            max_body = limit;
+        };
+
+        /// @brief Sends the request's headers and body on a new stream and reads the whole response. A response
+        /// that ends after its headers is Trailers-Only: its status is in the headers.
+        .NoDiscard
+        export let call = func(request: calls.WireRequest) -> Result<calls.WireResponse> {
+            last stream = client.open_stream(request.headers, request.body.length == 0, max_body)?;
+            match (read_response(stream, request.body)) {
+                Result.Ok(response) => {
+                    return Result<calls.WireResponse>.Ok(response);
+                },
+                Result.Err(problem) => {
+                    stream.abandon();
+                    return Result<calls.WireResponse>.Err(problem);
+                },
+            }
+        };
+
+        /// @brief Sends the body, then reads the response; a complete response that arrived while the body was
+        /// still going out is the answer (RFC 9113 section 8.1).
+        let read_response = func(stream: h2.H2Stream, body_out: uint8[list]) -> Result<calls.WireResponse> {
+            if (body_out.length > 0) {
+                match (stream.send(body_out, true)) {
+                    Result.Ok(_) => {},
+                    Result.Err(problem) => {
+                        if (not stream.response_complete()) {
+                            return Result<calls.WireResponse>.Err(problem);
+                        }
+                    },
+                }
+            }
+            let status = 0;
+            let response_headers: [string, string][list] = new;
+            last body: uint8[list] = new;
+            let trailers: [string, string][list] = new;
+            while (true) {
+                match (stream.next()?) {
+                    h2.StreamEvent.Fields(list) => {
+                        for (let field in list) {
+                            let [name, value] = field;
+                            if (name == ":status") {
+                                status = digits(value);
+                            } else {
+                                response_headers.append([name, value]);
+                            }
+                        }
+                    },
+                    h2.StreamEvent.Data(piece) => {
+                        for (let b in piece) {
+                            body.append(b);
+                        }
+                    },
+                    h2.StreamEvent.Trailers(list) => {
+                        trailers = list;
+                    },
+                    h2.StreamEvent.End => {
+                        return Result<calls.WireResponse>.Ok(
+                            new calls.WireResponse(status, response_headers, body, trailers));
+                    },
+                }
+            }
+        };
+
+        /// @brief "H2Transport(CLIENT)".
+        export let.override to_string = func -> string => "H2Transport(" .. client.to_string() .. ")";
+    );
+
+    /// @brief A channel over `client`, for the content subtype `subtype` (such as "proto").
+    .[NoDiscard, Since("0.3.1")]
+    export let channel_over = func(client: h2.H2Client, subtype: string, max_message_size: int) -> GrpcChannel =>
+        new GrpcChannel(client.authority, client.scheme, subtype, new H2Transport(client, max_message_size + 5),
+            max_message_size);
+
+    /// @brief A channel over a new HTTP/2 connection to `authority` (`host:port`, or `[ipv6]:port`): TLS with ALPN
+    /// h2 and system trust when `tls`, h2c with prior knowledge otherwise, with a thirty-second TCP connect for h2c.
+    /// `Protocol.Http3` fails with a typed `Unsupported`. Needs the net capability, and the clock for TLS.
     .NoDiscard
     export let connect = func(authority: string, protocol: Protocol, tls: bool, subtype: string)
         -> Result<GrpcChannel> {
-        last handle = host_connect(authority, protocol, tls)?;
-        return Result<GrpcChannel>.Ok(new GrpcChannel(authority, tls ? "https" : "http", subtype,
-            new HostTransport(handle), framing.DefaultMaxMessageSize));
+        match (protocol) {
+            Protocol.Http3 => {
+                return Result<GrpcChannel>.Err(unsupported_http3(authority));
+            },
+            Protocol.Http2 => {},
+        }
+        last client = tls ? h2.connect_client(authority, new h2.H2Settings())?
+            : h2.connect_cleartext(authority, of_seconds(30), new h2.H2Settings())?;
+        return Result<GrpcChannel>.Ok(channel_over(client, subtype, framing.DefaultMaxMessageSize));
     };
 
-    /// @brief A transport over a host HTTP/2 or HTTP/3 connection handle.
-    .Final
-    export let HostTransport = class implements Service<calls.WireRequest, calls.WireResponse> (
-        /// @brief The host connection handle.
-        last handle: int64;
+    /// @brief As `connect` over TLS, with an explicit client configuration offering exactly ALPN h2.
+    .[NoDiscard, Since("0.3.1")]
+    export let connect_with = func(authority: string, config: tls_config.TlsConfig, subtype: string)
+        -> Result<GrpcChannel> => Result<GrpcChannel>.Ok(
+        channel_over(h2.connect_client_with(authority, new h2.H2Settings(), config)?, subtype,
+            framing.DefaultMaxMessageSize));
 
-        /// @brief Wraps `connection`.
-        export let init = func(connection: int64) {
-            handle = connection;
-        };
+    /// @brief Serves gRPC on every interface at `port` over h2c, each connection in a task of its own with a server
+    /// built by `make_server`, until accepting fails. `Protocol.Http3` fails with a typed `Unsupported`. Needs the
+    /// net capability.
+    .NoDiscard
+    export let serve = func(port: int, protocol: Protocol, make_server: func() -> GrpcServer) -> Result<Unit> {
+        match (protocol) {
+            Protocol.Http3 => {
+                return Result<Unit>.Err(unsupported_http3(":" .. port.to_string()));
+            },
+            Protocol.Http2 => {},
+        }
+        last listener = listeners.bind("", port)?;
+        last served = serve_on(listener, make_server, new h2.H2Settings(), 0);
+        let _ = listener.close();
+        return served;
+    };
 
-        /// @brief One exchange on a new stream of the connection.
-        export let call = func(request: calls.WireRequest) -> Result<calls.WireResponse> =>
-            host_exchange(handle, request);
+    /// @brief Serves gRPC over h2c on `listener`: accepts `connections` connections (0 for no limit), serves each
+    /// in a task of its own that adopts it and builds its server with `make_server`, and returns once every
+    /// connection's task has ended. A connection's own failure ends only that connection. Fails with the error of
+    /// an accept that fails.
+    .[NoDiscard, Since("0.3.1")]
+    export let serve_on = func(listener: listeners.TcpListener, make_server: func() -> GrpcServer, settings: h2.H2Settings,
+        connections: int) -> Result<Unit> {
+        let outcome: Result<Unit> = Result<Unit>.Ok(Unit.Value);
+        let accepted_count = 0;
+        scope {
+            while (connections == 0 || accepted_count < connections) {
+                match (listener.accept_handle()) {
+                    Result.Ok(connection) => {
+                        accepted_count++;
+                        spawn serve_tcp_connection(connection, make_server, settings);
+                    },
+                    Result.Err(problem) => {
+                        outcome = Result<Unit>.Err(problem);
+                        break;
+                    },
+                }
+            }
+        }
+        return outcome;
+    };
 
-        /// @brief The handle.
-        export let.override to_string = func -> string => "HostTransport(" .. handle.to_string() .. ")";
-    );
+    /// @brief Serves gRPC over TLS with ALPN h2 on every interface at `port`, as `serve` does. `config` is a server
+    /// configuration that offers h2; each connection's handshake runs in its own task, within the configuration's
+    /// handshake timeout. Needs the net and fs capabilities.
+    .[NoDiscard, Since("0.3.1")]
+    export let serve_tls = func(port: int, config: tls_config.TlsConfig, make_server: func() -> GrpcServer)
+        -> Result<Unit> {
+        last acceptor = acceptors.bind(socket_addr.parse("0.0.0.0:" .. port.to_string())?, config)?;
+        last served = serve_tls_on(acceptor, make_server, new h2.H2Settings(), 0);
+        let _ = acceptor.close();
+        return served;
+    };
+
+    /// @brief As `serve_on`, over TLS on `acceptor`.
+    .[NoDiscard, Since("0.3.1")]
+    export let serve_tls_on = func(acceptor: acceptors.TlsAcceptor, make_server: func() -> GrpcServer,
+        settings: h2.H2Settings, connections: int) -> Result<Unit> {
+        let outcome: Result<Unit> = Result<Unit>.Ok(Unit.Value);
+        let accepted_count = 0;
+        scope {
+            while (connections == 0 || accepted_count < connections) {
+                match (acceptor.accept_handle()) {
+                    Result.Ok(connection) => {
+                        accepted_count++;
+                        spawn serve_tls_connection(connection, make_server, settings);
+                    },
+                    Result.Err(problem) => {
+                        outcome = Result<Unit>.Err(problem);
+                        break;
+                    },
+                }
+            }
+        }
+        return outcome;
+    };
+
+    /// @brief One h2c connection's task.
+    let serve_tcp_connection = func(connection: accepted.AcceptedConnection, make_server: func() -> GrpcServer,
+        settings: h2.H2Settings) {
+        match (tcp_streams.adopt(connection)) {
+            Result.Ok(stream) => {
+                let _ = make_server().serve_connection(new h2.TcpTransport(stream), settings);
+            },
+            Result.Err(_) => {},
+        }
+    };
+
+    /// @brief One TLS connection's task: the handshake, then the connection.
+    let serve_tls_connection = func(connection: accepted.AcceptedConnection, make_server: func() -> GrpcServer,
+        settings: h2.H2Settings) {
+        match (tls_streams.adopt(connection)) {
+            Result.Ok(stream) => {
+                let _ = make_server().serve_connection(stream, settings);
+                let _ = stream.close();
+            },
+            Result.Err(_) => {},
+        }
+    };
+
+    /// @brief The typed Unsupported of HTTP/3, which waits for `Std.Net.Http.H3`'s client and server.
+    let unsupported_http3 = func(where: string) -> errors.Error => errors.Error.Io {
+        kind: errors.IoErrorKind.Unsupported, message: "gRPC over HTTP/3 is not available in this release", path: where };
+
+    /// @brief Serves gRPC over one HTTP/2 connection with `handler`.
+    let serve_h2 = func(transport: Transport<uint8[list], uint8[list]>, handler: func(calls.WireRequest) -> calls.WireResponse,
+        settings: h2.H2Settings) -> Result<Unit> => h2.serve_connection(transport,
+        func(request: messages.HttpRequest<uint8[list]>) -> Result<messages.HttpResponse<uint8[list]>> =>
+            Result<messages.HttpResponse<uint8[list]>>.Ok(answer(handler(wire_of(request)))), settings);
+
+    /// @brief The gRPC request as the server sees it: pseudo-headers first, then the fields.
+    let wire_of = func(request: messages.HttpRequest<uint8[list]>) -> calls.WireRequest {
+        last pairs: [string, string][list] = new;
+        pairs.append([":method", request.method_name()]);
+        pairs.append([":path", request.target]);
+        match (request.headers.get("host")) {
+            optional.Optional.Some(host) => {
+                pairs.append([":authority", host]);
+            },
+            optional.Optional.None => {},
+        }
+        for (let i = 0; i < request.headers.size(); i++) {
+            last name = request.headers.name_at(i);
+            if (name != "host") {
+                pairs.append([name, request.headers.value_at(i)]);
+            }
+        }
+        return new calls.WireRequest(pairs, request.body);
+    };
+
+    /// @brief The HTTP response of a gRPC answer.
+    let answer = func(wire: calls.WireResponse) -> messages.HttpResponse<uint8[list]> {
+        last fields = new http_headers.Headers();
+        for (let pair in wire.headers) {
+            let [name, value] = pair;
+            if (http_headers.is_token(name) && http_headers.is_valid_value(value)) {
+                fields.add(name, value);
+            }
+        }
+        last response = new messages.HttpResponse<uint8[list]>(wire.http_status, fields, wire.body,
+            messages.Version.Http2);
+        for (let pair in wire.trailers) {
+            let [name, value] = pair;
+            if (http_headers.is_token(name) && http_headers.is_valid_value(value)) {
+                response.trailers.add(name, value);
+            }
+        }
+        return response;
+    };
+
+    /// @brief The value of a checked three-digit status.
+    let digits = func(text: string) -> int {
+        let value = 0;
+        for (let i = 0; i < text.byte_length; i++) {
+            value = value * 10 + ((text.byte_at(i) - '0') as int);
+        }
+        return value;
+    };
 
     /// @brief The status error of a transport failure: a status error as is, otherwise UNAVAILABLE.
     .NoDiscard
@@ -519,22 +792,4 @@ export let Grpc = module (
         return new calls.WireResponse(200, headers, sent, new);
     };
 
-    /// @brief Host binding for `connect`: opens an HTTP/2 (ALPN h2) or HTTP/3 connection.
-    /// @stub no HTTP/2 or HTTP/3 client transport in this runtime
-    let host_connect = func(authority: string, protocol: Protocol, tls: bool) -> Result<int64> {
-        trap_with_message("unsupported: Std.Net.Rpc.Grpc.connect is not implemented in Neura 0.3.0 (no HTTP/2 or HTTP/3 client transport in this runtime)");
-    };
-
-    /// @brief Host binding for `HostTransport.call`: sends the request on a new stream and reads the response.
-    /// @stub no HTTP/2 or HTTP/3 client transport in this runtime
-    let host_exchange = func(connection: int64, request: calls.WireRequest) -> Result<calls.WireResponse> {
-        trap_with_message("unsupported: Std.Net.Rpc.Grpc.HostTransport.call is not implemented in Neura 0.3.0 (no HTTP/2 or HTTP/3 client transport in this runtime)");
-    };
-
-    /// @brief Host binding for `GrpcServer.serve`: listens and answers each request stream with `handler`.
-    /// @stub no HTTP/2 or HTTP/3 server transport in this runtime
-    let host_serve = func(port: int, protocol: Protocol, handler: func(calls.WireRequest) -> calls.WireResponse)
-        -> Result<Unit> {
-        trap_with_message("unsupported: Std.Net.Rpc.Grpc.GrpcServer.serve is not implemented in Neura 0.3.0 (no HTTP/2 or HTTP/3 server transport in this runtime)");
-    };
 );

@@ -5,7 +5,6 @@ let calls = import:Std.Net.Rpc.Call;
 let duration = import:Std.Time.Duration;
 let errors = import:Std.Core.Error;
 let grpc = import:Std.Net.Rpc.Grpc;
-let grpc_h2 = import:Std.Net.Rpc.GrpcH2;
 let h2 = import:Std.Net.Http.H2;
 let listeners = import:Std.Net.TcpListener;
 let meta = import:Std.Net.Rpc.Metadata;
@@ -15,9 +14,11 @@ let statuses = import:Std.Net.Rpc.Status;
 let streams = import:Std.Net.TcpStream;
 let strings = import:Std.Text.Strings;
 let test = import:Std.Test;
+let unit = import:Std.Core.Unit;
 
-// gRPC over Std.Net.Http.H2's own HTTP/2 on loopback (Std.Net.Rpc.GrpcH2): a task serves the connection it
-// adopted with GrpcH2.serve while the test's task calls through GrpcH2.channel.
+// gRPC over Std.Net.Http.H2's own HTTP/2 on loopback: a task serves the connection it adopted with
+// GrpcServer.serve_connection while the test's task calls through Grpc.channel_over; and Grpc.connect against
+// Grpc.serve_on, which serves each connection in a task with a server from its factory.
 let GrpcH2Tests = module (
     let echo_path = func -> calls.MethodPath => new calls.MethodPath("test.v1.Echo", "Say");
 
@@ -37,7 +38,7 @@ let GrpcH2Tests = module (
         server.add_unary(echo_path(), grpc.unary_handler(shout));
         match (streams.adopt(connection)) {
             result.Result.Ok(stream) => {
-                return match (grpc_h2.serve(new h2.TcpTransport(stream), server, new h2.H2Settings())) {
+                return match (server.serve_connection(new h2.TcpTransport(stream), new h2.H2Settings())) {
                     result.Result.Ok(_) => "served",
                     result.Result.Err(problem) => "serve failed: " + problem.to_string(),
                 };
@@ -59,7 +60,7 @@ let GrpcH2Tests = module (
             last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
             last server_task = spawn serve(connection);
             last client = test.assert_ok<h2.H2Client>(client_task.join());
-            last channel = grpc_h2.channel(client, "proto", 4194304);
+            last channel = grpc.channel_over(client, "proto", 4194304);
             last reply = test.assert_ok<uint8[list]>(channel.unary(echo_path(), strings.to_bytes("hi"), meta.empty(),
                 no_timeout()));
             test.assert_equal_string("HI", strings.from_bytes_lossy(reply));
@@ -80,5 +81,62 @@ let GrpcH2Tests = module (
         }
         let _ = listener.close();
         test.assert_equal_string("served", outcome);
+    };
+
+    // A server factory: a top-level function, so it crosses the spawn of each connection's task.
+    let make_echo_server = func() -> grpc.GrpcServer {
+        last server = new grpc.GrpcServer(4194304);
+        server.add_unary(echo_path(), grpc.unary_handler(shout));
+        return server;
+    };
+
+    let call_twice = func(port: int) -> string {
+        let outcome = "";
+        for (let i = 0; i < 2; i++) {
+            match (grpc.connect("127.0.0.1:" + port.to_string(), grpc.Protocol.Http2, false, "proto")) {
+                result.Result.Ok(channel) => {
+                    match (channel.unary(echo_path(), strings.to_bytes("call " + i.to_string()), meta.empty(),
+                        no_timeout())) {
+                        result.Result.Ok(reply) => {
+                            outcome = outcome + strings.from_bytes_lossy(reply) + ";";
+                        },
+                        result.Result.Err(problem) => {
+                            outcome = outcome + "error " + problem.to_string() + ";";
+                        },
+                    }
+                    let _ = channel.close();
+                },
+                result.Result.Err(problem) => {
+                    outcome = outcome + "connect failed " + problem.to_string() + ";";
+                },
+            }
+        }
+        return outcome;
+    };
+
+    export let test_connect_and_serve = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let outcome = "";
+        scope {
+            // Two connections, each served in its own task with its own server.
+            last client = spawn call_twice(listener.local_port);
+            test.assert_ok<unit.Unit>(grpc.serve_on(listener, make_echo_server, new h2.H2Settings(), 2));
+            outcome = client.join();
+        }
+        let _ = listener.close();
+        test.assert_equal_string("CALL 0;CALL 1;", outcome);
+    };
+
+    export let test_http3_is_unsupported = func() -> void {
+        last connected = test.assert_err<grpc.GrpcChannel>(grpc.connect("127.0.0.1:1", grpc.Protocol.Http3, true, "proto"));
+        test.assert(match (connected) {
+            errors.Error.Io { kind, message: _, path: _ } => kind == errors.IoErrorKind.Unsupported,
+            _ => false,
+        });
+        last served = test.assert_err<unit.Unit>(grpc.serve(0, grpc.Protocol.Http3, make_echo_server));
+        test.assert(match (served) {
+            errors.Error.Io { kind, message: _, path: _ } => kind == errors.IoErrorKind.Unsupported,
+            _ => false,
+        });
     };
 );

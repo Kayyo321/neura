@@ -7,7 +7,6 @@ let.promote _ = import:Std.Core.Optional;
 let.promote _ = import:Std.Random.Random;
 let.promote _ = import:Std.Core.Result;
 let strings = import:Std.Text.Strings;
-let int32 = import:Std.Core.Int32;
 let ws = import:Std.Net.Realtime.Ws.WebSocket;
 
 /// @brief Bootstrapping WebSockets with the extended CONNECT method over HTTP/2 (RFC 8441) and HTTP/3
@@ -172,7 +171,8 @@ export let ExtendedConnect = module (
     .[NoDiscard, Since("0.3.1")]
     export let connect_http2 = func(secure: bool, authority: string, path: string, protocols: string[list],
         random: Random, options: ws.WebSocketOptions) -> Result<ws.WebSocket> {
-        last client = secure ? h2.connect_client(authority, new h2.H2Settings())? : open_cleartext(authority)?;
+        last client = secure ? h2.connect_client(authority, new h2.H2Settings())?
+            : h2.connect_cleartext(authority, duration.of_seconds(30), new h2.H2Settings())?;
         match (open_on(client, path, protocols, random, options, true)) {
             Result.Ok(socket) => {
                 return Result<ws.WebSocket>.Ok(socket);
@@ -182,34 +182,6 @@ export let ExtendedConnect = module (
                 return Result<ws.WebSocket>.Err(problem);
             },
         }
-    };
-
-    /// @brief An h2c connection to `authority`: `host`, `host:port` or `[ipv6]` with an optional `:port`.
-    let open_cleartext = func(authority: string) -> Result<h2.H2Client> {
-        let host = authority;
-        let port_text = "";
-        if (authority.byte_length > 0 && authority.byte_at(0) == '[') {
-            last close = strings.index_of(authority, "]");
-            if (close < 0) {
-                return fail<h2.H2Client>("an IPv6 authority without its closing bracket: " .. authority);
-            }
-            host = authority.slice(1, close);
-            last rest = authority.slice(close + 1, authority.byte_length);
-            if (rest.byte_length > 0) {
-                if (rest.byte_at(0) != ':') {
-                    return fail<h2.H2Client>("text after an IPv6 authority's bracket: " .. authority);
-                }
-                port_text = rest.slice(1, rest.byte_length);
-            }
-        } else {
-            last colon = strings.last_index_of(authority, ":");
-            if (colon >= 0) {
-                host = authority.slice(0, colon);
-                port_text = authority.slice(colon + 1, authority.byte_length);
-            }
-        }
-        last port = port_text.byte_length == 0 ? 80 : int32.parse(port_text)?;
-        return h2.connect_cleartext(host, port, duration.of_seconds(30), new h2.H2Settings());
     };
 
     /// @brief Opens a WebSocket on a new stream of `client` with extended CONNECT (RFC 8441 section 4). Fails with
