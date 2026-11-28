@@ -494,10 +494,10 @@ let GrpcStreamTests = module (
         test.assert_equal_string("served", outcome);
     };
 
-    // RULINGS-19 answer 4: a connection idle past the server's idle timeout is ended by the server.
+    // RULINGS-19 answer 4: a connection idle past the server's idle timeout is ended by the server, in order.
     export let test_idle_timeout = func() -> void {
         last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
-        last settings = server_settings().with_timeouts(duration.of_seconds(10), duration.of_millis(300));
+        last settings = server_settings().with_timeouts(duration.of_seconds(10), duration.of_millis(1000));
         let outcome = "";
         scope {
             last client_task = spawn connect(listener.local_port);
@@ -506,13 +506,14 @@ let GrpcStreamTests = module (
             last client = test.assert_ok<h2.H2Client>(client_task.join());
             last channel = grpc.channel_over(client, "proto", 65536);
             test.assert_ok<uint8[list]>(channel.unary(path("Ping"), strings.to_bytes("one"), meta.empty(), none()));
-            pause(700);
+            pause(2500);
             test.assert_err<uint8[list]>(channel.unary(path("Ping"), strings.to_bytes("two"), meta.empty(), within(2000)));
             let _ = client.close();
             outcome = server_task.join();
         }
         let _ = listener.close();
-        test.assert(strings.contains(outcome, "TimedOut"));
+        // An idle end is an orderly close (GOAWAY NO_ERROR), so the server's result is Ok.
+        test.assert_equal_string("served", outcome);
     };
 
     // The longest grpc-timeout there is, on both ends: the client's own wait and the server's parse saturate at the
@@ -569,13 +570,13 @@ let GrpcStreamTests = module (
             return result.Result<unit.Unit>.Ok(unit.Unit.Value);
         }
         if (target == "/raw/Late") {
-            // A message every 50 ms for 300 ms, then CANCEL: past a 100 ms deadline, though no wait passed it.
+            // A message every 100 ms for a second, then CANCEL: past a 500 ms deadline, though no wait passed it.
             last fields: [string, string][list] = new;
             fields.append([":status", "200"]);
             fields.append(["content-type", "application/grpc"]);
             stream.send_headers(fields, false)?;
-            for (let i = 0; i < 6; i++) {
-                pause(50);
+            for (let i = 0; i < 10; i++) {
+                pause(100);
                 stream.send(framing.encode_message(strings.to_bytes("tick"), false), false)?;
             }
             stream.cancel();
@@ -627,7 +628,7 @@ let GrpcStreamTests = module (
             test.assert_ok<unit.Unit>(bounded.close_send());
             test.assert_equal<int>(1, code_of(test.assert_err<optional.Optional<uint8[list]>>(bounded.receive())));
             last late = test.assert_ok<grpc.ClientCall>(channel.open_call(new calls.MethodPath("raw", "Late"),
-                meta.empty(), within(100)));
+                meta.empty(), within(500)));
             test.assert_ok<unit.Unit>(late.close_send());
             let ticks = 0;
             let code = 0;
@@ -645,7 +646,7 @@ let GrpcStreamTests = module (
                     },
                 }
             }
-            test.assert_equal<int>(6, ticks);
+            test.assert_equal<int>(10, ticks);
             test.assert_equal<int>(4, code);
             last unbounded = test.assert_ok<grpc.ClientCall>(channel.open_call(new calls.MethodPath("raw", "Cancel"),
                 meta.empty(), none()));

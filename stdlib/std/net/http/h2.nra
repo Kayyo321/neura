@@ -1371,7 +1371,7 @@ export let H2 = module (
         match (connection.start()) {
             Result.Ok(_) => {},
             Result.Err(problem) => {
-                return Result<bool>.Err(connection.end_after(problem));
+                return timed_out(problem) ? quiet_end(connection) : Result<bool>.Err(connection.end_after(problem));
             },
         }
         while (not connection.peer_settings_received) {
@@ -1394,10 +1394,25 @@ export let H2 = module (
         }
     };
 
-    /// @brief Reads one frame for a serving loop; a wait that failed (a read timeout) ends the connection too.
+    /// @brief Reads one frame for a serving loop. A read that timed out (the preface or idle timeout) ends the
+    /// connection as an orderly close, GOAWAY with NO_ERROR, and serving with `Ok`; any other failed wait ends it
+    /// with INTERNAL_ERROR and the error.
     let pump_or_end = func(connection: session.Session) -> Result<bool> => match (connection.pump()) {
         Result.Ok(more) => Result<bool>.Ok(more),
-        Result.Err(problem) => Result<bool>.Err(connection.end_after(problem)),
+        Result.Err(problem) => timed_out(problem) ? quiet_end(connection)
+            : Result<bool>.Err(connection.end_after(problem)),
+    };
+
+    /// @brief Whether `problem` is an Io TimedOut.
+    let timed_out = func(problem: error.Error) -> bool => match (problem) {
+        error.Error.Io { kind, message: _, path: _ } => kind == error.IoErrorKind.TimedOut,
+        _ => false,
+    };
+
+    /// @brief Closes a connection whose peer stayed silent: GOAWAY NO_ERROR, and serving ends with `Ok`.
+    let quiet_end = func(connection: session.Session) -> Result<bool> {
+        let _ = connection.close();
+        return Result<bool>.Ok(false);
     };
 
     /// @brief The oldest complete request not yet handled.
@@ -1625,7 +1640,7 @@ export let H2 = module (
     /// calls until it ends, not merely delays them (head-of-line blocking; release item 12 lifts it with the
     /// started-request `select` arm). The client's preface and first SETTINGS must arrive within
     /// `settings.preface_timeout` per read, and later reads wait at most `settings.idle_timeout`; a read that waits
-    /// longer ends the connection. When the handler returns, a response it did not
+    /// longer ends the connection with GOAWAY NO_ERROR, as an orderly close. When the handler returns, a response it did not
     /// end is reset with INTERNAL_ERROR, and a request it did not read to its end with NO_ERROR (RFC 9113 section
     /// 8.1). A handler `Err` resets the stream, unless the connection failed, which ends serving. A request whose
     /// header list is over the limit is answered with 431. Returns `Ok` when the client closes the connection, and
