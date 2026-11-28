@@ -35,13 +35,16 @@ let web = import:Std.Net.Rpc.GrpcWeb;
 /// streaming in which all requests are sent before responses are read.
 ///
 /// **Over HTTP/2 (0.3.1).** `connect` opens an `Std.Net.Http.H2` connection (TLS with ALPN h2, or h2c with prior
-/// knowledge) and returns a channel over `H2Transport`, which sends each call on a stream of its own: its
-/// headers and whole body, then the response's headers, body and trailers, a Trailers-Only answer carrying its
-/// status in the headers. `serve` and `serve_tls` accept connections and serve each in a task of its own, with a
-/// server that task builds from the given factory: servers are not shared between connections, so state that
-/// several connections use goes through a monitor or `Std.Concurrent` handles. A factory that captures a
-/// `GrpcServer`, or any other value that cannot cross a spawn, is rejected with E0602. Each connection's calls are
-/// served one at a time (`H2.serve_connection`). HTTP/3 returns a typed `Unsupported`.
+/// knowledge) and returns a channel over `H2Transport`, which sends each call on a stream of its own.
+/// `GrpcChannel.call` and the helpers send a call whole and read its whole response; `open_call` returns a
+/// `ClientCall` that sends and receives as it goes, in any order. `serve` and `serve_tls` accept connections and
+/// serve each in a task of its own, at most `ServeSettings.max_concurrent` at once, with a server that task builds
+/// from the given factory: servers are not shared between connections, so state that several connections use goes
+/// through a monitor or `Std.Concurrent` handles. A factory that captures a `GrpcServer`, or any other value that
+/// cannot cross a spawn, is rejected with E0602. Each connection's calls are served one at a time
+/// (`H2.serve_streams`), stream handlers with a live `ServerStream`. A call's `grpc-timeout` bounds each wait for
+/// the peer, on both ends. A client asks the scheduler for its task's deadline (`Cancellation.remaining`), so a
+/// program that makes calls is a task image. HTTP/3 returns a typed `Unsupported`.
 /// @see [Std.Net.Rpc.Grpc](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Rpc-Grpc)
 .Since("0.3.0")
 export let Grpc = module (
