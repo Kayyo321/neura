@@ -1758,7 +1758,9 @@ export let H2 = module (
     /// handler at most its initial window, which it gets no more of until its handler starts, so the waiting ones
     /// never fill the connection buffer. Handlers run one at a time, so a long stream starves the connection's other
     /// calls until it ends, not merely delays them (head-of-line blocking; release item 12 lifts it with the
-    /// started-request `select` arm). The client's preface and first SETTINGS must arrive within
+    /// started-request `select` arm). So a client that sends, from the task that holds a live call waiting for
+    /// it, a request body longer than the stream window stalls until a read timeout passes: the queued request
+    /// gets no window until the live call ends. The client's preface and first SETTINGS must arrive within
     /// `settings.preface_timeout` per read, and later reads wait at most `settings.idle_timeout`; a read that waits
     /// longer ends the connection with GOAWAY NO_ERROR, as an orderly close. When the handler returns, a response it did not
     /// end is reset with INTERNAL_ERROR, and a request it did not read to its end with NO_ERROR (RFC 9113 section
