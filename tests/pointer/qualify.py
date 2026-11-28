@@ -807,42 +807,104 @@ let pressure = func(rounds: int, size: int64) -> int {
         source = program("""
         let strong = make(1000);
         let cache: SoftPointer<Blob> = new(strong);
+        let spare: SoftPointer<Blob> = new(strong);
+        let weak = strong.downgrade();
+        let minor = make(10);
+        let little: SoftPointer<Blob> = new(minor);
+        minor.release();
         let small: SoftPointer<Blob> = new(make(10));
         let kept = make(20);
         let held: SoftPointer<Blob> = new(kept);
-        if (args[0] == "released") {
+        let again = make(30);
+        let revive: SoftPointer<Blob> = new(again);
+        again.release();
+        let claim = revive.fetch();
+        if (args[0] != "owned") {
             strong.release();
+        }
+        if (args[0] == "large") {
+            console.println("{}", pressure(1, (args.length as int64 - 1) * 100 - 500));
         }
         console.println("{} {}", pressure(20, 1000), cache.is_available());
-        console.println("{} {} {}", fetched(cache), fetched(small), fetched(held));
-        if (args[0] == "large") {
-            strong.release();
-            console.println("{}", pressure(1, 100000));
+        console.println("{} {}", weak.is_alive(), upgraded(weak));
+        spare.clear();
+        console.println("{} {} {}", fetched(cache), fetched(little), fetched(small));
+        kept.release();
+        match (claim) {
+            optional.Optional.Some(strong_claim) => {
+                strong_claim.release();
+            },
+            optional.Optional.None => {},
         }
+        console.println("{} {}", fetched(held), fetched(revive));
+""", self.SOFT_DECLARATIONS)
+        evicted = "20000 false\nfalse gone\nmiss miss hit 10\nhit 20 hit 30\n"
+        for flags in ((), ("--no-optimize",)):
+            with self.subTest(flags=flags):
+                self.build(source, *flags)
+                # The smallest heap in which the released run completes. The
+                # pressure evicts the soft-only targets: the large one, whose
+                # WeakPointer then reports it gone and whose other SoftPointer
+                # clears the expired group, and the small one whose last
+                # SharedPointer was released. It does not evict the target
+                # whose only SharedPointer is unreachable but unreleased, the
+                # target `kept` owns, or the one a fetched claim holds: both
+                # still hit once their claims end after the pressure.
+                limit = self.soft_limit(1000, 100000, lambda cells: self.run_tier0(
+                    cells, ("released",)).returncode == 0)
+                limits = ("--max-heap-cells", str(limit))
+                self.assert_counts_agree(self.run_modes(0, evicted, args=("released",), limits=limits))
+                # Strong owner claims take precedence: the same heap traps.
+                self.run_modes(137, "", "heap limit exceeded", ("owned",), limits=limits)
+                # With room, nothing is evicted.
+                self.run_modes(0, "20000 true\ntrue alive 1000\nhit 1000 hit 10 hit 10\nhit 20 hit 30\n",
+                               args=("owned",), limits=("--max-heap-cells", "100000"))
+                # Eviction runs, and still cannot make room for a request
+                # under the limit (one argument per 100 cells of it) that
+                # fits only without the live heap.
+                self.run_modes(137, "", "heap limit exceeded", ("large",) + ("x",) * (limit // 100), limits=limits)
+                # One cell less traps in every tier too.
+                self.run_modes(137, "", "heap limit exceeded", ("released",),
+                               limits=("--max-heap-cells", str(limit - 1)))
+
+    def test_soft_reads_around_an_evicting_allocation(self):
+        # A hot loop reads is_available() on both sides of an allocation.
+        # The live heap grows each round, so in the largest heap that still
+        # evicts, the evicting allocation comes late, after the loop has
+        # reached the faster tiers; every mode must see the change in the
+        # same round, and must not reuse the read from before it.
+        source = program("""
+        let strong = make(1000);
+        let cache: SoftPointer<Blob> = new(strong);
+        strong.release();
+        let kept: int64[list] = new;
+        let changed = -1;
+        for (let round: int = 0; round < 400; round++) {
+            let before = cache.is_available();
+            let block: int64[list] = new(0 .. 200);
+            kept.append(block.length as int64);
+            let after = cache.is_available();
+            if (before != after) {
+                changed = round;
+            }
+        }
+        console.println("{} {} {}", changed, kept.length, cache.is_available());
 """, self.SOFT_DECLARATIONS)
         for flags in ((), ("--no-optimize",)):
             with self.subTest(flags=flags):
                 self.build(source, *flags)
-                # The smallest heap in which the released run completes: the
-                # soft target is evicted under the pressure, while the target
-                # held by `kept` and the small group whose only SharedPointer
-                # is unreachable but unreleased are not.
-                limit = self.soft_limit(1000, 100000, lambda cells: self.run_tier0(
-                    cells, ("released",)).returncode == 0)
-                evicted = "20000 false\nmiss hit 10 hit 20\n"
-                self.assert_counts_agree(self.run_modes(0, evicted, args=("released",),
-                                                        limits=("--max-heap-cells", str(limit))))
-                # Strong owner claims take precedence: the same heap traps.
-                self.run_modes(137, "", "heap limit exceeded", ("kept",), limits=("--max-heap-cells", str(limit)))
-                # With room, nothing is evicted.
-                self.run_modes(0, "20000 true\nhit 1000 hit 10 hit 20\n", args=("kept",),
-                               limits=("--max-heap-cells", "100000"))
-                # Eviction that cannot free enough still traps.
-                self.run_modes(137, "20000 true\nhit 1000 hit 10 hit 20\n", "heap limit exceeded", ("large",),
-                               limits=("--max-heap-cells", "100000"))
-                # One cell less than the limit traps in every tier too.
-                self.run_modes(137, "", "heap limit exceeded", ("released",),
-                               limits=("--max-heap-cells", str(limit - 1)))
+                # The largest heap in which the run still evicts, found at
+                # tier 0: the larger the heap, the later the evicting round.
+                def evicts(cells):
+                    result = self.run_tier0(cells)
+                    return result.returncode != 0 or result.stdout.split()[-1] == "false"
+                limit = self.soft_limit(500, 100000, lambda cells: not evicts(cells)) - 1
+                runs = self.run_modes(0, None, limits=("--max-heap-cells", str(limit)))
+                seen = {result.stdout for result in runs.values()}
+                self.assertEqual(len(seen), 1, seen)
+                changed, length, available = seen.pop().split()
+                self.assertGreater(int(changed), 100)
+                self.assertEqual((length, available), ("400", "false"))
 
     def test_soft_pointer_results_may_differ_between_builds(self):
         # Neura0.3.1.md 2.7 and IrOptimization.md "Resources": an optimized
