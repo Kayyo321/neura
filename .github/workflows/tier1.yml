@@ -149,9 +149,16 @@ jobs:
           ctest --test-dir build --parallel "$(nproc)" --no-tests=error
           --output-on-failure --output-junit ctest-junit.xml
 
-      - name: Require every test to have run
+      # The registered tests must be exactly the checked-in inventory, and
+      # every one of them must have run and passed
+      # (docs/ContinuousIntegration.md, "Test inventories").
+      - name: Require every inventoried test to have run
         if: ${{ !cancelled() }}
-        run: python3 scripts/check-test-report.py build/ctest-junit.xml --minimum 327
+        run: python3 scripts/check-test-inventory.py ran tests/inventory/tier1-linux-x86_64.txt build/ctest-inventory.json build/ctest-junit.xml
+
+      - name: Require the registered tests to match the inventory
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-test-inventory.py registered tests/inventory/tier1-linux-x86_64.txt build/ctest-inventory.json
 
       - name: Upload the test report
         if: ${{ !cancelled() }}
@@ -211,13 +218,31 @@ jobs:
           fi
           grep -F "part of the Neura-sdk component" build/missing.txt
 
-  # Added provisionally: add these to tier1.needs after the first green
-  # Windows run. Interpreter-only Windows uses the same scale as macOS/arm64.
+  # Interpreter-only Windows uses the same scale as macOS/arm64. The suite
+  # is split into four jobs of one build each (docs/ContinuousIntegration.md,
+  # "Test inventories"): shards 1 and 2 share the entries by their measured
+  # Windows times, and shards 3 and 4 the crypto suites that had never run
+  # on Windows before 0.3.1, whose times are still estimates.
   build-and-test-windows:
-    name: Build and test (Windows x86-64)
+    name: Build and test (Windows x86-64, shard ${{ matrix.shard }} of 4)
     runs-on: windows-2022
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      INVENTORY: tests/inventory/tier1-windows-msvc.txt
+      WEIGHTS: tests/inventory/windows-weights.txt
+      DEDICATED: "^stdlib-crypto-(asymmetric|advanced|pqc)"
+      SHARD: ${{ matrix.shard }}
+      SHARDING: --shards 4 --dedicated-shards 2
+      # The crypto shards' entries only compute: they run as many at a time
+      # as the build uses processors, so none waits for a processor.
+      PARALLEL: ${{ matrix.shard >= 3 && '4' || '6' }}
     steps:
+      - name: Record when the job started
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - name: Keep LF line endings before checkout
         shell: pwsh
         run: git config --global core.autocrlf false
@@ -229,6 +254,7 @@ jobs:
       - name: Select the Windows build environment
         uses: ./.github/actions/windows
       - name: Run the repository checks on Windows
+        if: ${{ matrix.shard == 1 }}
         run: |
           python scripts/test-checks.py
           python scripts/check-workflows.py
@@ -329,21 +355,38 @@ jobs:
           python scripts/check-core-closure.py build-windows-msvc
           sh scripts/check-kernels.sh build-windows-msvc
           python scripts/check-windows-binaries.py build-windows-msvc
-      # Without the JIT these suites took about 400 of 494 test-minutes in an
-      # arm64 macOS run. Tier 2 and release.yml run the excluded lifetime
-      # fixtures and other slow entries on Windows, with the same crypto
-      # exceptions as x86-64 macOS. 315 is the historical minimum here.
+      # The shard's tests: a pure function of the inventory and the weights,
+      # so the four shards run every inventoried entry once between them
+      # (CTest adds the fixture setups, such as stdlib-install, to each).
+      - name: Select this shard's tests
+        id: select
+        run: |
+          # SHARDING holds no shell pattern characters, so it splits into words.
+          selection=$(python scripts/check-test-inventory.py select "$INVENTORY" $SHARDING --shard "$SHARD" --weights "$WEIGHTS" --dedicated "$DEDICATED")
+          echo "regex=$selection" >> "$GITHUB_OUTPUT"
+      # CTest stops every test still running 340 minutes after the job
+      # started (--stop-time takes the local time of day), so the report is
+      # written, checked and uploaded before the job's 360-minute limit.
       - name: Test
-        run: >
-          ctest --test-dir build-windows-msvc --parallel 6 --no-tests=error
-          --output-on-failure --output-junit ctest-junit.xml
-          -E "^(stdlib-crypto-(asymmetric|advanced|pqc)(-.*)?|stdlib-crypto-token|stdlib-crypto-enclave|stdlib-crypto-pki|stdlib-character(-.*)?|backend-reference-.*|lifetime-programs-.*)$"
-      - name: Require every selected test to have run
+        env:
+          SELECTION: ${{ steps.select.outputs.regex }}
+        run: |
+          stop=$(date -d "@$((JOB_START + 340 * 60))" +%H:%M:%S)
+          ctest --test-dir build-windows-msvc --parallel "$PARALLEL" --no-tests=error \
+            --output-on-failure --output-junit ctest-junit.xml -R "$SELECTION" --stop-time "$stop"
+      - name: Require every test of this shard to have run
         if: ${{ !cancelled() }}
-        run: python scripts/check-test-report.py build-windows-msvc/ctest-junit.xml --minimum 315
+        run: >
+          python scripts/check-test-inventory.py ran "$INVENTORY" build-windows-msvc/ctest-inventory.json
+          build-windows-msvc/ctest-junit.xml $SHARDING --shard "$SHARD" --weights "$WEIGHTS" --dedicated "$DEDICATED"
+      - name: Require the registered tests to match the inventory
+        if: ${{ !cancelled() }}
+        run: python scripts/check-test-inventory.py registered "$INVENTORY" build-windows-msvc/ctest-inventory.json
       - name: Build an image for the runtime-only job
+        if: ${{ matrix.shard == 1 }}
         run: build-windows-msvc/neura.exe build examples/hello-world/hello-world.nra -o hello-windows.nvr
       - name: Upload the runtime-only input
+        if: ${{ matrix.shard == 1 }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-runtime-input
@@ -353,7 +396,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tier1-windows
+          name: tier1-windows-shard-${{ matrix.shard }}
           path: |
             build-windows-msvc/build.log
             build-windows-msvc/ctest-inventory.json
