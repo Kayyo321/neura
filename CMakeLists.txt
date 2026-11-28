@@ -1621,6 +1621,12 @@ if(BUILD_TESTING AND NEURA_SDK)
             set_tests_properties(stdlib-net-http-h2-interop PROPERTIES TIMEOUT 300)
         endif()
     endif()
+    # grpc-go 1.84's interop cases against Std.Net.Rpc, both directions (tests/interop/grpc-go). The Go peers are
+    # built from the module cache only, with GOPROXY=off; without Go or the modules it reports SKIP. CI has no Go.
+    add_test(NAME stdlib-net-rpc-grpc-go-interop COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/interop/grpc-go/run.py" --neura "$<TARGET_FILE:neura>"
+        --work "${CMAKE_CURRENT_BINARY_DIR}/grpc-go-interop")
+    set_tests_properties(stdlib-net-rpc-grpc-go-interop PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
     foreach(suite IN ITEMS formatter_tests lsp_format_regressions test_protocol lsp_protocol lsp_editor_regressions lsp_parameters lsp_hooks lsp_scaling laws refactor_protocol debug_protocol coverage release_gate image_inspection)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/${suite}.py")
             add_test(NAME tooling-${suite} COMMAND "${Python3_EXECUTABLE}"
