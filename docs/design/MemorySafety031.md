@@ -424,7 +424,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
    - *Location:* `tier3_set_element` (`tier3_steps.inc:434-445`, R) calls `heap_.set_element(heap_.find(handle), …)` with no null or index check; `set_element` stores at `data + index*width` (`heap.hpp:252-261`, R).
    - *Owner:* mine.
    - *Fix:* check `find` and `index < length` in the helper, which is the rare path of a widening store, and give `Widen` a guard operand checked by V10. Test: a verifier negative case, and a backend case that calls the helper out of range.
-   - *Status:* **closed**. The helper checks the handle, the kind and the index (`bdba5a4e`); the builder makes Widen name its bounds check and V10 checks it (`b9ae3e76`). Test: `backend-tier3` `a_value_wider_than_a_narrow_collection_widens_it_and_the_widened_storage_is_read_inline` now also mutates the Widen. The helper's own check has no test of its own, because no well-formed IR reaches it and the helper is a private member of the executor.
+   - *Status:* **closed**. The helper checks the handle, the kind and the index (`bdba5a4e`); the builder makes Widen name its bounds check and V10 checks it (`b9ae3e76`). Test: `backend-tier3` `a_value_wider_than_a_narrow_collection_widens_it_and_the_widened_storage_is_read_inline` now also mutates the Widen. The helper's own check is **untested**: no well-formed IR reaches it, and the helper is a private static member of the executor in `machine.cpp`. A test translation unit cannot call it without a hook in product code, which RULINGS-02 rules out, so V10's coverage of the widening store stands in for it.
 4. **No rule ties field, length or data loads to a lookup.**
    - *Kind:* missing check.
    - *Location:* `LoadField`, `LoadLength`, `LoadData`, `LoadStorage`, `LoadTag` and `CheckInit` rest on builder order (`tier3_build.cpp:963-972`, S).
@@ -474,6 +474,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* `RetainCellStorage` is restricted to the trusted pointer implementation only in NeuraIR (`verifier.cpp:1446-1448`, R). The loader accepts it in any function of a 1.11 image (`loader.cpp:1455-1460`, R). It is memory-safe through the alias groups (@2d54fe4b). There is no test for a `FreeObject` on a storage handle (`machine.cpp:4295-4298`) or for a retain of a scheduler object.
     - *Owner:* mine (`tests/backend/`).
     - *Fix:* two backend tests on assembled images.
+    - *Status:* **closed** (phase 2, item 3). `tests/backend/runtime-checks/free-a-retained-storage-handle.nvra` and `retain-a-channel.nvra`, run by `backend-vm` `hand_built_images_are_refused_where_the_loader_or_the_runtime_checks_them`.
 11. **A `.nir` file can vouch for its own library identity.**
     - *Kind:* missing check.
     - *Location:* `neura build x.nir` trusts `library_path` from the file, which unlocks the trusted pointer, host binding and kernel binding gates (section 2.7). The effects are still bounded by the NVR loader and the run-time checks, so this is about "authorized" and "safe", not bounds. A `.nir` file can bind `neura.ffi.*` directly, but the native capability still gates it at run time.
@@ -495,16 +496,23 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
       An allocation failure stops the process instead of trapping (section 2.2).
     - *Owner:* mine.
     - *Fix:* backend tests with small `RunLimits`, and the existing `AllocationFault` hook (`tests/backend/allocation_fault.cpp`) on heap growth. Whether `bad_alloc` should become a trap is the lead's call, since it touches the trap contract.
+    - *Status:* **closed for the checks**, open for allocation failure (RULINGS-01 answer 4, phase 2 item 5).
+      - `backend-heap` `size_arithmetic_refuses_what_would_wrap` pins `allocation_bytes`, `add_elements` and `grow_capacity`. The element limit is the C++ library's vector limit, which can exceed what eight-byte elements address; such a size is refused by `allocation_bytes`, a fail-stop.
+      - The runtime-check corpus pins the `max_elements` traps (`repeat-past-the-element-limit`, `repeat-the-largest-count`, `repeat-aggregates-past-the-word-limit`), the `int32` text limit (`concat-past-the-text-limit`) and a one-word removal past the end (`remove-past-the-end`).
+      - The bulk append clamps are still untested.
 14. **About 30 loader rejection paths have no test.**
     - *Kind:* missing test.
     - *Location:* `loader.cpp:195-197`, `279-303`, `570-591` (the 1.11 pairs), `771`, `782`, `814`, `898`, `997`, `1027`, `1097`, `1145`, `1194-1207`, `1259`, `1353-1358`, `1458`, `1592-1615`, `1669-1675`, `1695-1697`, `1720-1722`, `2235` and `2307` (S).
     - *Owner:* mine (`tests/backend/format_tests.cpp`).
     - *Fix:* one assembled image per path, and the corpus of the phase 2 fuzzer.
+    - *Status:* **mostly closed.** 16 `expect-load` files in `tests/backend/runtime-checks/` pin these rejections: call result words past the frame; `take`, `guard-enter` and `join` result slots; select arm kind and flags; a scheduler target; the retain slot type; the UTF-8 result layout's index and shape; the class layout; two TRNS retained-Cell checks; and three constant payload checks. `backend-format` `a_value_descriptor_of_an_unknown_kind_is_rejected` pins the decoder's value-kind check.
+      - Still untested: the FUNC result type and result word type checks, which the production writer refuses to encode, so a test needs hand-made bytes; the too-many-wires check (2^32 wires); the KERN binding problem; and the hook-enter shapes. The phase 2 fuzzer is their next coverage.
 15. **The completion-conversion rejections have no tests.**
     - *Kind:* missing test.
     - *Location:* a bool above 1, invalid UTF-8, a mismatch between the bytes and elements representations, and nesting beyond 128 (`machine.cpp:3918-3977`, S). A forged trace can reach each of them.
     - *Owner:* mine.
     - *Fix:* `backend-vm` cases, plus forged-trace cases in `backend-host`.
+    - *Status:* **closed.** `backend-vm` `host_completions_are_checked_before_they_become_values` covers a Boolean above 1, invalid UTF-8 (a bad byte and a truncated sequence), each representation mismatch, and nesting at 128 (accepted) and at 129 (rejected), each beside a valid completion of the same shape. The forged-trace route is gap 16.
 16. **A replay completion is not checked against its request.**
     - *Kind:* argued only.
     - *Location:* `trace.cpp:101-131` (S). It is memory-safe by section 2.6.
@@ -515,6 +523,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* "a value that enters or leaves a parallel item is not transferable" (`machine.cpp:2620-2622,2640`) and "a parallel item issued a host request" (`2733`). Both can be reached only by a hand-built image.
     - *Owner:* mine.
     - *Fix:* assembled-image backend tests.
+    - *Status:* **closed.** `parallel-item-issues-a-host-request`, `parallel-item-returns-an-unmarked-layout` and `parallel-results-into-another-element-type` in the runtime-check corpus, with one and two workers.
 18. **No test collects while a host request is pending.**
     - *Kind:* missing test.
     - *Location:* the argument is in section 2.5.
@@ -577,6 +586,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* section 2.8. The test grep found no case for Take's stash check, the channel lookup and element type, the select send arm, GuardEnter's slot type or the parallel-finish type. Join is pinned. A hand-built image can reach each of them.
     - *Owner:* mine.
     - *Fix:* assembled-image cases in `backend-concurrency`.
+    - *Status:* **closed.** `take-without-receive`, `send-to-an-object-that-is-no-channel`, `send-of-another-element-type`, `select-sends-another-element-type`, `guard-entered-into-another-type` and `parallel-results-into-another-element-type` in the runtime-check corpus.
 
 30. **A borrow escapes through an enum payload in a class field.**
     - *Kind:* missing compile-time rejection; memory-safe at run time.
