@@ -573,4 +573,16 @@ foreach(quantum IN ITEMS 1 1024)
     endif()
 endforeach()
 
+# A program that never spawns sees a scope deadline in a busy select: its
+# loop polls because the program uses tasks, and a poll ends the turn while
+# the deadline is armed. Without polls the step limit would end the run.
+foreach(quantum IN ITEMS 1 1024)
+    must("busy-select" build "${SOURCE_DIR}/tests/concurrency/busy-select.nra" -o busy-select.nvr)
+    neura(select run --max-steps 2000000000 --task-quantum ${quantum} busy-select.nvr)
+    if(NOT select_status STREQUAL "0" OR NOT select_stdout STREQUAL "deadline seen after spinning: true\n" OR
+       NOT select_stderr STREQUAL "")
+        message(FATAL_ERROR "busy-select, quantum ${quantum}: status ${select_status}\n${select_stdout}\n${select_stderr}")
+    endif()
+endforeach()
+
 message(STATUS "concurrency programs: ${fixture_count} fixtures, ${compared} quantum comparisons")

@@ -79,8 +79,11 @@ bool uses_tasks(const IrProgram& program) {
 void insert_polls(IrProgram& program) {
     // The flag is a function of the whole program: a module compiled alone
     // carries none, and gains them when it is linked into a program that
-    // spawns (Concurrency.md section 10.2).
-    const bool concurrent = has_spawn(program);
+    // uses tasks (Concurrency.md section 10.2). A program that never spawns
+    // still needs them when it uses a scheduler operation: a poll is where a
+    // lone task that computes lets the driver deliver a completion or a
+    // deadline it is waiting for.
+    const bool concurrent = uses_tasks(program);
     for (auto& body : program.bodies) {
         each_node(body.instructions, [&](IrNode& node) { node.poll = concurrent && polled(node.op); });
     }
