@@ -43,8 +43,9 @@ let web = import:Std.Net.Rpc.GrpcWeb;
 /// through a monitor or `Std.Concurrent` handles. A factory that captures a `GrpcServer`, or any other value that
 /// cannot cross a spawn, is rejected with E0602. Each connection's calls are served one at a time
 /// (`H2.serve_streams`), stream handlers with a live `ServerStream`. A call's `grpc-timeout` bounds each wait for
-/// the peer, on both ends. A client asks the scheduler for its task's deadline (`Cancellation.remaining`), so a
-/// program that makes calls is a task image. HTTP/3 returns a typed `Unsupported`.
+/// the peer, on both ends. A client asks the scheduler for its task's deadline (`Cancellation.remaining`). A
+/// program that imports this module cannot also use native bindings (E0604, at the spawn in `serve_on`). HTTP/3
+/// returns a typed `Unsupported`.
 /// @see [Std.Net.Rpc.Grpc](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Rpc-Grpc)
 .Since("0.3.0")
 export let Grpc = module (
