@@ -14,6 +14,7 @@ let optional = import:Std.Core.Optional;
 let.promote _ = import:Std.Core.Result;
 let semaphores = import:Std.Concurrent.Semaphore;
 let.promote _ = import:Std.Net.Service;
+let timers = import:Std.Concurrent.Timer;
 let statuses = import:Std.Net.Rpc.Status;
 let socket_addr = import:Std.Net.Core.SocketAddr;
 let strings = import:Std.Text.Strings;
@@ -1482,8 +1483,10 @@ export let Grpc = module (
                     },
                     Result.Err(problem) => {
                         permits.release();
-                        outcome = Result<Unit>.Err(problem);
-                        break;
+                        if (not wait_to_retry(problem)) {
+                            outcome = Result<Unit>.Err(problem);
+                            break;
+                        }
                     },
                 }
             }
@@ -1524,13 +1527,49 @@ export let Grpc = module (
                     },
                     Result.Err(problem) => {
                         permits.release();
-                        outcome = Result<Unit>.Err(problem);
-                        break;
+                        if (not wait_to_retry(problem)) {
+                            outcome = Result<Unit>.Err(problem);
+                            break;
+                        }
                     },
                 }
             }
         }
         return outcome;
+    };
+
+    /// @brief After an accept that failed, waits before the next when the failure can pass, and says so: the
+    /// listener's limit of unadopted connections (10 ms, for a connection's task to adopt its connection), and the
+    /// transient errors ConnectionReset, ConnectionRefused, Interrupted, TimedOut and Other, which covers running out
+    /// of descriptors (100 ms). Any other failure ends serving: a closed listener, a cancelled wait, a denied
+    /// capability, invalid input, Unsupported. So does any failure when the clock cannot be read to wait.
+    let wait_to_retry = func(problem: errors.Error) -> bool {
+        let pause = 0;
+        match (problem) {
+            errors.Error.Custom(detail) => {
+                if (detail.code() == accepted.LimitCode) {
+                    pause = 10;
+                }
+            },
+            errors.Error.Io { kind, message: _, path: _ } => {
+                if (kind == errors.IoErrorKind.ConnectionReset || kind == errors.IoErrorKind.ConnectionRefused
+                    || kind == errors.IoErrorKind.Interrupted || kind == errors.IoErrorKind.TimedOut
+                    || kind == errors.IoErrorKind.Other) {
+                    pause = 100;
+                }
+            },
+            _ => {},
+        }
+        if (pause == 0) {
+            return false;
+        }
+        return match (timers.after(of_millis(pause as int64))) {
+            Result.Ok(timer) => match (timer.wait()) {
+                timers.TimerOutcome.Fired => true,
+                timers.TimerOutcome.Cancelled => false,
+            },
+            Result.Err(_) => false,
+        };
     };
 
     /// @brief Takes a connection permit; false when the wait was cancelled.

@@ -294,6 +294,39 @@ let GrpcH2Tests = module (
         test.assert_equal_string("NEXT;closed", outcome);
     };
 
+    // RULINGS-19 item 4: the unadopted limit is a wait, not the server's end. With one unadopted connection
+    // allowed, the second accept comes before the first connection's task has adopted it.
+    let call_once = func(port: int) -> string {
+        match (grpc.connect("127.0.0.1:" + port.to_string(), grpc.Protocol.Http2, false, "proto")) {
+            result.Result.Ok(channel) => {
+                last reply = channel.unary(echo_path(), strings.to_bytes("once"), meta.empty(), no_timeout());
+                let _ = channel.close();
+                return match (reply) {
+                    result.Result.Ok(bytes) => strings.from_bytes_lossy(bytes),
+                    result.Result.Err(problem) => "error " + problem.to_string(),
+                };
+            },
+            result.Result.Err(problem) => {
+                return "connect failed " + problem.to_string();
+            },
+        }
+    };
+
+    export let test_unadopted_limit_is_retried = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        listener.max_unadopted = 1;
+        let outcome = "";
+        scope {
+            last one = spawn call_once(listener.local_port);
+            last two = spawn call_once(listener.local_port);
+            last three = spawn call_once(listener.local_port);
+            test.assert_ok<unit.Unit>(grpc.serve_on(listener, make_echo_server, new grpc.ServeSettings(), 3));
+            outcome = one.join() + ";" + two.join() + ";" + three.join();
+        }
+        let _ = listener.close();
+        test.assert_equal_string("ONCE;ONCE;ONCE", outcome);
+    };
+
     export let test_http3_is_unsupported = func() -> void {
         last connected = test.assert_err<grpc.GrpcChannel>(grpc.connect("127.0.0.1:1", grpc.Protocol.Http3, true, "proto"));
         test.assert(match (connected) {
