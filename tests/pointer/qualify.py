@@ -379,8 +379,10 @@ let use = func {
         kinds = self.SHAREABLE + ("UniquePointer<Mutable>",)
         for kind in kinds:
             # SharedPointer and WeakPointer have constructors since M2,
-            # AtomicPointer and LockedPointer since M3, and SoftPointer since M4.
-            if not kind.startswith(("SharedPointer", "WeakPointer", "AtomicPointer", "LockedPointer", "SoftPointer")):
+            # AtomicPointer and LockedPointer since M3, SoftPointer since M4,
+            # and UniquePointer since M5: every kind has one now.
+            if not kind.startswith(("SharedPointer", "WeakPointer", "AtomicPointer", "LockedPointer", "SoftPointer",
+                                    "UniquePointer")):
                 with self.subTest(constructor=kind):
                     self.reject(self.KINDS_HEADER + f"""
 let use = func {{
@@ -1051,6 +1053,102 @@ let use = func(cache: SoftPointer<Box>) -> bool {
         result = self.command("run", "--runtime=off", "--gpu=off", self.path / "older.nvr")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("the image uses NVR 1.13 features but declares 1.12", result.stderr)
+
+    UNIQUE_DECLARATIONS = """
+let Point = class (
+    export let x: int64 = 0;
+    export let y: int64 = 0;
+
+    export let init = func(px: int64, py: int64) {
+        x = px;
+        y = py;
+    };
+);
+
+let Shape = interface (
+    let area = func -> int64;
+);
+
+let Square = class implements Shape (
+    export let side: int64 = 0;
+
+    export let init = func(value: int64) {
+        side = value;
+    };
+
+    export let area = func -> int64 => side * side;
+);
+
+let Holder = class (
+    export let owner: UniquePointer<Point>;
+
+    export let init = func(first: UniquePointer<Point>) {
+        owner = first;
+    };
+);
+
+let held = func(x: int64) -> Holder => new Holder(new UniquePointer<Point>(new Point(x, x)));
+
+let x_of = func(owner: UniquePointer<Point>) -> int64 => owner.with_read<int64>(func(point: Point) -> int64 => point.x);
+
+// Takes the owner it is given and returns it.
+let shift = func(owner: UniquePointer<Point>, by: int64) -> UniquePointer<Point> {
+    owner.with_mut(func(point: Point) {
+        point.x = point.x + by;
+    });
+    return owner;
+};
+"""
+
+    def test_unique_pointer_moves_its_owner(self):
+        source = program("""
+        let owner: UniquePointer<Point> = new(new Point(1, 2));
+        owner.with_mut(func(point: Point) {
+            point.x = 10;
+        });
+        let transferred = owner.move();
+        console.println("{}", x_of(shift(transferred.move(), 5)));
+        let current = shift(new UniquePointer<Point>(new Point(3, 4)), 1);
+        for (let i: int = 0; i < 3; i++) {
+            current = shift(current, 1);
+        }
+        let shape: UniquePointer<Shape> = new(new Square(3));
+        console.println("{} {} {}", x_of(current), shape.with_read<int64>(func(s: Shape) -> int64 => s.area()),
+                        shape.to_string());
+        let holder = held(7);
+        let taken = holder.owner.move();
+        console.println("{}", x_of(taken));
+        if (args.length != 0) {
+            if (args[0] == "moved") {
+                console.println("{}", x_of(holder.owner.move()));
+            } else if (args[0] == "nested") {
+                let again = held(1);
+                again.owner.with_mut(func(point: Point) {
+                    console.println("{}", again.owner.with_read<int64>(func(inner: Point) -> int64 => inner.y));
+                });
+            } else {
+                let again = held(1);
+                again.owner.with_read<int64>(func(point: Point) -> int64 {
+                    let _ = again.owner.move();
+                    return 0;
+                });
+            }
+        }
+""", self.UNIQUE_DECLARATIONS)
+        expected = "15\n7 9 UniquePointer\n7\n"
+        for flags in ((), ("--no-optimize",)):
+            with self.subTest(flags=flags):
+                self.build(source, *flags)
+                self.assert_counts_agree(self.run_modes(0, expected))
+                # Uses the compiler cannot follow, through fields, are checked
+                # by the owner when they run.
+                self.run_modes(134, expected, "invalid state: moved UniquePointer", ("moved",))
+                self.run_modes(134, expected, "invalid state: UniquePointer already borrowed", ("nested",))
+                self.run_modes(134, expected, "invalid state: UniquePointer already borrowed", ("taken",))
+
+    def test_unique_pointer_specification_example(self):
+        self.build(pathlib.Path(__file__).with_name("spec-unique.nra").read_text(encoding="utf-8"))
+        self.run_modes(0, "10\n")
 
     def test_const_pointer_stays_in_its_task(self):
         # A Pointer to the same storage can still change it, so a read view is

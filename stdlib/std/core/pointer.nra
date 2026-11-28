@@ -160,13 +160,87 @@ export let Pointer = module (
         export let is_empty = func -> bool => len() == 0;
     );
 
-    /// @brief Exclusive ownership of a class instance (Neura0.3.1.md section 2.4). Declared with its target and
-    /// task-transfer rules; it has no public constructor until its operations land.
+    // Whether a unique owner still holds its target: Moved once `move` gave the target to a new owner.
+    let Ownership = enum<T> (
+        Held(T),
+        Moved,
+    );
+
+    /// @brief Exclusive ownership of a class instance (Neura0.3.1.md section 2.4). The compiler checks that each
+    /// owner is used once it has moved (E0460) and that no owner is copied out of a place it cannot follow (E0461).
+    /// A use the compiler cannot see, through a field, is checked when it runs: an operation on a moved owner traps
+    /// with `invalid state: moved UniquePointer`, and one that conflicts with an active borrow traps with
+    /// `invalid state: UniquePointer already borrowed`.
     .[Final, NotThreadSafe, Since("0.3.1")]
     export let UniquePointer = class<T>:ManagedPointer (
-        let init = func {
+        let held: Ownership<T>;
+        // 0 with no borrow, the number of with_read calls running, or -1 while a with_mut runs.
+        let borrows: int64 = 0;
+
+        /// @brief Takes exclusive ownership of `target`, which nothing else may refer to: a new object, or a local
+        /// that holds one and is used only here (E0465).
+        export let init = func(target: T) {
             super.init();
+            held = Ownership<T>.Held(retain_object_storage(target));
+        } or func(taken: T, claim: Claim) {
+            super.init();
+            held = Ownership<T>.Held(taken);
         };
+
+        /// @brief Gives the target to a new owner, which it returns. This owner is moved: any use of it afterwards
+        /// is E0460, or traps when the compiler cannot see it.
+        export let move = func -> UniquePointer<T> {
+            match (held) {
+                Ownership.Held(target) => {
+                    if (borrows != 0) {
+                        trap_with_message("invalid state: UniquePointer already borrowed");
+                    }
+                    held = Ownership<T>.Moved;
+                    return new UniquePointer<T>(target, Claim.Counted);
+                },
+                Ownership.Moved => {},
+            }
+            trap_with_message("invalid state: moved UniquePointer");
+        };
+
+        /// @brief Runs `body` with the target and returns its result. Other with_read calls of the same owner may
+        /// run inside it; a with_mut or a move inside it traps.
+        export let with_read = func<U>(body: func(T) -> U) -> U {
+            match (held) {
+                Ownership.Held(target) => {
+                    if (borrows < 0) {
+                        trap_with_message("invalid state: UniquePointer already borrowed");
+                    }
+                    borrows = borrows + 1;
+                    last result = body(target);
+                    borrows = borrows - 1;
+                    return result;
+                },
+                Ownership.Moved => {},
+            }
+            trap_with_message("invalid state: moved UniquePointer");
+        };
+
+        /// @brief Runs `body` with the target, which it alone may reach while it runs: any other operation of the
+        /// same owner inside it traps. A body that needs a result writes it into the target.
+        export let with_mut = func(body: func(T) -> void) {
+            match (held) {
+                Ownership.Held(target) => {
+                    if (borrows != 0) {
+                        trap_with_message("invalid state: UniquePointer already borrowed");
+                    }
+                    borrows = -1;
+                    body(target);
+                    borrows = 0;
+                    return;
+                },
+                Ownership.Moved => {},
+            }
+            trap_with_message("invalid state: moved UniquePointer");
+        };
+
+        /// @brief Names the pointer; the target is not shown.
+        export let.override to_string = func -> string => "UniquePointer";
     );
 
     // Whether a shared target is still held. Owned: an owner claim holds it. Kept: no owner claim remains, and the

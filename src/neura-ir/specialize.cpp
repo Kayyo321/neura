@@ -1144,9 +1144,10 @@ void guard_managed_pointers_in_native_packing(IrProgram& program) {
 
 namespace {
 
-// E0465 (docs/lang/Neura0.3.1.md, SharedPointer): a SharedPointer takes
-// ownership of a value that nothing else refers to, so that its group alone
-// decides when the target expires and no other handle can destroy it. The
+// E0465 (docs/lang/Neura0.3.1.md, SharedPointer and UniquePointer): a
+// SharedPointer or a UniquePointer takes ownership of a value that nothing
+// else refers to, so that its owners alone decide what reaches the target
+// and no other handle can destroy it. The
 // value is fresh when it is a new object whose constructor does not keep its
 // receiver, an array or list literal, or a local whose only definition is
 // such a value and whose only use is this argument. Only the root object is
@@ -1173,10 +1174,12 @@ private:
     }
 
     void visit(const IrNode& node, const IrBody& body) {
-        if (node.op == IrOp::Allocate && pointer_class(program_, node.type.symbol) == PointerKind::Shared &&
+        if (node.op == IrOp::Allocate &&
+            (pointer_class(program_, node.type.symbol) == PointerKind::Shared ||
+             pointer_class(program_, node.type.symbol) == PointerKind::Unique) &&
             node.symbol < program_.symbols.size() && program_.symbols[node.symbol].parameters.size() == 1 &&
             node.operands.size() == 1)
-            require_fresh(node.operands.front(), body);
+            require_fresh(node.operands.front(), body, pointer_class(program_, node.type.symbol));
         for (const auto* region : {&node.operands, &node.body, &node.alternative})
             for (const auto& child : *region) visit(child, body);
     }
@@ -1224,7 +1227,7 @@ private:
             for (const auto& child : *region) count(child, local, definitions, loads, initializer);
     }
 
-    void require_fresh(const IrNode& argument, const IrBody& body) {
+    void require_fresh(const IrNode& argument, const IrBody& body, PointerKind kind) {
         std::string why;
         bool fresh = fresh_value(argument, why);
         if (!fresh && argument.op == IrOp::Load && argument.symbol < program_.symbols.size() &&
@@ -1240,11 +1243,15 @@ private:
                                       "' is not defined once by a new object or a literal";
         }
         if (fresh) return;
-        auto error = Diagnostic(argument.span, "a SharedPointer takes ownership of a value that nothing else refers to")
+        auto error = Diagnostic(argument.span, "a " + std::string(pointer_kind_name(kind)) +
+                                                   " takes ownership of a value that nothing else refers to")
             .with_code("E0465").label("this value may be referred to elsewhere");
         if (!why.empty()) error.note(why);
-        error.help("construct it in place, as in new(new Node(1)), or pass an array or list literal, or a local "
-                   "that holds one and is used only here");
+        error.help(kind == PointerKind::Unique
+                       ? "construct it in place, as in new(new Node(1)), or pass a local that holds a new object and "
+                         "is used only here"
+                       : "construct it in place, as in new(new Node(1)), or pass an array or list literal, or a local "
+                         "that holds one and is used only here");
         throw error;
     }
 
