@@ -41,7 +41,8 @@ def check_rejection(neura):
     result = subprocess.run([neura, "check", str(source)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             timeout=120, **PIPED_TEXT)
     expected = ["error[E0602]: a value of type func(Call) -> Result<uint8[list]> is not transferable",
-                f"--> {source}:15:16", "captures a value of type Context here"]
+                # Diagnostics name files with forward slashes on every system.
+                f"--> {source.as_posix()}:15:16", "captures a value of type Context here"]
     missing = [text for text in expected if text not in result.stdout]
     if result.returncode == 0 or missing:
         print(result.stdout, end="")
@@ -53,8 +54,14 @@ def check_rejection(neura):
 
 def run_bridge(child, node):
     env = {**os.environ, "NEURA_DESKTOP_TEST_CHILD": str(child)}
-    result = subprocess.run([node_executable(node), "--test", "--test-timeout=60000", str(HERE / "bridge_test.js")],
-                            env=env, timeout=600, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **PIPED_TEXT)
+    # Node applies --test-timeout to the whole file as well as to each test, so
+    # it scales like CTest's own limits (NEURA_TEST_TIMEOUT_SCALE): the
+    # interpreter-only Windows run of the file took longer than 60 s.
+    scale = max(1, int(os.environ.get("NEURA_TEST_TIMEOUT_SCALE", "1") or "1"))
+    result = subprocess.run([node_executable(node), "--test", f"--test-timeout={60000 * scale}",
+                             str(HERE / "bridge_test.js")],
+                            env=env, timeout=600 * scale, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            **PIPED_TEXT)
     print(result.stdout, end="")
     return result.returncode
 
@@ -131,11 +138,15 @@ def run_killed(command, env, scratch):
 
 def dismiss_error_dialog(text):
     if WINDOWS:
-        from windows_desktop import close_window, visible_window
+        from windows_desktop import dismiss_dialog, visible_window
         owner = re.search(r"^DIALOG_PID=(\d+)\n", text, re.MULTILINE)
-        if owner and (found := visible_window(int(owner[1]), "Neura desktop application ended", "#32770")):
+        # Electron's error box on Windows is a task dialog titled "Error" with the host's title as its
+        # heading, like GTK's; the host's own title is accepted too.
+        found = owner and next((window for title in ("Error", "Neura desktop application ended")
+                                if (window := visible_window(int(owner[1]), title, "#32770"))), None)
+        if found:
             print(f"app-trap-dialog: the native error window {found} belongs to host {owner[1]}")
-            close_window(found)
+            dismiss_dialog(found)
             return found
         return None
 
@@ -175,6 +186,12 @@ def run_trap_dialog(command, env, scratch):
                     pass
                 break
             time.sleep(0.1)
+        if found is None and WINDOWS and process.poll() is None:
+            # While the host still runs: what it shows instead, so one run settles the dialog's title and class.
+            from windows_desktop import windows_of
+            owner = re.search(r"^DIALOG_PID=(\d+)\n", read_log(log), re.MULTILINE)
+            print(f"app-trap-dialog: visible windows (class, title) of host {owner[1] if owner else '?'}: "
+                  f"{windows_of(int(owner[1])) if owner else 'no DIALOG_PID line'}")
     text = read_log(log)
     verified = found is not None and "Verified desktop app-trap-dialog\n" in text and process.returncode == 1
     if not verified:

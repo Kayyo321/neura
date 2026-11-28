@@ -161,7 +161,39 @@ def visible_window(pid, title, class_name=None):
     return next(iter(windows), None)
 
 
+def windows_of(pid):
+    """(class, title) of each visible top-level window of `pid`, for a report when one is not found."""
+    found = []
+
+    @window_callback
+    def visit(window, _):
+        owner = wintypes.DWORD()
+        user.GetWindowThreadProcessId(window, ctypes.byref(owner))
+        if owner.value == pid and user.IsWindowVisible(window):
+            name = ctypes.create_unicode_buffer(256)
+            title = ctypes.create_unicode_buffer(256)
+            user.GetClassNameW(window, name, len(name))
+            user.GetWindowTextW(window, title, len(title))
+            found.append((name.value, title.value))
+        return True
+
+    checked(user.EnumWindows(visit, 0))
+    return found
+
+
 def close_window(window):
+    checked(user.PostMessageW(window, WM_CLOSE, 0, 0))
+
+
+TDM_CLICK_BUTTON = 0x0400 + 102
+IDOK = 1
+
+
+def dismiss_dialog(window):
+    """Press OK in a task dialog, which may ignore WM_CLOSE without a cancel button, else close the window.
+
+    Both messages are queued before either is handled; the second goes nowhere once the first has closed it."""
+    checked(user.PostMessageW(window, TDM_CLICK_BUTTON, IDOK, 0))
     checked(user.PostMessageW(window, WM_CLOSE, 0, 0))
 
 
