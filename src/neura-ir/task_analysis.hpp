@@ -110,6 +110,9 @@ private:
     // another heap and so cannot be a monitor, whose guard is scheduler state.
     mutable std::map<SymbolId, bool> class_cache_[2];
     mutable std::map<SymbolId, bool> enum_cache_[2];
+    // The answers settled as true, in order, for settle().
+    mutable std::vector<std::pair<std::map<SymbolId, bool>*, SymbolId>> settled_;
+    void settle(std::map<SymbolId, bool>& cache, SymbolId id, bool result, std::size_t settled) const;
     // Per class, the first access to its state that does not go through the
     // receiver of one of its own methods (section 8.1).
     std::map<SymbolId, Problem> stray_access_;

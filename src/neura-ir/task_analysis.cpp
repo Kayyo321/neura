@@ -293,12 +293,29 @@ std::optional<TaskAnalysis::Problem> TaskAnalysis::shareable_problem(SymbolId cl
     return std::nullopt;
 }
 
+// Records a class's or enum's answer. While it was computed, it was assumed
+// transferable, so that a type that reaches itself is transferable when its
+// other parts are (section 5.1). Answers settled as true since then may rest on
+// that assumption: when the answer is false they are dropped, to be computed
+// again, so no answer depends on which type was asked about first. An answer
+// of false needs no such care, because assuming more types transferable can
+// only make more of them so.
+void TaskAnalysis::settle(std::map<SymbolId, bool>& cache, SymbolId id, bool result, std::size_t settled) const {
+    if (!result) {
+        for (std::size_t i = settled; i < settled_.size(); ++i) settled_[i].first->erase(settled_[i].second);
+        settled_.resize(settled);
+    }
+    cache[id] = result;
+    if (result) settled_.emplace_back(&cache, id);
+}
+
 bool TaskAnalysis::class_transferable(SymbolId cls, bool item) const {
     if (!valid(cls) || symbol(cls).kind != SymbolKind::Class) return false;
     auto& cache = class_cache_[item ? 1 : 0];
     if (const auto known = cache.find(cls); known != cache.end()) return known->second;
     // A type that reaches itself is transferable when its other parts are.
     cache[cls] = true;
+    const auto settled = settled_.size();
     const auto parts = [&](SymbolId layout) {
         return std::ranges::all_of(all_fields(layout), [&](SymbolId field) {
             return transferable_in(symbol(field).type, item);
@@ -352,7 +369,7 @@ bool TaskAnalysis::class_transferable(SymbolId cls, bool item) const {
         // own heap and no scheduler, cannot receive one.
         result = !shareable_problem(cls);
     }
-    cache[cls] = result;
+    settle(cache, cls, result, settled);
     return result;
 }
 
@@ -370,6 +387,7 @@ bool TaskAnalysis::transferable_in(const IrType& type, bool item) const {
         auto& cache = enum_cache_[item ? 1 : 0];
         if (const auto known = cache.find(type.symbol); known != cache.end()) return known->second;
         cache[type.symbol] = true;
+        const auto settled = settled_.size();
         bool result = true;
         if (const auto found = variants_.find(type.symbol); found != variants_.end()) {
             for (const auto variant : found->second) {
@@ -378,7 +396,7 @@ bool TaskAnalysis::transferable_in(const IrType& type, bool item) const {
                 });
             }
         }
-        cache[type.symbol] = result;
+        settle(cache, type.symbol, result, settled);
         return result;
     }
     case TypeKind::Object:
