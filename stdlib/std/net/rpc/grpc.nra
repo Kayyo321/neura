@@ -631,8 +631,9 @@ export let Grpc = module (
         /// `receive` reads the next response as it arrives, so the two interleave freely, as a ping-pong call
         /// needs. `timeout` is sent as `grpc-timeout`, and bounds each wait of the call for the server's frames
         /// (a per-read timeout): one that passes ends the call with DEADLINE_EXCEEDED. A call made in a task whose
-        /// scope deadline passes ends the same way, and one whose scope is cancelled with CANCELLED; either way the
-        /// stream is reset and the connection stays usable. Over another transport the call is whole-body: the
+        /// scope is cancelled, by `cancel` or by its deadline, ends with CANCELLED, or with DEADLINE_EXCEEDED once
+        /// the call's own timeout has passed on the clock; either way the stream is reset and the connection stays
+        /// usable. Over another transport the call is whole-body: the
         /// messages are sent when the requests end (`ClientCall.close_send`, or the first `receive`).
         .[NoDiscard, Since("0.3.1")]
         export let open_call = func(path: calls.MethodPath, call_metadata: meta.Metadata,
@@ -1198,20 +1199,23 @@ export let Grpc = module (
     /// @brief The failure of a stream the peer reset, with RST_STREAM's error code as data.
     .Final
     let PeerReset = class:errors.ErrorDetail (
+        /// @brief The engine's Custom code: `http.h2_reset`, or `http.NotProcessed` for REFUSED_STREAM.
+        export last engine_code: string;
         /// @brief The RST_STREAM error code.
         export last error_code: int;
         /// @brief The engine's message.
         export last text: string;
 
-        /// @brief A reset with `code` and `message`.
-        export let init = func(code: int, message: string) {
+        /// @brief A reset with the engine's `engine_error` code, the RST_STREAM `code` and `message`.
+        export let init = func(engine_error: string, code: int, message: string) {
             super.init();
+            engine_code = engine_error;
             error_code = code;
             text = message;
         };
 
-        /// @brief `http.h2_reset`, as the engine's reset error.
-        export let.override code = func -> string => "http.h2_reset";
+        /// @brief The engine's code, unchanged.
+        export let.override code = func -> string => engine_code;
 
         /// @brief The engine's message.
         export let.override message = func -> string => text;
@@ -1221,19 +1225,27 @@ export let Grpc = module (
             if (other is not that: PeerReset) {
                 return false;
             }
-            return that.error_code == error_code && that.text == text;
+            return that.engine_code == engine_code && that.error_code == error_code && that.text == text;
         };
 
         /// @brief The message's hash.
         export let.override hash_code = func -> uint32 => strings.hash(text);
 
         /// @brief `http.h2_reset CODE: message`.
-        export let.override to_string = func -> string => "http.h2_reset " .. error_code.to_string() .. ": " .. text;
+        export let.override to_string = func -> string => engine_code .. " " .. error_code.to_string() .. ": " .. text;
     );
 
     /// @brief `problem` with the RST_STREAM error code of `stream`, when the peer reset it.
-    let with_reset = func(problem: errors.Error, stream: h2.H2Stream) -> errors.Error => stream.reset_code() < 0
-        ? problem : errors.Error.Custom(new PeerReset(stream.reset_code(), errors.message(problem)));
+    let with_reset = func(problem: errors.Error, stream: h2.H2Stream) -> errors.Error {
+        if (stream.reset_code() < 0) {
+            return problem;
+        }
+        return match (problem) {
+            errors.Error.Custom(detail) => errors.Error.Custom(new PeerReset(detail.code(), stream.reset_code(),
+                detail.message())),
+            _ => problem,
+        };
+    };
 
     /// @brief A typed unary call through `codec`s for the request and response.
     .NoDiscard

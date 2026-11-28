@@ -20,7 +20,8 @@ let.promote _ = import:Std.Core.Unit;
 /// operation finished first, in which case it reports its own result and its effect stays. A cancelled
 /// operation has done this much: a cancelled `connect` leaves no connection, and no stream is returned; a
 /// cancelled `read` consumed no bytes; a cancelled `write` reports in its message how many bytes it had
-/// written, and those bytes were sent. `close` and setting `read_timeout` do not wait and are not cancellable.
+/// written, and those bytes were sent. `close`, `shutdown_write` and setting `read_timeout` do not wait and are not
+/// cancellable.
 /// Name resolution in `connect` still blocks every task for its duration. Without tasks each operation waits
 /// as before.
 /// @see [Std.Net.TcpStream](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-TcpStream)
