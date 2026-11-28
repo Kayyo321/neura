@@ -1433,7 +1433,9 @@ private:
         if (from_block == to_block) return scan(to_block, position_[from] + 1, position_[to]);
         if (const auto hit = scan(to_block, 0, position_[to]); hit != none) return hit;
         std::vector<std::uint8_t> seen(f_.blocks.size(), 0);
-        std::vector<std::uint32_t> work(f_.blocks[to_block].preds.begin(), f_.blocks[to_block].preds.end());
+        // A copy, not the iterator-range constructor: GCC 14 inlines that one
+        // into a false -Wfree-nonheap-object warning here.
+        std::vector<std::uint32_t> work = f_.blocks[to_block].preds;
         while (!work.empty()) {
             const auto b = work.back();
             work.pop_back();
