@@ -89,6 +89,54 @@ NEURA_TEST(structure, containment_follows_a_generic_instance) {
                  {"Tree -> Tree.Branch.1: Optional<Tree> -> Optional<Tree>.Some.0: Tree"});
 }
 
+// The boxed payloads of a program, each as Enum.Variant.position, sorted.
+std::string plan(const IrProgram& program) {
+    std::vector<std::string> names;
+    for (const auto& item : recursive_payloads(program)) {
+        const auto& variant = program.symbols[item.variant];
+        names.push_back(program.symbols[variant.owner].name + "." + variant.name + "." + std::to_string(item.payload));
+    }
+    std::ranges::sort(names);
+    return joined(names);
+}
+
+const IrType& enum_type(const IrProgram& program, std::string_view name) {
+    for (const auto& item : program.symbols) {
+        if (item.kind == SymbolKind::Enum && item.name == name) return item.type;
+    }
+    fail("no enum named " + std::string(name));
+}
+
+void expect_plan(const Environment& environment, std::string_view file, std::string_view expected) {
+    check_equal(plan(specialized(environment, file)), std::string(expected), std::string(file));
+}
+
+NEURA_TEST(structure, recursive_payloads_are_the_payloads_that_hold_their_enum) {
+    // Every payload whose type holds its own enum by value, and no other: both
+    // subtrees of Branch, each side of a mutual pair, a tuple payload as a
+    // whole, each instance of a generic enum, and both sides of a cycle
+    // through a generic instance.
+    expect_plan(environment, "self.nra", "Tree.Branch.0 | Tree.Branch.1");
+    expect_plan(environment, "mutual.nra", "Expression.Group.0 | Statement.Value.1");
+    expect_plan(environment, "tuple.nra", "Pair.Two.1");
+    expect_plan(environment, "instance.nra", "Chain<int32>.Link.1");
+    expect_plan(environment, "through-generic.nra", "Optional<Tree>.Some.0 | Tree.Branch.1");
+    // References and separate storage break no cycle, so nothing is boxed.
+    expect_plan(environment, "accepted.nra", "");
+    expect_plan(environment, "standard-library.nra", "");
+}
+
+NEURA_TEST(structure, recursive_payloads_do_not_depend_on_declaration_order) {
+    // The two enums of mutual.nra in the other order: their symbols are
+    // numbered the other way, and the boxed payloads are the same.
+    const auto first = specialized(environment, "mutual.nra");
+    const auto second = specialized(environment, "reordered.nra");
+    check(enum_type(first, "Expression").symbol < enum_type(first, "Statement").symbol, "mutual.nra numbers Expression first");
+    check(enum_type(second, "Statement").symbol < enum_type(second, "Expression").symbol,
+          "reordered.nra numbers Statement first");
+    check_equal(plan(second), plan(first), "the same payloads are boxed");
+}
+
 NEURA_TEST(structure, containment_of_the_standard_library) {
     // Error and PortableError hold their cause through a link class, and the
     // regular expression parser's Node holds its Repeat and Group items
@@ -122,6 +170,7 @@ NEURA_TEST(structure, containment_of_the_backend_programs) {
         for (const auto& cycle : find_containment_cycles(program)) {
             found.insert(file.filename().string() + ": " + describe_containment_cycle(program, cycle));
         }
+        if (const auto boxed = plan(program); !boxed.empty()) found.insert(file.filename().string() + ": boxes " + boxed);
     }
     check_equal(joined({found.begin(), found.end()}), std::string(), "cycles declared by the backend programs");
 }

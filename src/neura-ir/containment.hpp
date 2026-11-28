@@ -2,7 +2,9 @@
 
 #include "ir.hpp"
 
+#include <compare>
 #include <cstddef>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -20,9 +22,10 @@ namespace neura {
 // and each instance is checked on its own, so `Optional<Tree>` and a generic
 // enum instantiated with itself are checked per instance.
 //
-// Today's NVR layout keeps every tuple and payload enum on the heap, where a
-// recursive enum runs correctly, so no stage calls check_containment yet. The
-// change that gives tuples and payload enums inline layouts enforces it.
+// `neura build`, `neura test` and the debugger call check_containment before
+// conversion. recursive_payloads names the payloads that recursive-enum
+// boxing stores on the heap; until the converter boxes them, a cycle is still
+// E0448.
 
 // One edge of the containment graph: enum `from` contains enum `to` in the
 // payload at `payload` of `variant`, inside the tuple elements that `tuple`
@@ -57,5 +60,20 @@ Diagnostic containment_diagnostic(const IrProgram& program, const ContainmentCyc
 
 // Throws the diagnostic of the first cycle, if any.
 void check_containment(const IrProgram& program);
+
+// A payload of a variant, by its position from zero.
+struct RecursivePayload {
+    SymbolId variant = no_symbol;
+    std::size_t payload = 0;
+
+    auto operator<=>(const RecursivePayload&) const = default;
+};
+
+// The payloads whose type holds their own enum by value, directly or through
+// tuples and other enums: exactly the payloads that start an edge inside the
+// strongly connected group of their enum. Boxing every one of them, and no
+// other, leaves no cycle. The set depends only on the containment graph of the
+// specialized program, not on the order of its symbols.
+std::set<RecursivePayload> recursive_payloads(const IrProgram& program);
 
 } // namespace neura
