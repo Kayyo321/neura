@@ -785,6 +785,26 @@ void PendingRequests::add_background(BackgroundWork* work) {
     }
 }
 
+bool PendingRequests::background_live() const {
+    return std::any_of(background_.begin(), background_.end(), [](const BackgroundWork* work) { return work->live(); });
+}
+
+void PendingRequests::service() {
+    if (background_.empty()) return;
+    const auto now = clock_.now();
+    const auto real = std::chrono::steady_clock::now();
+    const bool floor_passed = real >= service_floor_;
+    bool ran = false;
+    for (auto* work : background_) {
+        if (!work->live()) continue;
+        if (floor_passed || work->wake_at(now) <= now) {
+            work->run();
+            ran = true;
+        }
+    }
+    if (ran && floor_passed) service_floor_ = real + service_floor;
+}
+
 void PendingRequests::cancel(std::uint64_t sequence) {
     const auto found = entries_.find(sequence);
     if (found == entries_.end()) return;
@@ -821,19 +841,20 @@ void PendingRequests::check(int timeout_ms, std::optional<std::uint64_t> only) {
             check.external = external->signal.get();
         }
     }
-    // Background work is watched and run on every full check, never on the
-    // check of one cancellation.
+    // Live background work is watched and run on every full check, never on
+    // the check of one cancellation. Work that is not live has nothing to do.
+    std::vector<BackgroundWork*> live;
     if (!only) {
         for (auto* work : background_) {
+            if (!work->live()) continue;
+            live.push_back(work);
             for (const auto& interest : work->interests()) {
                 if (interest.descriptor >= 0) static_cast<void>(native.add(interest));
             }
         }
     }
     native.wait(timeout_ms, backend_);
-    if (!only) {
-        for (auto* work : background_) work->run();
-    }
+    for (auto* work : live) work->run();
     for (auto& check : checks) {
         check.ready = check.native_index ? native.ready(*check.native_index) : !check.external || check.external->take();
     }

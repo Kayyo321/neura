@@ -562,9 +562,21 @@ public:
     }
 #endif
 
+    // advance() that also stops at a block boundary once `budget` steps have
+    // run, with nothing returned: the browser runtime's slices and, while a
+    // provider has live background work, the native driver's
+    // (docs/runtime/NVM.md, "Background work"). The stop is the region
+    // allowance that fleet rounds and shadow sync points use too, so it
+    // changes no VM state: not the steps, the polls, the ticks, or a pending
+    // scheduling decision. A run with a shadow (NEURA_TIER_CHECK=2) keeps the
+    // shadow's sync points and never stops early.
+    std::optional<Event> advance_slice(std::uint64_t budget)
 #ifdef NEURA_WASM_RUNTIME
-    std::optional<Event> advance_slice(std::uint64_t budget) try {
+    try
+#endif
+    {
         if (budget == 0) throw std::invalid_argument("a slice needs a positive step budget");
+        if (shadow_) return shadowed_advance();
         if (finished_) return *finished_;
         if (pending_) throw std::logic_error("advance_slice() called while a host request is pending");
         serve_dump_request();
@@ -586,7 +598,9 @@ public:
         }
         time_as(TierTimes::Category::Host);
         return std::nullopt;
-    } catch (const std::bad_alloc&) {
+    }
+#ifdef NEURA_WASM_RUNTIME
+    catch (const std::bad_alloc&) {
         try {
             fault(TrapKind::HeapLimit, "the wasm memory allocator could not grow");
         } catch (const Fault& failure) {
@@ -5372,9 +5386,7 @@ Execution::ReferenceRounds Execution::advance_reference_rounds(std::vector<std::
 }
 
 Event Execution::advance() { return state_->advance(); }
-#ifdef NEURA_WASM_RUNTIME
 std::optional<Event> Execution::advance_slice(std::uint64_t budget) { return state_->advance_slice(budget); }
-#endif
 std::string Execution::dump_tasks(TaskDumpFormat format) const { return state_->dump_tasks(format); }
 DebugPosition Execution::debug_position() const { return state_->debug_position(); }
 DebugSnapshot Execution::debug_snapshot() const { return state_->debug_snapshot(); }
@@ -5466,11 +5478,34 @@ RunResult run(const nvr::Image& image, const Bindings& bindings, std::span<const
     std::uint64_t requests = 0;
     if (!image.transferable_layouts) {
         // An image without tasks answers every request before it continues.
+        // One that imports a service with background work advances in
+        // slices while that work is live and runs it between them
+        // (docs/runtime/NVM.md, "Background work"). Its Tier 3 code keeps
+        // full frames, the variant whose stops at a finite allowance the
+        // shadow oracle already exercises; every other image runs as before.
         Execution execution(image, arguments, limits);
-        execution.state_->allow_sparse_frames();
+        const bool background = imports_background_work(bindings);
+        if (!background) execution.state_->allow_sparse_frames();
         detail::ServiceCallbacks callbacks(execution, bindings, requests);
+        SteadyTaskClock steady;
+        PendingRequests servicing(clock ? *clock : steady);
+        if (background) {
+            for (const auto* service : bindings.services) {
+                if (service) servicing.add_background(service->background());
+            }
+        }
         for (;;) {
-            const auto event = execution.advance();
+            std::optional<Event> next;
+            if (background && servicing.background_live()) {
+                next = execution.advance_slice(service_steps);
+                if (!next) {
+                    servicing.service();
+                    continue;
+                }
+            } else {
+                next = execution.advance();
+            }
+            const auto event = std::move(*next);
             if (event.kind == Event::Kind::HostRequest) {
                 execution.complete(callbacks.serve(event.request));
             } else {

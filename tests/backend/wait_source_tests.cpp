@@ -216,6 +216,7 @@ void background_work() {
     struct Counting final : BackgroundWork {
         int runs = 0;
         std::int64_t wake = PendingOperation::no_deadline;
+        bool live() const override { return true; }
         std::vector<PosixWait::Interest> interests() override { return {}; }
         std::int64_t wake_at(std::int64_t) override { return wake; }
         void run() override { ++runs; }
@@ -235,6 +236,61 @@ void background_work() {
     check(work.runs == 1, "a cancellation's own check ran background work");
     completed(pending.poll(), 50, 50, true);
     check(work.runs == 2, "background work missed a check");
+}
+
+// PendingRequests::service, between two slices of a run: it runs only live
+// background work, at once when its wake-up has come and otherwise at most
+// once per service_floor, and it never attempts or delivers an operation or
+// moves the task clock.
+void background_service() {
+    struct Work final : BackgroundWork {
+        bool is_live = false;
+        bool due = false;
+        int runs = 0;
+        bool live() const override { return is_live; }
+        std::vector<PosixWait::Interest> interests() override { return {}; }
+        std::int64_t wake_at(std::int64_t now) override { return due ? now : PendingOperation::no_deadline; }
+        void run() override { ++runs; }
+    } work;
+    Clock clock;
+    clock.time = 7'000;
+    PendingRequests pending(clock);
+    check(!pending.background_live(), "no background work was reported live");
+    pending.service();
+    pending.add_background(&work);
+    check(!pending.background_live(), "work that is not live was reported live");
+    pending.service();
+    check(work.runs == 0, "service() ran work that is not live");
+
+    // The default wait source asks for an attempt on every check.
+    int attempts = 0;
+    PendingOperation operation;
+    operation.attempt = [&](bool) -> std::optional<HostCompletion> {
+        ++attempts;
+        return value(80);
+    };
+    pending.add(80, std::move(operation), false);
+    work.is_live = true;
+    check(pending.background_live(), "live work was not reported live");
+    // The first service() is past the floor and runs the work; one right
+    // after it runs the work only once the floor has passed.
+    const auto before = std::chrono::steady_clock::now();
+    pending.service();
+    pending.service();
+    const auto elapsed = std::chrono::steady_clock::now() - before;
+    check(work.runs >= 1, "service() did not run live work");
+    if (elapsed < neura::nvm::service_floor) check(work.runs == 1, "service() ran work again within its floor");
+    // Work whose wake-up has come runs on every call.
+    work.due = true;
+    const auto runs = work.runs;
+    pending.service();
+    pending.service();
+    check(work.runs == runs + 2, "service() held back work whose wake-up has come");
+    check(attempts == 0, "service() attempted a pending operation");
+    check(clock.time == 7'000, "service() moved the task clock");
+    check(pending.size() == 1, "service() delivered an operation");
+    completed(pending.poll(), 80, 80, false);
+    check(attempts == 1, "the check after service() attempted the operation once");
 }
 
 #ifdef _WIN32
@@ -602,6 +658,7 @@ void shared_descriptor() {
     struct Watching final : BackgroundWork {
         int descriptor = -1;
         int runs = 0;
+        bool live() const override { return true; }
         std::vector<PosixWait::Interest> interests() override {
             return {PosixWait::Interest{descriptor, PosixWait::Events::Read}};
         }
@@ -700,6 +757,7 @@ int main() {
         closed_sockets();
         provider_wake_ups();
         background_work();
+        background_service();
 #else
 #ifdef __linux__
         if (backend == IoBackend::IoUring) {
@@ -721,6 +779,7 @@ int main() {
         native_events();
         provider_wake_ups();
         background_work();
+        background_service();
         live_wake_up();
         wake_up_guard();
         shared_descriptor();

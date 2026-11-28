@@ -210,6 +210,18 @@ export let Main = module : program.Entry (
             mixed();
         } else if (which == "with-connection") {
             with_connection_cases();
+        } else if (which == "compute") {
+            // One task parks with nothing outstanding while the root computes
+            // for many quanta and then makes a request: the background-work
+            // tests compare its ticks with and without live work.
+            let ends = channels.open<int>(0);
+            scope {
+                spawn received("idle", ends[1]);
+                console.print_line("compute start");
+                busy(60000);
+                report("after", 0, wait_for(0));
+                ends[0].send(1);
+            }
         } else if (which == "single") {
             scope {
                 report("single", 0, wait_for(0));

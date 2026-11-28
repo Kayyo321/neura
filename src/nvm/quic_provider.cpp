@@ -187,6 +187,9 @@ public:
         return true;
     }
 
+    // Whether any endpoint or connection is held.
+    bool empty() const { return slots_.size() == free_.size(); }
+
     template<typename F> void each(F&& visit) {
         for (auto& slot : slots_) {
             if (slot.object) std::visit([&](auto& held) { visit(*held); }, *slot.object);
@@ -256,6 +259,9 @@ PosixWait::Interest interest_of(SSL* ssl, platform::native_socket socket) {
 
 struct QuicState final : BackgroundWork {
     Table objects;
+
+    // A held endpoint or connection needs its events processed.
+    bool live() const override { return !objects.empty(); }
 
     std::vector<PosixWait::Interest> interests() override {
         std::vector<PosixWait::Interest> out;

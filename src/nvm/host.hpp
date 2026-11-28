@@ -170,13 +170,25 @@ struct PendingOperation {
 // Event processing a provider must run while it holds live resources,
 // whether or not a request is pending on them: a QUIC connection sends its
 // acknowledgments and buffered data, retransmits, and runs its idle timer.
-// The driver of an image with tasks runs it on every check, waits on its
-// descriptors and wake-up as well, and never delivers anything for it
-// (docs/runtime/NVM.md, "Overlapping and cancellable services"). A replay
-// never calls a provider, so it never runs.
+// The driver of an image with tasks runs it on every check while it is
+// live, waits on its descriptors and wake-up as well, and never delivers
+// anything for it. While it is live, every live driver, with tasks or
+// without, also runs it between slices of the program's steps
+// (docs/runtime/NVM.md, "Background work"). A replay never calls a
+// provider, so it never runs.
+//
+// The rule for providers: run() never consumes data or readiness that a
+// pending operation's attempt needs, unless that attempt finds it afterwards
+// (QUIC: SSL_handle_events moves datagrams into OpenSSL's buffers, and
+// SSL_read reads those buffers).
 class BackgroundWork {
 public:
     virtual ~BackgroundWork() = default;
+    // Whether the provider holds a resource that needs run(). Every provider
+    // answers: a run whose works are none of them live is driven exactly as
+    // one without background work. It must be cheap; the driver asks before
+    // each advance.
+    virtual bool live() const = 0;
     // The descriptors to watch until the next check; empty when nothing is live.
     virtual std::vector<PosixWait::Interest> interests() = 0;
     // As PendingOperation::wake_at: the task clock's reading at which run()
