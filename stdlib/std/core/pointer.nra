@@ -303,11 +303,14 @@ export let Pointer = module (
             released = true;
             group.owners = group.owners - 1;
             if (group.owners == 0) {
+                // A group with soft claims keeps its target in its soft cell, which the
+                // runtime may now clear at the heap limit.
+                group.slot = Slot<T>.Expired;
                 if (group.soft > 0) {
-                    group.kept.armed = true;
-                    group.slot = Slot<T>.Kept;
-                } else {
-                    group.slot = Slot<T>.Expired;
+                    if (let cell = group.kept; cell) {
+                        cell.armed = true;
+                        group.slot = Slot<T>.Kept;
+                    }
                 }
             }
         };
@@ -318,11 +321,14 @@ export let Pointer = module (
                 released = true;
                 group.owners = group.owners - 1;
                 if (group.owners == 0) {
+                    // A group with soft claims keeps its target in its soft cell, which the
+                    // runtime may now clear at the heap limit.
+                    group.slot = Slot<T>.Expired;
                     if (group.soft > 0) {
-                        group.kept.armed = true;
-                        group.slot = Slot<T>.Kept;
-                    } else {
-                        group.slot = Slot<T>.Expired;
+                        if (let cell = group.kept; cell) {
+                            cell.armed = true;
+                            group.slot = Slot<T>.Kept;
+                        }
                     }
                 }
             }
@@ -363,16 +369,21 @@ export let Pointer = module (
                     current.owners = current.owners + 1;
                 },
                 Slot.Kept => {
-                    last cell = current.kept;
-                    if (not cell.present) {
+                    let revived = false;
+                    if (let cell = current.kept; cell) {
+                        if (cell.present) {
+                            cell.armed = false;
+                            current.slot = Slot<T>.Owned(cell.target);
+                            current.owners = 1;
+                            revived = true;
+                        }
+                    }
+                    if (not revived) {
                         current.slot = Slot<T>.Expired;
                         current.soft = 0;
                         current.kept = nil;
                         return optional.Optional<SharedPointer<T>>.None;
                     }
-                    cell.armed = false;
-                    current.slot = Slot<T>.Owned(cell.target);
-                    current.owners = 1;
                 },
                 Slot.Expired => {
                     return optional.Optional<SharedPointer<T>>.None;
@@ -382,10 +393,19 @@ export let Pointer = module (
         };
 
         /// @brief Reports whether the target is still held, by an owner claim or a SoftPointer.
-        export let is_alive = func -> bool => match (group.slot) {
-            Slot.Owned(_) => true,
-            Slot.Kept => group.kept.present,
-            Slot.Expired => false,
+        export let is_alive = func -> bool {
+            match (group.slot) {
+                Slot.Owned(_) => {
+                    return true;
+                },
+                Slot.Kept => {
+                    if (let cell = group.kept; cell) {
+                        return cell.present;
+                    }
+                },
+                Slot.Expired => {},
+            }
+            return false;
         };
 
         /// @brief Names the pointer.
@@ -436,16 +456,21 @@ export let Pointer = module (
                     current.owners = current.owners + 1;
                 },
                 Slot.Kept => {
-                    last cell = current.kept;
-                    if (not cell.present) {
+                    let revived = false;
+                    if (let cell = current.kept; cell) {
+                        if (cell.present) {
+                            cell.armed = false;
+                            current.slot = Slot<T>.Owned(cell.target);
+                            current.owners = 1;
+                            revived = true;
+                        }
+                    }
+                    if (not revived) {
                         current.slot = Slot<T>.Expired;
                         current.soft = 0;
                         current.kept = nil;
                         return optional.Optional<SharedPointer<T>>.None;
                     }
-                    cell.armed = false;
-                    current.slot = Slot<T>.Owned(cell.target);
-                    current.owners = 1;
                 },
                 Slot.Expired => {
                     return optional.Optional<SharedPointer<T>>.None;
@@ -460,11 +485,18 @@ export let Pointer = module (
             if (cleared) {
                 return false;
             }
-            return match (group.slot) {
-                Slot.Owned(_) => true,
-                Slot.Kept => group.kept.present,
-                Slot.Expired => false,
-            };
+            match (group.slot) {
+                Slot.Owned(_) => {
+                    return true;
+                },
+                Slot.Kept => {
+                    if (let cell = group.kept; cell) {
+                        return cell.present;
+                    }
+                },
+                Slot.Expired => {},
+            }
+            return false;
         };
 
         /// @brief Ends this soft claim; `fetch` on this SoftPointer then returns None. When no owner claim and no
@@ -484,7 +516,11 @@ export let Pointer = module (
                 },
                 Slot.Kept => {
                     current.soft = current.soft - 1;
-                    if (current.soft == 0 || not current.kept.present) {
+                    let kept = false;
+                    if (let cell = current.kept; cell) {
+                        kept = cell.present;
+                    }
+                    if (current.soft == 0 || not kept) {
                         current.slot = Slot<T>.Expired;
                         current.soft = 0;
                         current.kept = nil;
@@ -547,11 +583,14 @@ export let Pointer = module (
             slot = incoming;
             previous.owners = previous.owners - 1;
             if (previous.owners == 0) {
+                // A group with soft claims keeps its target in its soft cell, which the
+                // runtime may now clear at the heap limit.
+                previous.slot = Slot<T>.Expired;
                 if (previous.soft > 0) {
-                    previous.kept.armed = true;
-                    previous.slot = Slot<T>.Kept;
-                } else {
-                    previous.slot = Slot<T>.Expired;
+                    if (let cell = previous.kept; cell) {
+                        cell.armed = true;
+                        previous.slot = Slot<T>.Kept;
+                    }
                 }
             }
         };
@@ -597,11 +636,14 @@ export let Pointer = module (
             slot = incoming;
             previous.owners = previous.owners - 1;
             if (previous.owners == 0) {
+                // A group with soft claims keeps its target in its soft cell, which the
+                // runtime may now clear at the heap limit.
+                previous.slot = Slot<T>.Expired;
                 if (previous.soft > 0) {
-                    previous.kept.armed = true;
-                    previous.slot = Slot<T>.Kept;
-                } else {
-                    previous.slot = Slot<T>.Expired;
+                    if (let cell = previous.kept; cell) {
+                        cell.armed = true;
+                        previous.slot = Slot<T>.Kept;
+                    }
                 }
             }
             return true;
