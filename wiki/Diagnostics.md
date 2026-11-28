@@ -170,6 +170,7 @@ Errors about types, values, calls, and statements.
 | [E0453](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0453.md) | an escaping closure requires explicit construction |
 | [E0460](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0460.md) | use of a moved UniquePointer |
 | [E0461](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0461.md) | a UniquePointer copied out of a place the compiler cannot follow |
+| [E0463](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0463.md) | a UniquePointer used while it is borrowed |
 | [E0465](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0465.md) | pointer constructed from a value that may be referred to elsewhere |
 | [E0466](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0466.md) | a UniquePointer where it could be copied |
 | [E0470](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0470.md) | return in a startup block |

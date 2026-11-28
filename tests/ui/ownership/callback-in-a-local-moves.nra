@@ -1,0 +1,24 @@
+// E0460: a callback held in a local is not a literal at the call, so the owner
+// it captures moved when the closure was made.
+let.promote _ = import:Std.Core.Pointer;
+
+let Point = class (
+    export let x: int64 = 0;
+);
+
+let take = func(p: UniquePointer<Point>) -> int64 => 1;
+
+let make = func -> UniquePointer<Point> {
+    let made: UniquePointer<Point> = new(new Point());
+    return made;
+};
+
+let run = func -> int64 {
+    let first = make();
+    let second = make();
+    let peek = func(point: Point) {
+        point.x = second.with_read<int64>(func(other: Point) -> int64 => other.x);
+    };
+    first.with_mut(peek);
+    return take(second);
+};

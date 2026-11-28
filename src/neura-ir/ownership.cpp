@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <map>
+#include <functional>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -26,6 +28,9 @@ struct Fact {
 // `live` is false after a statement that never completes.
 struct State {
     std::map<SymbolId, Fact> facts;
+    // Owners that a deferred with_read or with_mut borrows until the end of
+    // the block of its `defer`, with the span of the `defer`.
+    std::map<SymbolId, Span> pins;
     bool live = true;
 };
 
@@ -48,6 +53,9 @@ State merge(const State& first, const State& second) {
     };
     for (const auto& [id, fact] : first.facts) add(id, fact);
     for (const auto& [id, fact] : second.facts) add(id, fact);
+    // A pin on either path holds after the merge.
+    merged.pins = first.pins;
+    merged.pins.insert(second.pins.begin(), second.pins.end());
     return merged;
 }
 
@@ -58,6 +66,9 @@ bool same(const State& first, const State& second) {
         if (state_of(second, id) != fact.state) return false;
     for (const auto& [id, fact] : second.facts)
         if (state_of(first, id) != fact.state) return false;
+    if (first.pins.size() != second.pins.size()) return false;
+    for (const auto& [id, span] : first.pins)
+        if (!second.pins.contains(id)) return false;
     return true;
 }
 
@@ -80,16 +91,91 @@ public:
 
     void check() {
         placement();
+        borrowing_callbacks();
         for (const auto& body : program_.bodies) {
             if (body.owner >= program_.symbols.size() || trusted_pointer_declaration(program_, body.owner)) continue;
             if (!mentions_owner(body.instructions)) continue;
             State state;
             loops_.clear();
-            for (const auto& node : body.instructions) statement(node, state);
+            statements(body.instructions, state);
         }
     }
 
 private:
+    // A closure literal: an allocation of a closure class (after
+    // specialization) or a MakeClosure (before it). Its operands are the
+    // captures, in the order of the closure class's constructor.
+    SymbolId closure_class(const IrNode& node) const {
+        if ((node.op != IrOp::Allocate && node.op != IrOp::MakeClosure) || node.symbol >= program_.symbols.size())
+            return no_symbol;
+        const auto owner = program_.symbols[node.symbol].owner;
+        if (owner >= program_.symbols.size() || program_.symbols[owner].kind != SymbolKind::Class ||
+            !program_.symbols[owner].name.starts_with("$closure"))
+            return no_symbol;
+        return owner;
+    }
+
+    // The capture field that each constructor argument of a closure literal
+    // initializes, read from the constructor's body (`$captureN = parameter`).
+    // Empty when the body does not have that form.
+    std::map<std::size_t, SymbolId> capture_fields(const IrNode& literal) const {
+        std::map<std::size_t, SymbolId> fields;
+        if (literal.symbol >= program_.symbols.size()) return fields;
+        const auto& init = program_.symbols[literal.symbol];
+        const IrBody* body = nullptr;
+        for (const auto& candidate : program_.bodies)
+            if (candidate.owner == literal.symbol) body = &candidate;
+        if (!body) return fields;
+        for (const auto& node : body->instructions) {
+            if (node.op != IrOp::Store || node.operands.size() != 2) continue;
+            const auto& destination = node.operands.front();
+            const auto& value = node.operands.back();
+            if (destination.op != IrOp::Field || value.op != IrOp::Load) continue;
+            for (std::size_t i = 0; i < init.parameters.size(); ++i)
+                if (init.parameters[i] == value.symbol) fields[i] = destination.symbol;
+        }
+        return fields;
+    }
+
+    // with_read<U> is specialized once per U, so its name carries the
+    // argument.
+    static bool borrow_method(const IrSymbol& method) {
+        return method.name == "with_mut" || method.name == "with_read" || method.name.starts_with("with_read<");
+    }
+
+    // The callback of a call of with_read or with_mut on an owner, when it is
+    // a closure literal; nullptr otherwise.
+    const IrNode* borrowing_literal(const IrNode& call) const {
+        const auto* method = owner_method(call);
+        if (!method || !borrow_method(*method) || call.operands.size() != 2) return nullptr;
+        const auto& callback = call.operands.back();
+        return closure_class(callback) == no_symbol ? nullptr : &callback;
+    }
+
+    // Finds every callback literal given to with_read or with_mut, and the
+    // capture fields through which it borrows another owner (a captured
+    // local or parameter of an owner type). In such a callback, move() on
+    // that field is E0463: the owner outside still owns its target.
+    void borrowing_callbacks() {
+        const std::function<void(const std::vector<IrNode>&)> scan = [&](const std::vector<IrNode>& nodes) {
+            for (const auto& node : nodes) {
+                if (const auto* literal = borrowing_literal(node)) {
+                    const auto fields = capture_fields(*literal);
+                    for (std::size_t i = 0; i < literal->operands.size(); ++i) {
+                        const auto& capture = literal->operands[i];
+                        if (capture.op != IrOp::Load || !tracked(capture.symbol)) continue;
+                        const auto field = fields.find(i);
+                        if (field != fields.end()) borrowed_fields_[field->second] = capture.symbol;
+                    }
+                }
+                scan(node.operands);
+                scan(node.body);
+                scan(node.alternative);
+            }
+        };
+        for (const auto& body : program_.bodies) scan(body.instructions);
+    }
+
     bool owner_type(const IrType& type) const {
         return type.kind == TypeKind::Object && pointer_class(program_, type.symbol) == PointerKind::Unique;
     }
@@ -209,6 +295,36 @@ private:
         throw error;
     }
 
+    [[noreturn]] void borrowed_move(const IrNode& use, SymbolId owner) const {
+        const auto& name = program_.symbols[owner].name;
+        throw Diagnostic(use.span, "the owner '" + name + "' is borrowed by this callback and cannot move inside it")
+            .with_code("E0463")
+            .label("'" + name + "' still owns its target outside the callback")
+            .note("a with_read or with_mut callback borrows the other owners it names until it returns")
+            .help("call with_read or with_mut on '" + name + "' here, or move it outside the callback");
+    }
+
+    [[noreturn]] void own_callback(const IrNode& use, const IrNode& call) const {
+        const auto& name = program_.symbols[use.symbol].name;
+        auto error = Diagnostic(use.span, "'" + name + "' is used in its own " + program_.symbols[call.symbol].name +
+                                              " callback, while it is borrowed")
+            .with_code("E0463")
+            .label("'" + name + "' is borrowed until this callback returns");
+        error.label(call.operands.front().span, "borrowed here");
+        error.help("use the value the callback receives instead");
+        throw error;
+    }
+
+    [[noreturn]] void pinned_move(const IrNode& use, const Span& pinned) const {
+        const auto& name = program_.symbols[use.symbol].name;
+        auto error = Diagnostic(use.span, "'" + name + "' is borrowed by a deferred call and cannot move here")
+            .with_code("E0463")
+            .label("'" + name + "' moves while a deferred call still borrows it");
+        error.label(pinned, "the deferred call that borrows it runs when this block ends");
+        error.help("move it after the block of the defer ends, or defer the move instead");
+        throw error;
+    }
+
     [[noreturn]] void untracked(const IrNode& place) const {
         auto error = Diagnostic(place.span, "a UniquePointer in a field, a global or a capture cannot be copied out")
             .with_code("E0461")
@@ -232,6 +348,8 @@ private:
         if (!state.live) return;
         const auto found = state.facts.find(node.symbol);
         if (found != state.facts.end() && found->second.state != Own::Owned) moved_use(node, found->second);
+        if (use == Use::Value || use == Use::Take)
+            if (const auto pin = state.pins.find(node.symbol); pin != state.pins.end()) pinned_move(node, pin->second);
         if (use == Use::Value || use == Use::Take) state.facts[node.symbol] = {Own::Moved, node.span, capturing_};
     }
 
@@ -239,8 +357,50 @@ private:
         if (tracked(id) && state.live) state.facts.erase(id);
     }
 
+    // The `$defer` locals that a cleanup among `nodes` uses only as the
+    // receiver of with_read or with_mut: a deferred borrow, not a move.
+    std::set<SymbolId> deferred_receivers(const std::vector<IrNode>& nodes) const {
+        std::set<SymbolId> receivers;
+        std::set<SymbolId> other;
+        const std::function<void(const IrNode&, bool)> scan = [&](const IrNode& node, bool receiver) {
+            if (node.op == IrOp::Load && tracked(node.symbol) && program_.symbols[node.symbol].name.starts_with("$defer"))
+                (receiver ? receivers : other).insert(node.symbol);
+            const auto* method = owner_method(node);
+            const bool borrow = method && borrow_method(*method);
+            for (std::size_t i = 0; i < node.operands.size(); ++i) scan(node.operands[i], borrow && i == 0);
+            for (const auto& child : node.body) scan(child, false);
+            for (const auto& child : node.alternative) scan(child, false);
+        };
+        for (const auto& node : nodes)
+            if (node.op == IrOp::Cleanup) {
+                for (const auto& child : node.body) scan(child, false);
+                for (const auto& child : node.alternative) scan(child, false);
+            }
+        for (const auto id : other) receivers.erase(id);
+        return receivers;
+    }
+
     void statements(const std::vector<IrNode>& nodes, State& state) {
-        for (const auto& node : nodes) statement(node, state);
+        const auto receivers = deferred_receivers(nodes);
+        std::set<SymbolId> pinned_here;
+        for (const auto& node : nodes) {
+            // `defer owner.with_read(...)` hoists the receiver into a `$defer`
+            // local; the owner is then borrowed, and pinned, until this block
+            // ends.
+            if (node.op == IrOp::Initialize && receivers.contains(node.symbol) && node.operands.size() == 1 &&
+                node.operands.front().op == IrOp::Load && tracked(node.operands.front().symbol)) {
+                const auto& owner = node.operands.front();
+                place(owner, state, Use::Borrow);
+                if (state.live && !state.pins.contains(owner.symbol)) {
+                    state.pins[owner.symbol] = node.span;
+                    pinned_here.insert(owner.symbol);
+                }
+                give(node.symbol, state);
+                continue;
+            }
+            statement(node, state);
+        }
+        for (const auto id : pinned_here) state.pins.erase(id);
     }
 
     void statement(const IrNode& node, State& state) { value(node, state, Use::Value); }
@@ -269,7 +429,9 @@ private:
             if (same(next, head)) {
                 // The loop leaves when its condition is false (for a `true`
                 // condition, only through a break) or at a break.
-                State left = constant_true(node) ? State{{}, false} : exit;
+                State never;
+                never.live = false;
+                State left = constant_true(node) ? never : exit;
                 for (const auto& broke : frame.breaks) left = merge(left, broke);
                 state = left;
                 return;
@@ -301,6 +463,9 @@ private:
             return;
         case IrOp::Field:
             for (const auto& operand : node.operands) value(operand, state, Use::Value);
+            if (state.live && use == Use::Take)
+                if (const auto borrowed = borrowed_fields_.find(node.symbol); borrowed != borrowed_fields_.end())
+                    borrowed_move(node, borrowed->second);
             if (state.live && untracked_place(node) && use == Use::Value) untracked(node);
             return;
         case IrOp::Initialize:
@@ -312,15 +477,23 @@ private:
             const auto& destination = node.operands.front();
             for (const auto& operand : destination.operands) value(operand, state, Use::Value);
             value(node.operands.back(), state, Use::Value);
+            if (destination.op == IrOp::Load && state.live && tracked(destination.symbol))
+                if (const auto pin = state.pins.find(destination.symbol); pin != state.pins.end())
+                    pinned_move(destination, pin->second);
             if (destination.op == IrOp::Load) give(destination.symbol, state);
             return;
         }
         case IrOp::Call:
         case IrOp::VirtualCall: {
             const auto* method = owner_method(node);
+            const auto* literal = borrowing_literal(node);
             for (std::size_t i = 0; i < node.operands.size(); ++i) {
                 auto operand_use = Use::Value;
                 if (i == 0 && method) operand_use = method->name == "move" ? Use::Take : Use::Borrow;
+                if (literal && i == 1) {
+                    callback(node, *literal, state);
+                    continue;
+                }
                 value(node.operands[i], state, operand_use);
             }
             return;
@@ -337,9 +510,13 @@ private:
                 value(condition, state, owner_type(condition.type) ? Use::Compare : Use::Value);
             State yes = state;
             State no = state;
-            const auto arm_use = node.op == IrOp::SelectValue ? use : Use::Value;
-            for (const auto& item : node.body) value(item, yes, arm_use);
-            for (const auto& item : node.alternative) value(item, no, arm_use);
+            if (node.op == IrOp::Branch) {
+                statements(node.body, yes);
+                statements(node.alternative, no);
+            } else {
+                for (const auto& item : node.body) value(item, yes, use);
+                for (const auto& item : node.alternative) value(item, no, use);
+            }
             state = merge(yes, no);
             return;
         }
@@ -378,9 +555,9 @@ private:
             state.live = false;
             return;
         case IrOp::Allocate:
-            // Specialization makes a closure an allocation of its function
-            // type's layout, whose operands are the captures.
-            if (!node.type.name.starts_with("func(")) break;
+            // Specialization makes a closure an allocation of its closure
+            // class, whose operands are the captures.
+            if (closure_class(node) == no_symbol) break;
             [[fallthrough]];
         case IrOp::MakeClosure: {
             // Its operands are what the closure captures; capturing an owner
@@ -419,6 +596,26 @@ private:
         for (const auto& operand : node.operands) value(operand, state, Use::Value);
     }
 
+    // A closure literal given to with_read or with_mut: it is made, called
+    // and dropped by that call, so the owners it captures are borrowed for
+    // the call, not moved. Its own receiver is E0463 there. Other captures
+    // are values, as for any closure.
+    void callback(const IrNode& call, const IrNode& literal, State& state) {
+        const auto& receiver = call.operands.front();
+        for (const auto& capture : literal.operands) {
+            if (capture.op == IrOp::Load && tracked(capture.symbol)) {
+                if (receiver.op == IrOp::Load && receiver.symbol == capture.symbol && state.live)
+                    own_callback(capture, call);
+                place(capture, state, Use::Borrow);
+                continue;
+            }
+            const bool outer = capturing_;
+            capturing_ = true;
+            value(capture, state, Use::Value);
+            capturing_ = outer;
+        }
+    }
+
     struct LoopFrame {
         std::vector<State> breaks;
         std::vector<State> continues;
@@ -426,6 +623,9 @@ private:
 
     const IrProgram& program_;
     std::vector<LoopFrame> loops_;
+    // The capture fields of with_read and with_mut callback literals that
+    // borrow an owner, with the owner they borrow.
+    std::map<SymbolId, SymbolId> borrowed_fields_;
     bool capturing_ = false;
 };
 

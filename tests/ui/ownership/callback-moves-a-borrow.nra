@@ -1,5 +1,5 @@
-// E0460: in 0.3.1 a with_mut callback that names an outer owner captures it,
-// which moves it (milestone M6 makes such a capture a borrow).
+// E0463: a callback only borrows the other owners it names, so it cannot move
+// one.
 let.promote _ = import:Std.Core.Pointer;
 
 let Point = class (
@@ -17,7 +17,7 @@ let run = func -> int64 {
     let first = make();
     let second = make();
     first.with_mut(func(point: Point) {
-        point.x = second.with_read<int64>(func(other: Point) -> int64 => other.x);
+        let taken = second.move();
     });
-    return take(second);
+    return 0;
 };

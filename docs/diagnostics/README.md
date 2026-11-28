@@ -167,6 +167,7 @@ Errors about types, values, calls, and statements.
 | [E0453](E0453.md) | an escaping closure requires explicit construction |
 | [E0460](E0460.md) | use of a moved UniquePointer |
 | [E0461](E0461.md) | a UniquePointer copied out of a place the compiler cannot follow |
+| [E0463](E0463.md) | a UniquePointer used while it is borrowed |
 | [E0465](E0465.md) | pointer constructed from a value that may be referred to elsewhere |
 | [E0466](E0466.md) | a UniquePointer where it could be copied |
 | [E0470](E0470.md) | return in a startup block |
