@@ -499,14 +499,14 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Status:* **closed for the checks**, open for allocation failure (RULINGS-01 answer 4, phase 2 item 5).
       - `backend-heap` `size_arithmetic_refuses_what_would_wrap` pins `allocation_bytes`, `add_elements` and `grow_capacity`. The element limit is the C++ library's vector limit, which can exceed what eight-byte elements address; such a size is refused by `allocation_bytes`, a fail-stop.
       - The runtime-check corpus pins the `max_elements` traps (`repeat-past-the-element-limit`, `repeat-the-largest-count`, `repeat-aggregates-past-the-word-limit`), the `int32` text limit (`concat-past-the-text-limit`) and a one-word removal past the end (`remove-past-the-end`).
-      - The bulk append clamps are still untested.
+      - The bulk append clamps have no test of their own. The `append-run` campaign of section 5.3 ran 35,081 mutated images under ASan and UBSan, swapping their bounds, lists, sources and kinds, with no finding.
 14. **About 30 loader rejection paths have no test.**
     - *Kind:* missing test.
     - *Location:* `loader.cpp:195-197`, `279-303`, `570-591` (the 1.11 pairs), `771`, `782`, `814`, `898`, `997`, `1027`, `1097`, `1145`, `1194-1207`, `1259`, `1353-1358`, `1458`, `1592-1615`, `1669-1675`, `1695-1697`, `1720-1722`, `2235` and `2307` (S).
     - *Owner:* mine (`tests/backend/format_tests.cpp`).
     - *Fix:* one assembled image per path, and the corpus of the phase 2 fuzzer.
     - *Status:* **mostly closed.** 16 `expect-load` files in `tests/backend/runtime-checks/` pin these rejections: call result words past the frame; `take`, `guard-enter` and `join` result slots; select arm kind and flags; a scheduler target; the retain slot type; the UTF-8 result layout's index and shape; the class layout; two TRNS retained-Cell checks; and three constant payload checks. `backend-format` `a_value_descriptor_of_an_unknown_kind_is_rejected` pins the decoder's value-kind check.
-      - Still untested: the FUNC result type and result word type checks, which the production writer refuses to encode, so a test needs hand-made bytes; the too-many-wires check (2^32 wires); the KERN binding problem; and the hook-enter shapes. The phase 2 fuzzer is their next coverage.
+      - Still untested: the FUNC result type and result word type checks, which the production writer refuses to encode, so a test needs hand-made bytes; the too-many-wires check (2^32 wires); the KERN binding problem; and the hook-enter shapes. The fuzzer of section 5.3 now reaches the FUNC result-type checks (thousands of times, among them `function result type # is out of range`, `result word type # is out of range` and `an aggregate is not a result type`), the KERN binding checks (`the signature does not match kernel …`, `this runtime has no kernel …`, `duplicate kernel …`) and all three hook-enter shape checks, under ASan and UBSan, with no finding. `cannot bind kernel` was never reached: the runtime's own table binds every kernel it lists. The too-many-wires check is out of reach.
 15. **The completion-conversion rejections have no tests.**
     - *Kind:* missing test.
     - *Location:* a bool above 1, invalid UTF-8, a mismatch between the bytes and elements representations, and nesting beyond 128 (`machine.cpp:3918-3977`, S). A forged trace can reach each of them.
@@ -557,6 +557,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* `program-fuzz` generates valid source only (section 5.1). Images, `.nir` files and traces are not mutated.
     - *Owner:* mine.
     - *Fix:* the phase 2 fuzzer.
+    - *Status:* **closed for NVR images** (phase 2, item 4; section 5.3). `.nir` files and traces are still not mutated.
 25. **The documentation of the sanitizer skips is incomplete.**
     - *Kind:* doc.
     - *Location:* `tests/lifecycle/scenarios.py:1194,1479` skips case 61 under `NEURA_TEST_SANITIZERS=1` ("an LD_PRELOAD shim, which interferes with ASan startup", R). ContinuousIntegration.md lists three skips and not this one.
@@ -654,6 +655,42 @@ It then sweeps `--max-steps`, `--max-heap-cells`, `--max-stack-cells`, `--max-fr
 - the loader's rejection paths.
 
 That is the case for the phase 2 fuzzer.
+
+### 5.3 The NVR image fuzzer (phase 2)
+
+`tests/fuzz/image_fuzz.cpp`; how it works is in `tests/fuzz/README.md`.
+
+**What it does.**
+
+- It mutates NVR images, both structurally (decode, edit fields, encode) and byte by byte.
+- It checks that the production loader rejects each image, or that the image runs the same way at tier 0 and at tier 2. The tier 2 run lifts every block and forms every program at once, runs tier 3 on its IR interpreter, and uses two parallel workers for half the inputs.
+- Every run is under small limits, and every host service is stubbed, so no capability is reachable.
+- Half the inputs run with `NEURA_TIER3_VERIFY=1`, so that a broken verifier rule aborts.
+- Each input runs in a child process with a 30-second limit.
+
+**Campaigns on 2026-11-28.**
+
+- Built RelWithDebInfo with `-fsanitize=address,undefined -fno-sanitize-recover=undefined` (AppleClang, macOS arm64), with one process in the machine's fuzz slot.
+- 24 seeds: the 15 trap cases of the runtime-check corpus, 9 compiled programs and the corpus.
+
+| Focus | Hours | Executions | Distinct loader rejections | Findings |
+| --- | ---: | ---: | ---: | ---: |
+| `results` (FUNC result types) | 0.5 | 24,000 | 129 | 0 |
+| `append-run` | 1.0 | 35,081 | 315 | 0 |
+| `kernels` | 0.5 | 19,788 | 399 | 0 |
+| `hooks` | 0.5 | 2,737 | 162 | 0 |
+| none | 1.0 | 46,151 | 504 | 0 |
+| **All** | **3.5** | **127,757** | **703** | **0** |
+
+- **The table's totals.** Distinct rejections are counted with their numbers taken out; the total is the union over the campaigns, not a sum. The table leaves out 17 short smoke runs (about 5,400 executions) that tuned the mutator.
+- **Outcome.** No crash, sanitizer report, hang, internal error or difference between tiers occurred. Each image was either rejected by a loader check, or it ran and gave the same outcome, status, trap kind and step count at both tiers.
+- **Coverage was not measured.** "Distinct loader rejections" and "distinct run outcomes" are the only measures of what was reached. The campaigns mutated mostly the small hand-built images and nine programs, so the loaded images that ran are close to those seeds.
+- **What the fuzzer does not reach.**
+  - Tier 3 machine code, which exists only on Linux x86-64.
+  - The real host providers, because every service is a stub. Lane net-a's QUIC session-ticket bytes, which reach OpenSSL's `d2i_SSL_SESSION`, would need a provider-level target.
+  - `.nir` files and traces.
+
+**The corpus.** `tests/fuzz/corpus` holds 37 images (25,678 bytes), each the first input of a distinct run outcome mutated from a seed of at most 8 KiB. Its manifest lists each file's campaign, input and expected outcome. The CTest entry `image-fuzz-corpus` replays the corpus in a fraction of a second and fails if an image no longer loads, if the runtime reports an internal error, or if two runs differ. Its sanitizer coverage comes from the Tier 2 shards.
 
 ### 5.2 The sanitizer shards
 

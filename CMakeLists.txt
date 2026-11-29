@@ -1917,6 +1917,15 @@ if(BUILD_TESTING AND NEURA_SDK)
     neura_target_defaults(neura_regalloc_tests)
     add_test(NAME backend-regalloc COMMAND neura_regalloc_tests)
 
+    # The NVR image fuzzer (tests/fuzz/README.md, docs/design/MemorySafety031.md):
+    # this entry replays its minimized corpus in every tier; campaigns, which
+    # mutate images in child processes, run by hand in a sanitized build.
+    add_executable(neura_image_fuzz tests/fuzz/image_fuzz.cpp)
+    target_link_libraries(neura_image_fuzz PRIVATE neura_nvm)
+    target_include_directories(neura_image_fuzz PRIVATE tests)
+    neura_target_defaults(neura_image_fuzz)
+    add_test(NAME image-fuzz-corpus COMMAND neura_image_fuzz replay "${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus")
+
     add_executable(neura_backend_tests
         tests/backend/allocation_fault.cpp
         tests/backend/assembler.cpp

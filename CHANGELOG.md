@@ -19,6 +19,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Added
 
+- `neura_image_fuzz` (`tests/fuzz/`) mutates NVR images, structurally and byte by byte, and checks that the loader rejects or the runtime runs each one the same way at tier 0 and tier 2, under small limits and with every host service stubbed. The CTest entry `image-fuzz-corpus` replays its corpus of 37 mutated images; campaigns run by hand in a sanitized build.
 - `Std.Core.Pointer` adds managed `Pointer<T>`, `ConstPointer<T>`, and checked `ListPointer<T>` views. Storage and views remain live through their holders. [Pointer contract](docs/lang/Neura0.3.1.md#stdcorepointer)
 - The `nil-access` and `nil-argument` warnings report dereferences and transfers that may encounter a nil reference. A guard can prove a binding non-nil, and function result summaries survive separate compilation. [Nil warnings](docs/lang/CoreLanguage.md#nil-access-and-nil-argument-warnings)
 - Numeric literals accept apostrophe digit separators and fixed-width integer and floating-point suffixes.
