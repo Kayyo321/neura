@@ -1,11 +1,13 @@
 #include "scoped_resources.hpp"
 
+#include "class_hooks.hpp"
 #include "escape_walk.hpp"
 #include "purity.hpp"
 #include "util/diagnostic.hpp"
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -47,6 +49,7 @@ class ScopeCheck {
 public:
     ScopeCheck(const IrProgram& program, const PurityAnalysis& purity)
         : program_(program),
+          purity_(purity),
           walker_(program, purity, [this](Escape kind, const Span& at, const std::string& callee) {
               throw Diagnostic(at, "'" + name_ + "' is closed at the end of its 'using' block and cannot be " +
                                        how(kind, callee))
@@ -71,7 +74,51 @@ public:
 
 private:
     const IrProgram& program_;
+    const PurityAnalysis& purity_;
     EscapeWalker walker_;
+    std::optional<HookIndex> hooks_;
+
+    // A get or set clause of the resource's class, or of a class assignable
+    // to its type, runs with the resource when the binding is admitted, when
+    // it is read and when the block closes it. Tracking each of those points
+    // missed one twice, so the clause's own summary decides (RULINGS-13): it
+    // may return `instance` or `value`, which the program then sees, but not
+    // keep it anywhere else (retention Elsewhere or Unknown, which a body the
+    // default-deny analysis does not follow also gets). The walk still checks
+    // the clauses of the resource's parts.
+    void hooked(SymbolId binding) {
+        if (!has_class_hooks(program_)) return;
+        if (!hooks_) hooks_.emplace(program_, true);
+        const auto& type = program_.symbols[binding].type;
+        if (!hooks_->carrying(type)) return;
+        for (const auto kind : {HookKind::Get, HookKind::Set}) {
+            for (const auto clause : hooks_->targets(type, kind)) {
+                // `$class_get(instance, $policy)`, `$class_set(value, instance,
+                // $policy)`: slots 1 and, for a setter, 2.
+                const std::size_t last = kind == HookKind::Set ? 2 : 1;
+                const auto* summary = purity_.summary(clause);
+                for (std::size_t slot = 1; slot <= last; ++slot) {
+                    const auto kept = !summary || slot >= summary->retention.size() ||
+                                      summary->retention[slot] == PurityAnalysis::Retention::Elsewhere ||
+                                      summary->retention[slot] == PurityAnalysis::Retention::Unknown;
+                    if (kept) refuse(binding, clause, kind, slot);
+                }
+            }
+        }
+    }
+
+    [[noreturn]] void refuse(SymbolId binding, SymbolId clause, HookKind kind, std::size_t slot) const {
+        const auto owner = hook_owner(program_.symbols[clause]);
+        const auto cls = owner < program_.symbols.size() ? program_.symbols[owner].name : std::string("?");
+        const std::string kept = kind == HookKind::Get || slot == 2 ? "instance" : "value";
+        throw Diagnostic(keyword_, "'" + name_ + "' cannot be a 'using' resource: the " + hook_word(kind) +
+                                       " clause of '" + cls + "' may keep it")
+            .with_code("E0475")
+            .label(program_.symbols[binding].span, "the clause may keep its '" + kept + "' past the block's close")
+            .note("a get or set clause runs with the resource when the binding is admitted, when it is read and "
+                  "when the block closes it; it may return 'instance' or 'value', but not keep it anywhere else")
+            .help("make the clause keep nothing of the resource, or use a resource class without the clause");
+    }
     // The block being checked: its binding's name and `using` keyword.
     std::string name_;
     Span keyword_;
@@ -81,6 +128,7 @@ private:
         const auto binding = token.operands.front().symbol;
         name_ = program_.symbols[binding].name;
         keyword_ = token.span;
+        hooked(binding);
         // The Cleanup after the token is the block's own close.
         auto first = token_index + 1;
         if (first < region.size() && region[first].op == IrOp::Cleanup) ++first;
