@@ -474,7 +474,12 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
      - whether any green sanitizer run exists on `6168fec2` or after is **U** (no remote access).
    - *Owner:* win (`.github/`).
    - *Fix:* a patch that runs `check-test-report.py` with a list of skips the shards allow. The lead records the run ID of a green run on the release commit. Setting `NEURA_TIER3_VERIFY=1` for the whole shard is **not** proposed: it would force full frames and stop the shards from running the release frame layout (section 2.4). A seventh shard could rerun only the Tier 3 entries with it set.
-   - *Status:* open; RETURN-06 proposes which sanitizer tests become required, from the two shard logs available (shards 2 and 4).
+   - *Status:* open. RULINGS-03 approved a required job. `win-ci-sanitizer-core.patch` adds "Sanitizer core" to `tier1.yml`. It runs the case's eleven entries that fit in 60 minutes by Tier 2 run 46216579390's times:
+     - `backend-host`, `backend-tier3-check`, `backend-vm`, `backend-heap` and `backend-format`;
+     - `concurrency-schedules`, `concurrency-tiers-schedules`, `concurrency-monitors` and `concurrency-tiers-monitors`;
+     - `pointer-qualification` and `pointer-unused-import`.
+
+     That is about 20 minutes of build and 613 s of tests one at a time. `backend-tier3` (5,373 s) and `program-fuzz` (3,878 s) stay in the six shards. The VMClock shim entries, which win's `8f65acea` drops from sanitized builds, are not in it. The lead makes the job required after its first green run.
 8. **No ThreadSanitizer run, and no audit of shared C++ state across threads.**
    - *Kind:* argued only.
    - *Location:*
@@ -662,7 +667,14 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
         - another text kind.
       - **Corpus image.** `tests/backend/runtime-checks/append-run-end-is-not-the-loops.nvra` is `Lists.filled`'s loop with a constant end. With `slot:2:3` as the end it loads and runs (19 steps); with the constant, before the check, it ran 766 steps to its heap limit.
       - **Fuzzing after the check.** `clamps --seed 1` to `8`, 300 mutants each: 2,013 rejected, 391 inputs batched a run, 124 loaded mutants changed a loop that holds a run, and no comparison differed in any class.
-      - **Not checked.** The loader does not check the arithmetic of the loop's graphs: the head's test and the latch's increment. A mutant that changes one can still describe another loop. None of the 2,400 did, and such a run stays memory-safe as above.
+      - **Not checked, and accepted (RULINGS-03 answer 1).** The loader does not check the arithmetic of the loop's graphs, the head's test and the latch's increment, and NVR.md says so. This leaves gap 33 **closed for memory safety and the resource limits**. `append_run` bounds a batch's count by bounds of its own (`machine.cpp`, R):
+        - the run's own `end`;
+        - the remaining step budget divided by the kind's steps per iteration;
+        - the heap room below the collection threshold;
+        - `Heap::max_elements`;
+        - for a copy, the source's length.
+
+        It then charges `iterations * iteration_steps`. So graphs that compute something other than the converter's circuits can change only the result a hand-built image computes. They cannot pass the step, heap or storage limits, or reach memory outside an entry. A latch that counts by more than one makes the batch charge more steps than the loop would, which errs on the safe side. A head that tests past `end` makes the batch stop early, and the loop then goes on element by element. The one remaining difference is in the results of images the compiler does not emit. None of the 2,400 mutants showed it.
 
 **Questions for the lead.**
 
