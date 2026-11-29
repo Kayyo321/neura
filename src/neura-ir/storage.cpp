@@ -528,6 +528,25 @@ private:
         });
     }
 
+    // Whether a call may keep, or return, an object reached from argument
+    // `index`: for a closure, what it captured. A frame closure that another
+    // closure captured escapes when that is kept, though the outer closure
+    // itself may not be.
+    bool captures_kept(const IrNode& call, std::size_t index) const {
+        if (call.op == IrOp::CallClosure || scoped_virtual(call)) return index != 0;
+        if (call.op == IrOp::ExternalCall && known(call.symbol) && kernel_bound(symbol(call.symbol))) return false;
+        const auto targets = call.op == IrOp::VirtualCall ? purity_.targets(call) : std::vector{call.symbol};
+        const bool has_receiver = call.op == IrOp::VirtualCall || call.op == IrOp::BaseInitialize;
+        const std::size_t slot = index + (has_receiver ? 0 : 1);
+        if (targets.empty()) return index != 0;
+        return std::ranges::any_of(targets, [&](SymbolId id) {
+            if (!known(id)) return false; // allocation using the implicit constructor
+            const auto* summary = purity_.summary(id);
+            if (!summary || slot >= summary->retention.size()) return !symbol(id).has_body;
+            return summary->retention[slot] != PurityAnalysis::Retention::NotRetained;
+        });
+    }
+
     void flow(const IrNode& node, const StorageOwner& scope) {
         const bool closure = node.op == IrOp::MakeClosure || closure_allocation(program_, node);
         if (closure) {
@@ -577,7 +596,12 @@ private:
         case IrOp::CallClosure:
         case IrOp::ExternalCall:
             for (std::size_t i = 0; i < node.operands.size(); ++i) {
-                if (may_retain(node, i, true)) escape_closures(node.operands[i]);
+                if (may_retain(node, i, true)) {
+                    escape_closures(node.operands[i]);
+                } else if (captures_kept(node, i)) {
+                    for (const auto* closure : closures(node.operands[i]))
+                        for (const auto& captured : closure->operands) escape_closures(captured);
+                }
             }
             break;
         default: break;
