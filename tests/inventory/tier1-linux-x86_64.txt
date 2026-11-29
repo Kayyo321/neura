@@ -348,6 +348,7 @@ stdlib-net-dtls-loopback
 stdlib-net-http
 stdlib-net-http-app
 stdlib-net-http-cache
+stdlib-net-http-h2-interop
 stdlib-net-http-h2-loopback
 stdlib-net-http-multipart
 stdlib-net-http-native-fetch
