@@ -1067,7 +1067,8 @@ Ended in_child(Body body) {
 // Host memory (docs/runtime/NVM.md; docs/design/MemorySafety031.md, gap 13).
 // A child installs the handler every Neura tool installs and runs a program
 // whose Nth allocation fails, for N over the whole run (every N up to 40,
-// then 40 spread to the last), at tier 0 and at the default tiers: each child
+// then 40 spread short of the last, so that a child that allocates a little
+// less still reaches it), at tier 0 and at tier 3: each child
 // ends with status 71 and exactly the one-line diagnostic on standard error,
 // never a trap, an exception or a completed run.
 NEURA_TEST(vm, a_failed_host_allocation_ends_the_process_with_one_diagnostic) {
@@ -1088,7 +1089,7 @@ NEURA_TEST(vm, a_failed_host_allocation_ends_the_process_with_one_diagnostic) {
         check(total > 100, "the run allocates");
         std::vector<std::size_t> nths;
         for (std::size_t n = 1; n <= 40; ++n) nths.push_back(n);
-        for (std::size_t i = 1; i <= 40; ++i) nths.push_back(40 + (total - 40) * i / 40);
+        for (std::size_t i = 1; i <= 40; ++i) nths.push_back(40 + (total - 40) * i / 41);
         for (const auto nth : nths) {
             const auto ended = in_child([&] {
                 platform::end_process_when_host_memory_runs_out();

@@ -222,7 +222,10 @@ class Mutator {
 public:
     Mutator(std::uint64_t seed, Focus focus) : random_(seed), focus_(focus) {}
 
-    std::uint64_t below(std::uint64_t n) { return n == 0 ? 0 : std::uniform_int_distribution<std::uint64_t>(0, n - 1)(random_); }
+    // std::mt19937_64 is the same everywhere, but a standard distribution is
+    // not, so the reduction is done here: every platform makes the same
+    // mutants from the same seed (the bias of `%` is far below 2^-40 here).
+    std::uint64_t below(std::uint64_t n) { return n == 0 ? 0 : random_() % n; }
     bool chance(unsigned percent) { return below(100) < percent; }
 
     // A value an index or a count is likely to break at.
@@ -811,20 +814,29 @@ std::vector<std::uint64_t> sweep_points(std::uint64_t last) {
     return values;
 }
 
-// The append-run exits of an image with where they are: a mutant whose list
-// shows the same as its seed's has the seed's runs, operands and result slots.
-std::vector<std::tuple<std::size_t, std::size_t, std::size_t, nvr::Exit>> list_runs(const nvr::Image& image) {
-    std::vector<std::tuple<std::size_t, std::size_t, std::size_t, nvr::Exit>> runs;
-    for (std::size_t f = 0; f < image.functions.size(); ++f) {
-        const auto& blocks = image.functions[f].blocks;
-        for (std::size_t b = 0; b < blocks.size(); ++b) {
-            for (std::size_t e = 0; e < blocks[b].exits.size(); ++e) {
-                const auto& exit = blocks[b].exits[e];
-                if (exit.kind == nvr::ExitKind::State && exit.operation == nvr::StateOp::AppendRun) runs.emplace_back(f, b, e, exit);
-            }
+// True when `mutant` keeps every loop that holds an append-run as `seed` has
+// it: the same functions holding one, each equal to the seed's (blocks,
+// exits, frames), and the same graphs, constants and types they index. Its
+// mutations lie elsewhere (other functions, layouts, globals, a run's input
+// data), so the element-wise loop is still the converter's.
+bool keeps_list_run_loops(const nvr::Image& mutant, const nvr::Image& seed) {
+    const auto holds_run = [](const nvr::Function& function) {
+        return std::any_of(function.blocks.begin(), function.blocks.end(), [](const nvr::Block& block) {
+            return std::any_of(block.exits.begin(), block.exits.end(), [](const nvr::Exit& exit) {
+                return exit.kind == nvr::ExitKind::State && exit.operation == nvr::StateOp::AppendRun;
+            });
+        });
+    };
+    if (mutant.functions.size() != seed.functions.size() || mutant.graphs != seed.graphs ||
+        mutant.constants != seed.constants || mutant.types != seed.types) {
+        return false;
+    }
+    for (std::size_t f = 0; f < seed.functions.size(); ++f) {
+        if ((holds_run(seed.functions[f]) || holds_run(mutant.functions[f])) && !(mutant.functions[f] == seed.functions[f])) {
+            return false;
         }
     }
-    return runs;
+    return true;
 }
 
 int clamps(const std::vector<std::string>& places, std::uint64_t seed, std::uint64_t iterations) {
@@ -853,16 +865,16 @@ int clamps(const std::vector<std::string>& places, std::uint64_t seed, std::uint
             ++rejected;
             continue;
         }
-        // A mutant whose append-run exits are its seed's: the converter's
-        // loops around them are intact or were edited elsewhere, so the batch
-        // must stop where the loop stops. A mutant that changed an exit's
-        // operands (its end, say) describes a run the loop does not make, and
-        // the two paths then differ by design (MemorySafety031.md, gap 33):
-        // only a crash, an internal error, or a batch under the observer counts.
+        // A mutant that keeps its seed's loops around the append-run exits
+        // (keeps_list_run_loops) must stop each batch where the loop stops.
+        // One that changed such a loop or an exit's operands (its end, say)
+        // can describe a run the loop does not make, and the two paths then
+        // differ by design (MemorySafety031.md, gap 33): for it only a crash,
+        // an internal error, or a batch under the observer counts.
         bool same_runs = true;
         if (i >= seeds.size()) {
             try {
-                same_runs = list_runs(image) == list_runs(nvr::load(seeds[mutator.last_seed]));
+                same_runs = keeps_list_run_loops(image, nvr::load(seeds[mutator.last_seed]));
             } catch (const std::exception&) {
                 same_runs = false;
             }
@@ -909,7 +921,7 @@ int clamps(const std::vector<std::string>& places, std::uint64_t seed, std::uint
     std::cout << "clamps: " << seeds.size() << " seeds, " << iterations << " mutants, " << rejected << " rejected, "
               << batched_inputs << " inputs batched a run, " << compared << " comparisons, " << landed
               << " limit traps after a batch, " << differences << " findings; " << changed
-              << " mutants changed an append-run exit, " << changed_differences << " of their comparisons differ\n";
+              << " mutants changed a loop that holds a run, " << changed_differences << " of their comparisons differ\n";
     return differences == 0 && batched_inputs > seeds.size() && landed != 0 ? 0 : 1;
 }
 
