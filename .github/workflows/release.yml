@@ -334,13 +334,35 @@ jobs:
       # component, which make-archive.sh packs into the target's archives
       # and describes with a manifest (docs/design/Lifecycle030.md).
       # stage-service is empty in a build without neurad.
+      #
+      # --strip removes the symbol tables and debug information from the
+      # installed executables and libraries with the toolchain's strip (on
+      # macOS `-x` for libraries and `-u -r` for executables), keeping the
+      # dynamic symbols they load and export by. The archives need no
+      # symbols, and v0.3.0's carried about 4.9 MB of them on x86-64 Linux.
+      # The Linux launchers are linked with -s already. MSVC has no strip:
+      # the Windows release keeps its symbols in PDBs that are CI artifacts
+      # and never installed (cmake/NeuraWindows.cmake).
       - name: Install into new prefixes
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          cmake --install build --prefix stage
+          cmake --install build --strip --prefix stage
           for component in core sdk service; do
-            cmake --install build --component "$component" --prefix "stage-$component"
+            cmake --install build --strip --component "$component" --prefix "stage-$component"
             mkdir -p "stage-$component"
+          done
+
+      # Stripping a linker-signed arm64 Mach-O file can leave its ad-hoc
+      # signature invalid, and macOS then refuses to run it: sign again
+      # (ad hoc) every installed file whose signature no longer verifies.
+      - name: Keep the macOS ad-hoc signatures valid after stripping
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'macOS' }}
+        run: |
+          for file in $(find stage stage-core stage-sdk stage-service -type f \( -perm -u+x -o -name '*.dylib' \) 2> /dev/null); do
+            if file "$file" | grep -q Mach-O && ! codesign --verify "$file" 2> /dev/null; then
+              echo "signing again: $file"
+              codesign --force --sign - "$file"
+            fi
           done
 
       # The archive must run on a machine without a C++ runtime or libffi,
