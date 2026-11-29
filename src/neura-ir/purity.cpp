@@ -1214,10 +1214,10 @@ PurityAnalysis::PurityAnalysis(const IrProgram& program, std::function<bool(Symb
                 roots.inside.insert(k);
             }
         };
-        // Default-deny: code outside the program may write what each
-        // argument reaches.
+        // Default-deny: code outside the program may write what each slot
+        // reaches, the receiver's (slot 0) included.
         const auto host_writes = [&](const IrSymbol& function, Summary& into) {
-            for (std::size_t k = 1; k <= function.parameters.size(); ++k) {
+            for (std::size_t k = 0; k <= function.parameters.size(); ++k) {
                 into.writes.emplace(k, Reason{"is code outside the program, which may change it", function.span});
                 into.deep.insert(k);
             }
