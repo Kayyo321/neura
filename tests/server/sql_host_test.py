@@ -429,7 +429,7 @@ def test_without_pools(args):
     if os.name == "nt":
         result = run_host(args, image, "--listen", "127.0.0.1:0", "--sql-pool",
                           "main=postgresql://127.0.0.1:5432/probe")
-        check(result.returncode == 1 and "the PostgreSQL provider is unavailable on Windows in Neura 0.3.0" in result.stderr,
+        check(result.returncode == 1 and "this build has no PostgreSQL adapter (a Windows limit of 0.3.1)" in result.stderr,
               f"PostgreSQL is refused: {result.stderr}")
 
 
