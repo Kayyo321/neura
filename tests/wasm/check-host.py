@@ -97,6 +97,40 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
 
 
+def browser_version(browser):
+    """The browser's name and version. Chrome and Edge on Windows print nothing for --version (and may open a
+    window), so there the executable's version resource is read instead."""
+    if os.name == 'nt':
+        found = shutil.which(browser) or browser
+        script = f"(Get-Item -LiteralPath '{found}').VersionInfo | ForEach-Object {{ $_.ProductName + ' ' + $_.ProductVersion }}"
+        return subprocess.check_output(['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
+                                       text=True, timeout=30).strip()
+    return subprocess.check_output([browser, '--version'], text=True, timeout=10).strip()
+
+
+def stop_browser(process):
+    """Ends the browser and every process it started."""
+    if os.name == 'nt':
+        # The browser runs in a process group of its own; taskkill /T ends its tree.
+        subprocess.run(['taskkill', '/T', '/F', '/PID', str(process.pid)], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=3)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def run_browser(browser, work, timeout=45, path='/', fallback=False, handler=Handler):
     """Serves `work` and opens `path` in `browser` until the page posts its report. With `fallback`, a path that
     names no file is answered with index.html, as a host serving a history-routed application must. `handler` is a
@@ -120,23 +154,16 @@ def run_browser(browser, work, timeout=45, path='/', fallback=False, handler=Han
                              '--no-first-run', f'--user-data-dir={profile}']
                 address = f'http://127.0.0.1:{server.server_port}{path}?{server.token}'
                 with log.open('wb') as output:
-                    process = subprocess.Popen([browser, *flags, address], start_new_session=True,
-                                               stdout=output, stderr=subprocess.STDOUT)
+                    group = ({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt'
+                             else {'start_new_session': True})
+                    process = subprocess.Popen([browser, *flags, address], stdout=output, stderr=subprocess.STDOUT,
+                                               **group)
                     try:
                         report = server.reports.get(timeout=timeout)
                     except Empty as error:
                         raise RuntimeError(log.read_text(errors='replace')[-4096:]) from error
                     finally:
-                        for sig in (signal.SIGTERM, signal.SIGKILL):
-                            try:
-                                os.killpg(process.pid, sig)
-                            except ProcessLookupError:
-                                pass
-                            try:
-                                process.wait(timeout=3)
-                                break
-                            except subprocess.TimeoutExpired:
-                                continue
+                        stop_browser(process)
                 return report
         finally:
             server.shutdown()
@@ -170,7 +197,7 @@ def main():
         report = subprocess.check_output(['node', work / 'host.mjs'], text=True, timeout=45)
         print_report('Node', json.loads(report))
         for browser in args.browser:
-            version = subprocess.check_output([browser, '--version'], text=True, timeout=5).strip()
+            version = browser_version(browser)
             print_report(version, run_browser(browser, work))
 
 
