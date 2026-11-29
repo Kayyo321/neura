@@ -276,6 +276,36 @@ private:
         return std::pair{holder, node.symbol};
     }
 
+    // A call can store to an owner field through another reference to its
+    // holder, so it ends every owner-field narrowing; the owner's own
+    // with_read, with_mut and to_string cannot. The narrowing only decides a
+    // warning: the run-time check of the owner is the guarantee.
+    bool ends_field_narrowing(const IrNode& node) const {
+        switch (node.op) {
+        case IrOp::Call:
+        case IrOp::VirtualCall: {
+            if (node.symbol < program_.symbols.size() && !node.operands.empty() &&
+                node.operands.front().type.kind == TypeKind::Object &&
+                pointer_class(program_, node.operands.front().type.symbol) == PointerKind::Unique) {
+                const auto& name = program_.symbols[node.symbol].name;
+                if (name == "with_mut" || name == "to_string" || name == "with_read" || name.starts_with("with_read<"))
+                    return false;
+            }
+            return true;
+        }
+        case IrOp::CallClosure:
+        case IrOp::ExternalCall:
+        case IrOp::Allocate:
+        case IrOp::BaseInitialize:
+        case IrOp::ConformanceCall:
+        case IrOp::Spawn:
+        case IrOp::SchedulerCall:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     bool named_local(SymbolId id, std::string_view name) const {
         return id < program_.symbols.size() && program_.symbols[id].kind == SymbolKind::Local &&
             program_.symbols[id].name == name;
@@ -833,6 +863,9 @@ private:
             evaluated.breaks = unite(std::move(evaluated.breaks), std::move(value.breaks));
             evaluated.continues = unite(std::move(evaluated.continues), std::move(value.continues));
             if (scan == Scan::Diagnostics && DiagnosticSink::current()) operand_warnings(node, i, evaluated.next);
+        }
+        if (ends_field_narrowing(node)) {
+            for (auto& path : evaluated.next) path.fields.clear();
         }
         if (node.op == IrOp::Store && node.operands.front().op == IrOp::Field) {
             // A store to the field, through any reference, ends what a nil

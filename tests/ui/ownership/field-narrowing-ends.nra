@@ -1,6 +1,7 @@
-// W0006: a store to the field ends the narrowing, and a binding that is
-// assigned somewhere is not narrowed at all. For an owner field the help does
-// not suggest binding the field, which would copy the owner out (E0461).
+// W0006: a store to the field, or a call that could make one through another
+// reference to the holder, ends the narrowing, and a binding that is assigned
+// somewhere is not narrowed at all. For an owner field the help does not
+// suggest binding the field, which would copy the owner out (E0461).
 let.promote _ = import:Std.Core.Pointer;
 
 let Point = class (
@@ -13,10 +14,16 @@ let Holder = class (
 
 let take = func(p: UniquePointer<Point>) -> int64 => 1;
 
-let run = func(holder: Holder, other: Holder) -> int64 {
+let helper = func(holder: Holder) {};
+
+let run = func(holder: Holder, other: Holder, third: Holder) -> int64 {
     if (holder.owner) {
         holder.owner = nil;
         return take(holder.owner.move());
+    }
+    if (third.owner) {
+        helper(third);
+        return take(third.owner.move());
     }
     if (other.owner) {
         other = new Holder();
