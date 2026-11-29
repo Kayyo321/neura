@@ -1,6 +1,8 @@
 #include "ownership.hpp"
 
+#include "escape_walk.hpp"
 #include "pointer_safety.hpp"
+#include "purity.hpp"
 #include "util/diagnostic.hpp"
 
 #include <algorithm>
@@ -85,6 +87,14 @@ enum class Use : std::uint8_t {
     Compare,
 };
 
+// A with_read or with_mut call of an owner, with the closure literal it runs
+// and the method.
+struct BorrowCall {
+    const IrNode* call;
+    const IrNode* literal;
+    const IrSymbol* method;
+};
+
 class Checker {
 public:
     explicit Checker(const IrProgram& program) : program_(program) {}
@@ -100,6 +110,7 @@ public:
             loops_.clear();
             statements(body.instructions, state);
         }
+        lent_targets();
     }
 
 private:
@@ -177,6 +188,79 @@ private:
             };
             scan(body.instructions);
         }
+    }
+
+    // The `$invoke` of a closure literal's class, or nothing.
+    SymbolId invoke_of(const IrNode& literal) const {
+        const auto cls = closure_class(literal);
+        for (SymbolId id = 0; id < program_.symbols.size(); ++id)
+            if (program_.symbols[id].owner == cls && program_.symbols[id].kind == SymbolKind::Function &&
+                program_.symbols[id].name == "$invoke")
+                return id;
+        return no_symbol;
+    }
+
+    // E0462: the target an owner lends to a with_read or with_mut callback
+    // is the callback's parameter, and may not outlive the call. The escape
+    // walk of a `using` resource (E0475) checks it over the callback's body,
+    // except that a value of a deeply immutable type may leave, a task may
+    // not capture it at all, and a call that returns what it cannot describe
+    // (such as the result of a nested with_read) may return it. A named
+    // function given as the callback is called by the closure that names
+    // it, so its summary decides.
+    void lent_targets() const {
+        if (std::ranges::none_of(borrows_, [](const BorrowCall& borrow) { return borrow.literal != nullptr; })) return;
+        std::map<SymbolId, const IrBody*> bodies;
+        for (const auto& body : program_.bodies) bodies[body.owner] = &body;
+        const PurityAnalysis purity(program_);
+        EscapePolicy policy;
+        policy.joined_tasks = false;
+        policy.immutable_leaves = true;
+        policy.unknown_results_hold = true;
+        const BorrowCall* current = nullptr;
+        SymbolId target = no_symbol;
+        const EscapeWalker::Report report = [&](Escape kind, const Span& at, const std::string& callee) {
+            lent(kind, at, callee, *current, target);
+        };
+        EscapeWalker walker(program_, purity, report, policy);
+        for (const auto& borrow : borrows_) {
+            if (!borrow.literal) continue;
+            const auto invoke = invoke_of(*borrow.literal);
+            const auto body = bodies.find(invoke);
+            if (invoke == no_symbol || body == bodies.end() || program_.symbols[invoke].parameters.empty()) continue;
+            current = &borrow;
+            target = program_.symbols[invoke].parameters.front();
+            walker.walk(body->second->instructions, 0, {target});
+        }
+    }
+
+    [[noreturn]] void lent(Escape kind, const Span& at, const std::string& callee, const BorrowCall& borrow,
+                           SymbolId target) const {
+        const auto name = borrow.method->name.starts_with("with_read") ? std::string("with_read") : borrow.method->name;
+        std::string how;
+        switch (kind) {
+        case Escape::StoredOutside: how = "stored outside the callback"; break;
+        case Escape::Returned: how = "returned"; break;
+        case Escape::OuterBinding: how = "stored in a binding outside the callback"; break;
+        case Escape::Field: how = "stored in a field"; break;
+        case Escape::Element: how = "stored in an element"; break;
+        case Escape::Global: how = "stored in a global"; break;
+        case Escape::List: how = "stored in a list"; break;
+        case Escape::Sent: how = "sent on a channel"; break;
+        case Escape::CapturedRetained: how = "captured by a function value that '" + callee + "' retains"; break;
+        case Escape::Retained: how = "retained by '" + callee + "'"; break;
+        case Escape::FunctionValue: how = "passed to a function value, which may retain it"; break;
+        case Escape::KeptByClosure: how = "captured by a function value whose body keeps it"; break;
+        case Escape::Task: how = "captured by a task"; break;
+        }
+        const auto& item = program_.symbols[target].name;
+        throw Diagnostic(at, "'" + item + "' is lent to this " + name + " callback and cannot be " + how)
+            .with_code("E0462")
+            .label(borrow.call->operands.front().span, "this owner lends its target to the callback until it returns")
+            .note("the owner holds the only reference to its target; a reference kept after the callback could "
+                  "reach the target while the owner moves it or lends it again")
+            .help("keep a number, a string or a deeply immutable value read from it instead, or move the owner to "
+                  "keep the target");
     }
 
     // `defer owner.with_read(callback)` hoists the callback into a `$defer`
@@ -697,14 +781,6 @@ private:
     struct LoopFrame {
         std::vector<State> breaks;
         std::vector<State> continues;
-    };
-
-    // A with_read or with_mut call of an owner, with the closure literal it
-    // runs and the method.
-    struct BorrowCall {
-        const IrNode* call;
-        const IrNode* literal;
-        const IrSymbol* method;
     };
 
     const IrProgram& program_;

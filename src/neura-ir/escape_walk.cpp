@@ -5,8 +5,8 @@
 
 namespace neura {
 
-EscapeWalker::EscapeWalker(const IrProgram& program, const PurityAnalysis& purity, Report report)
-    : program_(program), purity_(purity), dispatch_(program), report_to_(std::move(report)) {
+EscapeWalker::EscapeWalker(const IrProgram& program, const PurityAnalysis& purity, Report report, EscapePolicy policy)
+    : program_(program), purity_(purity), dispatch_(program), report_to_(std::move(report)), policy_(policy) {
     for (SymbolId id = 0; id < program.symbols.size(); ++id)
         if (program.symbols[id].kind == SymbolKind::Function && program.symbols[id].name == "$invoke")
             invokes_.emplace(program.symbols[id].owner, id);
@@ -43,6 +43,33 @@ bool EscapeWalker::can_hold(const IrType& type) {
     default:
         return true;
     }
+}
+
+bool EscapeWalker::holds(const IrType& type) const {
+    return can_hold(type) && !(policy_.immutable_leaves && immutable_type(program_, type));
+}
+
+// Whether a function the call may run has a result its summary does not
+// describe.
+bool EscapeWalker::result_unknown(const IrNode& call, bool dispatched) const {
+    for (const auto target : dispatched ? dispatch_.of(call) : std::vector<SymbolId>{call.symbol}) {
+        if (target >= program_.symbols.size()) return true;
+        if (dispatched && !symbol(target).has_body && !symbol(target).external) continue;
+        const auto* summary = purity_.summary(target);
+        if (!summary || summary->result.unknown) return true;
+    }
+    return false;
+}
+
+// Whether the body of the closure class `cls` keeps what the closure
+// captured: its receiver.
+bool EscapeWalker::kept_by_closure(SymbolId cls) const {
+    const auto invoke = invokes_.find(cls);
+    if (invoke == invokes_.end()) return false;
+    IrNode call;
+    call.symbol = invoke->second;
+    const auto kind = retention(call, 0, false);
+    return kind == Retention::Elsewhere || kind == Retention::Unknown;
 }
 
 void EscapeWalker::escape(Escape kind, const Span& at, const std::string& callee) const {
@@ -156,9 +183,11 @@ EscapeWalker::Retention EscapeWalker::constructed(SymbolId init, std::size_t slo
 // result.
 bool EscapeWalker::call(const IrNode& node, std::size_t first_slot, bool dispatched) {
     bool result = false;
+    bool given = false;
     for (std::size_t i = 0; i < node.operands.size(); ++i) {
         const auto& operand = node.operands[i];
         if (!expression(operand)) continue;
+        given = true;
         const auto kind = node.op == IrOp::Allocate ? constructed(node.symbol, first_slot + i)
                                                     : retention(node, first_slot + i, dispatched);
         if (kind == Retention::NotRetained) continue;
@@ -171,7 +200,9 @@ bool EscapeWalker::call(const IrNode& node, std::size_t first_slot, bool dispatc
         if (operand.op == IrOp::MakeClosure) escape(Escape::CapturedRetained, operand.span, callee);
         escape(Escape::Retained, operand.span, callee);
     }
-    return result;
+    if (given && policy_.unknown_results_hold && node.op != IrOp::Allocate && result_unknown(node, dispatched))
+        result = true;
+    return result && (!policy_.immutable_leaves || holds(node.type));
 }
 
 // Whether the value of `node` may be the value or hold it.
@@ -179,11 +210,30 @@ bool EscapeWalker::expression(const IrNode& node) {
     switch (node.op) {
     case IrOp::Load:
         for (const auto& qualifier : node.operands) expression(qualifier);
-        return local(node.symbol) && scoped_.contains(node.symbol);
+        return local(node.symbol) && scoped_.contains(node.symbol) &&
+               (!policy_.immutable_leaves || holds(symbol(node.symbol).type));
     case IrOp::Call:
     case IrOp::ExternalCall:
-    case IrOp::Allocate:
         return call(node, 1, false);
+    case IrOp::Allocate: {
+        const bool held = call(node, 1, false);
+        // After specialization a closure literal is an allocation of its
+        // closure class, whose constructor takes the captures.
+        if (held && node.symbol < program_.symbols.size()) {
+            const auto cls = symbol(node.symbol).owner;
+            if (cls < program_.symbols.size() && symbol(cls).name.starts_with("$closure") &&
+                kept_by_closure(cls))
+                escape(Escape::KeptByClosure, node.span);
+        }
+        return held;
+    }
+    // A hook event yields the value it observes or admits.
+    case IrOp::HookRead:
+    case IrOp::HookAdmit: {
+        bool held = false;
+        for (const auto& operand : node.operands) held = expression(operand) || held;
+        return held;
+    }
     case IrOp::VirtualCall:
         return call(node, 0, true);
     case IrOp::CallClosure: {
@@ -191,7 +241,7 @@ bool EscapeWalker::expression(const IrNode& node) {
             if (expression(node.operands[i])) escape(Escape::FunctionValue, node.operands[i].span);
         // A function value that captured the value may return it.
         const bool held = !node.operands.empty() && expression(node.operands.front());
-        return held && can_hold(node.type);
+        return held && holds(node.type);
     }
     // A part of a value that holds the value may be the value.
     case IrOp::Field:
@@ -201,11 +251,19 @@ bool EscapeWalker::expression(const IrNode& node) {
     case IrOp::AnyUnpack: {
         bool held = false;
         for (const auto& operand : node.operands) held = expression(operand) || held;
-        return held && can_hold(node.type);
+        return held && holds(node.type);
     }
     case IrOp::Spawn: {
+        // Without joined tasks, a task's captures are checked before what
+        // its body does with them.
+        if (!policy_.joined_tasks && !node.operands.empty() &&
+            (node.operands.front().op == IrOp::Allocate || node.operands.front().op == IrOp::MakeClosure)) {
+            bool captured = false;
+            for (const auto& operand : node.operands.front().operands) captured = expression(operand) || captured;
+            if (captured) escape(Escape::Task, node.span);
+        }
         const bool held = !node.operands.empty() && expression(node.operands.front());
-        if (held && task_scopes_ == 0) escape(Escape::Task, node.span);
+        if (held && (task_scopes_ == 0 || !policy_.joined_tasks)) escape(Escape::Task, node.span);
         return false;
     }
     case IrOp::Append: {
@@ -238,12 +296,7 @@ bool EscapeWalker::expression(const IrNode& node) {
         bool held = false;
         for (const auto& operand : node.operands) held = expression(operand) || held;
         if (!held || node.symbol >= program_.symbols.size()) return held;
-        const auto invoke = invokes_.find(program_.symbols[node.symbol].owner);
-        if (invoke == invokes_.end()) return held;
-        IrNode call;
-        call.symbol = invoke->second;
-        const auto kind = retention(call, 0, false);
-        if (kind == Retention::Elsewhere || kind == Retention::Unknown) escape(Escape::KeptByClosure, node.span);
+        if (kept_by_closure(program_.symbols[node.symbol].owner)) escape(Escape::KeptByClosure, node.span);
         return held;
     }
     case IrOp::EnumConstruct:

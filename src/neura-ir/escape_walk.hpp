@@ -37,6 +37,21 @@ enum class Escape : std::uint8_t {
     Task,
 };
 
+// How a walk treats what may leave, where its users differ. The defaults are
+// the `using` block's.
+struct EscapePolicy {
+    // A spawn whose function value holds the value is accepted inside a task
+    // scope entered in the region, which joins it there.
+    bool joined_tasks = true;
+    // A value of a deeply immutable type (immutable_type, purity.hpp) may
+    // leave, even when it is the value or a part of it.
+    bool immutable_leaves = false;
+    // A call given the value, whose result the summary does not describe,
+    // such as one that returns what a function value returned, may return
+    // it.
+    bool unknown_results_hold = false;
+};
+
 // The escape walk of a value that may be used only inside one region of
 // code: a `using` resource (E0475, scoped_resources.cpp) and the target a
 // UniquePointer lends to its callback (E0462, ownership.cpp). It follows
@@ -54,7 +69,7 @@ public:
     // Retained and CapturedRetained.
     using Report = std::function<void(Escape, const Span&, const std::string& callee)>;
 
-    EscapeWalker(const IrProgram& program, const PurityAnalysis& purity, Report report);
+    EscapeWalker(const IrProgram& program, const PurityAnalysis& purity, Report report, EscapePolicy policy = {});
 
     // Walks `region` from `first` with `scoped` the bindings that hold the
     // value; they belong to the region, as do the locals it declares. The
@@ -69,6 +84,10 @@ private:
     const IrSymbol& symbol(SymbolId id) const { return program_.symbols[id]; }
     bool local(SymbolId id) const;
     static bool can_hold(const IrType& type);
+    // Whether a value of `type` can be or hold the value under the policy.
+    bool holds(const IrType& type) const;
+    bool result_unknown(const IrNode& call, bool dispatched) const;
+    bool kept_by_closure(SymbolId cls) const;
     void escape(Escape kind, const Span& at, const std::string& callee = {}) const;
     void statements(const std::vector<IrNode>& region);
     void statement(const IrNode& node);
@@ -81,6 +100,7 @@ private:
     const PurityAnalysis& purity_;
     DispatchTargets dispatch_;
     Report report_to_;
+    EscapePolicy policy_;
     // Each closure layout's `$invoke`.
     std::map<SymbolId, SymbolId> invokes_;
     // The bindings that may hold the value or a value retaining it, the

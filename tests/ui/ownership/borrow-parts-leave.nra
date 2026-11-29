@@ -1,0 +1,47 @@
+// Accepted: numbers, strings and deeply immutable values read from the
+// borrowed target may leave the callback; calls, function values and
+// nested borrows that only use it are fine.
+let.promote _ = import:Std.Core.Pointer;
+
+let Point = class (
+    export let x: int64 = 0;
+    export let label: string = "";
+    export let next: Point = nil;
+);
+
+.Immutable
+let Tag = class (
+    export last name: string;
+
+    export let init = func(text: string) {
+        name = text;
+    };
+);
+
+let Tagged = class (
+    export let tag: Tag = new Tag("first");
+);
+
+let x_of = func(point: Point) -> int64 => point.x;
+
+let apply = func(body: func() -> int64) -> int64 => body();
+
+let run = func(first: UniquePointer<Point>, second: UniquePointer<Point>, tagged: UniquePointer<Tagged>) -> int64 {
+    let x = first.with_read<int64>(func(point: Point) -> int64 => point.x);
+    let label = first.with_read<string>(func(point: Point) -> string => point.label);
+    let tag = tagged.with_read<Tag>(func(item: Tagged) -> Tag => item.tag);
+    let sum = first.with_read<int64>(func(point: Point) -> int64 {
+        let alias = point;
+        let read = apply(func() -> int64 => alias.x);
+        return x_of(point) + read + second.with_read<int64>(func(other: Point) -> int64 => other.x + point.x);
+    });
+    first.with_mut(func(point: Point) {
+        let fresh = new Point();
+        fresh.x = point.x + 1;
+        point.next = fresh;
+    });
+    if (label == tag.name) {
+        return x;
+    }
+    return x + sum;
+};

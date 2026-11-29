@@ -1,0 +1,18 @@
+// E0462 in a program with class hooks: reads of the hooked target are
+// hook events, and the target still may not leave its callback.
+let.promote _ = import:Std.Core.Pointer;
+
+let Point = class (
+    | get: instance;
+
+    export let x: int64 = 0;
+);
+
+let kept: Point = nil;
+
+let run = func(owner: UniquePointer<Point>) {
+    owner.with_mut(func(point: Point) {
+        let alias = point;
+        kept = alias;
+    });
+};
