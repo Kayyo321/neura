@@ -48,7 +48,7 @@ The rest insert, erase or truncate.
 | Focus | What it does |
 | --- | --- |
 | `results` | Overwrites the result type and result-word fields of the first function record in the `FUNC` section, which the writer never encodes out of range |
-| `append-run` | Swaps an operand of an existing `append-run` exit for another value of its type, or changes its kind; otherwise plants one with typed operands |
+| `append-run` | Swaps an operand of an existing `append-run` exit for another value of its type, or changes its kind; otherwise plants one with typed operands. Since the loader checks that a run is its loop's (NVR.md, "Managed list runs"), most of these are rejected there, so this focus now mostly tests that check; `clamps` covers the runtime's batches |
 | `kernels` | Swaps an operand of an existing kernel exit, or plants a kernel exit and a `KERN` entry naming a real kernel with random types |
 | `hooks` | Plants `hook-enter` and `hook-leave` exits with typed operands |
 
