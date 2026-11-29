@@ -1,4 +1,4 @@
-; expect: 139 retained cell storage is released by collection
+; expect: 139 pointer-owned storage is released by collection
 ; free-object on the storage handle that retain-cell-storage gave
 ; (NVR 1.11): the loader admits the operation in any function, and the
 ; runtime refuses to free through the alias (gap 10).

@@ -16,8 +16,8 @@ Each file is an image that a campaign of `neura_image_fuzz` mutated from a seed 
 | `09-trapped-invalid-class-hook-operation-no-event-of-this-frame-.nvr` | hooks | `ran-14-59` | trapped invalid class hook operation (no event of this frame is open (item 0 of a parallel map)) |
 | `10-trapped-invalid-class-hook-operation-no-event-of-this-frame-.nvr` | hooks | `ran-14-77` | trapped invalid class hook operation (no event of this frame is open (task 0)) |
 | `11-trapped-invalid-class-hook-operation-no-event-of-this-frame-.nvr` | hooks | `ran-14-137` | trapped invalid class hook operation (no event of this frame is open) |
-| `12-trapped-invalid-reference-handle-retained-cell-storage-is-re.nvr` | append-run | `ran-12-2520` | trapped invalid reference handle (retained cell storage is released by collection (task 0)) |
-| `13-trapped-invalid-reference-handle-retained-cell-storage-is-re.nvr` | append-run | `ran-12-306` | trapped invalid reference handle (retained cell storage is released by collection) |
+| `12-trapped-invalid-reference-handle-retained-cell-storage-is-re.nvr` | append-run | `ran-12-2520` | trapped invalid reference handle (pointer-owned storage is released by collection (task 0)) |
+| `13-trapped-invalid-reference-handle-retained-cell-storage-is-re.nvr` | append-run | `ran-12-306` | trapped invalid reference handle (pointer-owned storage is released by collection) |
 | `14-trapped-invalid-region-operation-token-n-is-not-a-live-regio.nvr` | none | `ran-15-14838` | trapped invalid region operation (token 1 is not a live region of this task (task 0)) |
 | `15-trapped-invalid-region-operation-token-n-is-not-a-live-regio.nvr` | none | `ran-15-29315` | trapped invalid region operation (token 4611686018427387904 is not a live region of this task) |
 | `16-trapped-invalid-task-operation-a-channel-capacity-is-not-neg.nvr` | kernels | `ran-13-9709` | trapped invalid task operation (a channel capacity is not negative (task 0)) |
