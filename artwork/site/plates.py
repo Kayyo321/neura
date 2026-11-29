@@ -51,8 +51,8 @@ EYE = ROOT / "artwork" / "logo-source.png"
 # dark plates go to site/assets/plates/, the light ones to plates/light/.
 THEMES = {
     # A Nissl stain: violet-black, with ink dithered between pink and blue.
-    "dark": {"GROUND": (0x09, 0x07, 0x0E), "INK": (0xD9, 0x4C, 0x8A), "BLUE": (0x4A, 0x5E, 0xE0),
-             "PALE": (0xE8, 0xE0, 0xEE)},
+    "dark": {"GROUND": (0x0A, 0x15, 0x80), "INK": (0x28, 0x46, 0xD6), "BLUE": (0x4C, 0x65, 0xCC),
+             "PALE": (0xF4, 0xD8, 0x84)},
     # A blueprint: a dark gritty blue, with ink dithered between the logo's slate and a bright blue, on paper.
     "light": {"GROUND": (0x16, 0x1B, 0xB4), "INK": (0x76, 0x80, 0x92), "BLUE": (0x4F, 0x63, 0xFF),
               "PALE": (0xF2, 0xF1, 0xEE)},
