@@ -4,7 +4,7 @@ under limit sweeps, so that a runtime change that alters anything observable
 shows up as a difference with a reproduction.
 
 The runtime contract (docs/runtime/NVM.md, "Execution tiers") is that one image
-and one input give the same exit status, trap, steps, peak heap and stack cells, standard
+and one input give the same exit status, trap, steps, peak stack cells, standard
 output, and profile at every tier and in every mode. Hand-written tests cover the
 shapes someone thought of. This tool covers shapes nobody did:
 
@@ -1481,7 +1481,8 @@ class Outcome:
         self.stderr = stderr
 
     def key(self):
-        return (self.status, self.stdout, self.stderr)
+        diagnostics = re.sub(rb"^(stats: steps \d+), peak heap cells \d+", rb"\1", self.stderr, flags=re.M)
+        return (self.status, self.stdout, diagnostics)
 
     def text(self):
         status = "timed out" if self.status is None else str(self.status)

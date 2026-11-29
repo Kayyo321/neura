@@ -211,7 +211,17 @@ def check_corpus_result(case, outcome):
         require(len(counters) == 1, f"{case.name}: missing runtime counters")
     if case.output_sha256:
         require(sha256(output).hexdigest() == case.output_sha256, f"{case.name}: frozen output changed")
-        require(counters == case.counters, f"{case.name}: frozen steps or heap changed")
+        require(tuple(steps for steps, _ in counters) == tuple(steps for steps, _ in case.counters),
+                f"{case.name}: frozen steps changed")
+
+
+def observable(case, outcome):
+    status, stdout, stderr = outcome
+    if case.command[0] == "test":
+        stdout = re.sub(rb"^(PASS [^\n]* \(steps \d+), peak heap cells \d+", rb"\1", stdout, flags=re.M)
+    else:
+        stderr = re.sub(rb"^(stats: steps \d+), peak heap cells \d+", rb"\1", stderr, flags=re.M)
+    return status, stdout, stderr
 
 
 def comparable(rows):
@@ -229,7 +239,8 @@ def pair(args, case, seed):
     sparse, trace, summaries = sample(args, case, seed, "compact", expected_variant=SPARSE_FRAMES)
     full, reference, totals = sample(args, case, seed, "full", expected_variant=STANDARD,
                                      env={"NEURA_TIER3_TEST_FULL_FRAMES": "1"})
-    require(sparse == full, f"{case.name}, seed {seed}: full and compact execution outcomes differ")
+    require(observable(case, sparse) == observable(case, full),
+            f"{case.name}, seed {seed}: full and compact execution outcomes differ")
     require_equal_frames(case, seed, trace, reference)
     require(comparable(summaries) == comparable(totals), f"{case.name}, seed {seed}: probe summaries differ")
     return sparse, trace, summaries
@@ -391,19 +402,20 @@ def diagnostics(args, seeds):
     captured_bits = {"fixture-nan": set(), "fixture-zero": set()}
     gc_roots = 0
     for case, expected, layouts in fixture_cases(args):
+        expected = observable(case, expected)
         if case.name == "fixture-resume":
             log = args.out_dir / f"{case.name}-audit"
             result = invoke(args, case.command, case.cwd, log, env={"NEURA_TIER3_TEST_FRAME_AUDIT": "1"})
             programs, ordinary = parse_audit(result.stderr, log)
             # Replay records would also change stderr with the seed unset.
-            require((result.returncode, result.stdout, ordinary) == expected,
+            require(observable(case, (result.returncode, result.stdout, ordinary)) == expected,
                     f"{case.name}: the unseeded audit differs from tier 0")
             audited = sum(row["checked_slots"] for row in programs)
             require(audited > 0, f"{case.name}: the liveness audit did not check any omitted slots")
             print(f"{case.name}: liveness audit checked {audited} omissions")
         for seed in seeds:
             outcome, trace, _ = pair(args, case, seed)
-            require(outcome == expected, f"{case.name}, seed {seed}: differs from tier 0")
+            require(observable(case, outcome) == expected, f"{case.name}, seed {seed}: differs from tier 0")
             omissions += sum(row["omitted"] for row in trace)
             bits, roots = recovered_values(trace, layouts)
             if case.name in captured_bits:
@@ -424,7 +436,8 @@ def diagnostics(args, seeds):
             )
             for name, variant, flags, env in modes:
                 outcome, events, _ = sample(args, case, seed, name, flags=flags, env=env, expected_variant=variant)
-                require(diagnostic_outcome(outcome) == expected, f"{name}, seed {seed}: differs from tier 0")
+                require(observable(case, diagnostic_outcome(outcome)) == expected,
+                        f"{name}, seed {seed}: differs from tier 0")
                 if name in {"tier-stats", "tier-stats-parallel"}:
                     timed = re.search(rb"^tier: time: ", outcome[2], re.M) is not None
                     require(timed == (name == "tier-stats"), f"{name}: unexpected tier clock state")
@@ -440,7 +453,7 @@ def diagnostics(args, seeds):
                 require(name == "region-check", f"{name}, seed {seed}: no diagnostic frame coverage")
                 witnessed, _, _ = sample(args, case, seed, "region-check-stats", flags=("--tier-stats",),
                                           env=env, expected_variant=variant)
-                require(diagnostic_outcome(witnessed) == expected and
+                require(observable(case, diagnostic_outcome(witnessed)) == expected and
                         re.search(rb"^tier: programs [1-9]\d* .*steps in programs [1-9]\d*", witnessed[2], re.M),
                         f"{name}, seed {seed}: no checkable program coverage")
                 print(f"{name}, seed {seed}: checked program execution without native frame probes")

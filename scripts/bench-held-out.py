@@ -9,7 +9,8 @@ For applications and task programs, build a separate image with each SDK,
 then time cold processes. Standard library suites use the normal `neura test`
 entry point, including compilation. Timings, CPU times and optional perf
 counts stay separate from instrumented diagnostics. Outputs must agree.
-Step counts and heap peaks must also agree unless --allow-cost-change is set.
+Step counts must also agree unless --allow-cost-change is set. The report
+retains heap peaks as observations.
 
     python3 scripts/bench-held-out.py --before build/base/neura --after build/neura \
         --only csv,worker-group --runs 5 --verify-tiers
@@ -68,7 +69,7 @@ def options():
     parser.add_argument("--tier", choices=("0", "1", "2"), default="2")
     parser.add_argument("--jit", choices=("off", "on"), default="on")
     parser.add_argument("--verify-tiers", action="store_true", help="also check each SDK's output and counters across tiers")
-    parser.add_argument("--allow-cost-change", action="store_true", help="allow changes to steps and, in the legacy comparison, peak heap cells")
+    parser.add_argument("--allow-cost-change", action="store_true", help="allow changes to logical steps")
     parser.add_argument("--no-perf", action="store_true")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "build" / "bench-held-out")
     result = parser.parse_args()
@@ -157,12 +158,12 @@ def measure(harness, case, executables, arguments, output_dir, perf):
                     continue
                 alternate = command_for(case, binary, images[label], tier, jit)
                 other = diagnostic(harness, case, alternate, output, False)
-                if observed["test_counters"] != other["test_counters"]:
+                if logical_counters(observed) != logical_counters(other):
                     raise SystemExit(f"bench-held-out: {name}: {label} differs at tier {tier}, jit {jit}")
     before, after = times["before"], times["after"]
-    counters_match = before["test_counters"] == after["test_counters"]
+    counters_match = logical_counters(before) == logical_counters(after)
     if not counters_match and not arguments.allow_cost_change:
-        raise SystemExit(f"bench-held-out: {name}: candidate steps or peak heap cells differ")
+        raise SystemExit(f"bench-held-out: {name}: candidate steps differ")
     wall_ratio = after["median_seconds"] / before["median_seconds"]
     cpu_ratio = after["median_cpu_seconds"] / before["median_cpu_seconds"]
     print(f"{name:16} wall {before['median_seconds']:.6f} -> {after['median_seconds']:.6f} s ({wall_ratio:.3f}x)"
@@ -172,6 +173,10 @@ def measure(harness, case, executables, arguments, output_dir, perf):
           f"   heap {before['peak_heap_cells']} -> {after['peak_heap_cells']}", flush=True)
     return {"fixture": case, "output_sha256": hashlib.sha256(output.encode()).hexdigest(),
             "counters_match": counters_match, "wall_ratio": wall_ratio, "cpu_ratio": cpu_ratio, **times}
+
+
+def logical_counters(row):
+    return [(counter.get("test"), counter["steps"]) for counter in row["test_counters"]]
 
 
 def main():

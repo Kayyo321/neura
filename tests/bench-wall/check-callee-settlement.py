@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 STATS = re.compile(rb"^stats: steps (\d+), peak heap cells (\d+)", re.MULTILINE)
+TRAP = re.compile(rb"^.+: trap: (.+)$", re.MULTILINE)
 REBUILDS = re.compile(rb"^tier 3 program (\d+) of function (\d+) \(callee settlement rebuild\):", re.MULTILINE)
 COMPILATION = re.compile(rb"^tier: native programs \d+ \(\d+ bytes of code, (\d+) calls inlined", re.MULTILINE)
 INLINE_REFUSAL = re.compile(rb"^tier: inline refusal [1-9]\d*: callee program not settled$", re.MULTILINE)
@@ -27,7 +28,8 @@ def run(binary, mode, image, *args, program_args=()):
     result = subprocess.run(command, env=environment, capture_output=True, timeout=30)
     stats = STATS.search(result.stderr)
     assert stats, ("missing step and heap statistics", mode, result.stderr[-1000:])
-    return result, (result.returncode, result.stdout, *stats.groups())
+    trap = TRAP.search(result.stderr)
+    return result, (result.returncode, result.stdout, stats[1], trap[1] if trap else None)
 
 
 def main():

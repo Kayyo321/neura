@@ -528,10 +528,19 @@
             if (global_initialized_[g] && d.differs(globals_[g], other.globals_[g], item)) return d.text;
         }
         if (d.differs(heap_.last_handle(), other.heap_.last_handle(), [] { return std::string("last handle"); }) ||
-            d.differs(live_cells_, other.live_cells_, [] { return std::string("live heap cells"); }) ||
-            d.differs(peak_cells_, other.peak_cells_, [] { return std::string("peak heap cells"); }) ||
-            d.differs(next_collection_, other.next_collection_, [] { return std::string("collection threshold"); }) ||
-            d.differs(live_stack_cells_, other.live_stack_cells_, [] { return std::string("live stack cells"); }) ||
+            d.differs(live_cells_, other.live_cells_, [] { return std::string("live heap cells"); }))
+            return d.text;
+        const auto valid_collection_metrics = [](const State& run) {
+            return run.live_cells_ <= run.peak_cells_ && run.peak_cells_ <= run.limits_.max_heap_cells &&
+                   run.next_collection_ <= run.limits_.max_heap_cells;
+        };
+        if (!valid_collection_metrics(*this) || !valid_collection_metrics(other))
+            return "heap accounting or collection threshold outside its bounds";
+        if (!uses_soft_collection_threshold() &&
+            (d.differs(peak_cells_, other.peak_cells_, [] { return std::string("peak heap cells"); }) ||
+             d.differs(next_collection_, other.next_collection_, [] { return std::string("collection threshold"); })))
+            return d.text;
+        if (d.differs(live_stack_cells_, other.live_stack_cells_, [] { return std::string("live stack cells"); }) ||
             d.differs(peak_stack_cells_, other.peak_stack_cells_, [] { return std::string("peak stack cells"); }) ||
             d.differs(region_serial_, other.region_serial_, [] { return std::string("regions entered"); }) ||
             d.differs(released_handles_.size(), other.released_handles_.size(),

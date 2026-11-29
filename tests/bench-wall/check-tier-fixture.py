@@ -84,16 +84,20 @@ def check(neura, image, case, base, mechanism):
     else:
         assert expected[3] is None, (argument, expected)
 
+    def observable(outcome):
+        status, output, (steps, _), trap = outcome
+        return status, output, steps, trap
+
     for tier in TIERS:
         dump = tier == NATIVE and mechanism is not None
         actual, detail = run(neura, image, tier, argument, dump=dump,
                              trace_resume=dump and mechanism[0].get("trace_resume", False))
-        assert actual == expected, (argument, tier, actual, expected)
+        assert observable(actual) == observable(expected), (argument, tier, actual, expected)
         if dump:
             verify_mechanism(neura, image, detail, *mechanism)
     if base:
         old, _ = run(base, image, NATIVE, argument)
-        assert old == expected, (argument, "base", old, expected)
+        assert observable(old) == observable(expected), (argument, "base", old, expected)
 
     if case.get("budget"):
         # Stop one charged step before the original fault, after warmup.
@@ -102,10 +106,10 @@ def check(neura, image, case, base, mechanism):
         assert limited[0] != 0 and limited[3] and b"step limit exceeded" in limited[3], (argument, limited)
         for tier in TIERS:
             actual, _ = run(neura, image, tier, argument, limit=limit)
-            assert actual == limited, (argument, tier, limit, actual, limited)
+            assert observable(actual) == observable(limited), (argument, tier, limit, actual, limited)
         if base:
             old, _ = run(base, image, NATIVE, argument, limit=limit)
-            assert old == limited, (argument, "base", limit, old, limited)
+            assert observable(old) == observable(limited), (argument, "base", limit, old, limited)
     print(f"{argument}: {expected[2][0]} steps, peak heap {expected[2][1]}, exit {expected[0]}")
 
 
@@ -131,7 +135,7 @@ def main():
                 mechanism = definition["mechanism"]
                 enabled = flags == mechanism["flags"] and case["argument"] == mechanism["argument"]
                 check(neura, image, case, base, (mechanism, args.expect_no_mechanism) if enabled else None)
-    print("Exact output, traps, steps and peak heap agreed across five tiers.")
+    print("Exact output, traps and steps agreed across five tiers.")
 
 
 if __name__ == "__main__":

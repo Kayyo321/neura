@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Capture what a set of programs observably does under one `neura` binary,
-or compare two captures byte for byte.
+or compare two captures after excluding the reported heap peak.
 
 A runtime change that must not change behaviour (docs/runtime/NVM.md: one
-image and one input give the same exits, trap text, steps, peak heap cells,
+image and one input give the same exits, trap text, steps,
 function steps, stdout, and traces in every mode) is checked by capturing
 with the binary built before the change and with the one built after it:
 
@@ -66,6 +66,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -466,21 +467,35 @@ def compare(args):
     left, right = Path(args.left), Path(args.right)
     names = sorted({p.name for p in left.iterdir() if p.is_file()} |
                    {p.name for p in right.iterdir() if p.is_file()})
+    test_cases = {name for name, _ in (*TEST_FILES, *EXTENDED_TEST_FILES)} | {"test-failing"}
+    test_cases.update(f"{name}.explored" for name, _ in SCHEDULE_TESTS)
+
+    def semantic_bytes(path):
+        data = path.read_bytes()
+        if path.suffix == ".stderr":
+            return re.sub(rb"^(stats: steps \d+), peak heap cells \d+", rb"\1", data, flags=re.M)
+        if path.suffix == ".stdout" and path.stem in test_cases:
+            return re.sub(rb"^(PASS [^\n]* \(steps \d+), peak heap cells \d+", rb"\1", data, flags=re.M)
+        return data
+
     different = []
+    digest = hashlib.sha256()
     for name in names:
         a, b = left / name, right / name
-        if not a.exists() or not b.exists() or a.read_bytes() != b.read_bytes():
+        if not a.exists() or not b.exists():
             different.append(name)
+            continue
+        expected, actual = semantic_bytes(a), semantic_bytes(b)
+        if expected != actual:
+            different.append(name)
+        digest.update(name.encode())
+        digest.update(expected)
     cases = len([n for n in names if n.endswith(".status")])
     if different:
         print(f"{len(different)} of {len(names)} files differ:")
         for name in different:
             print(f"  {name}")
         return 1
-    digest = hashlib.sha256()
-    for name in names:
-        digest.update(name.encode())
-        digest.update((left / name).read_bytes())
     print(f"identical: {cases} cases, {len(names)} files, sha256 {digest.hexdigest()[:16]}")
     return 0
 

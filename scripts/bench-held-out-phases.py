@@ -818,6 +818,13 @@ def measure(case, extension, args, sdks, harness, command_for, max_steps, manage
     observed = {label: logical(samples[0]["invocations"][0]["results"]) for label, samples in cold_verified.items()}
     require(observed["before"] == observed["after"] or args.allow_cost_change,
             f"{name}: ordered completion, traps or steps differ across SDKs")
+    heap_outcomes = {
+        label: [(item.get("id"), item["trap_kind"] == "heap limit exceeded")
+                for item in probe["prebuilt"]["invocations"][0]["results"]]
+        for label, probe in probes.items()
+    }
+    require(heap_outcomes["before"] == heap_outcomes["after"],
+            f"{name}: the bounded heap replay differs across SDKs")
     compiled = {label: [{"seconds": row["source_through_encoding_seconds"],
                          "cpu_seconds": row["source_through_encoding_cpu_seconds"]} for row in records]
                 for label, records in source.items()}

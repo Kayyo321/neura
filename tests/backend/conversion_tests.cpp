@@ -527,7 +527,6 @@ NEURA_TEST(conversion, inspection_preserves_hook_execution) {
     check_equal(console.output(), oracle.output, "hook trace while inspecting every block");
     check_equal(console.requests.size(), oracle.requests.size(), "host requests");
     check_equal(execution.steps(), oracle.result.steps, "steps");
-    check_equal(execution.peak_heap_cells(), oracle.result.peak_heap_cells, "peak heap cells");
     check_equal(execution.peak_stack_cells(), oracle.result.peak_stack_cells, "peak stack cells");
 }
 

@@ -5,6 +5,7 @@
 #include "nvr/format.hpp"
 #include "runner/runner.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <iomanip>
@@ -73,11 +74,14 @@ int main(int argc, char** argv) try {
         if (!result.completed || result.status || !errors.value.empty()) {
             throw std::runtime_error("warmed workload failed");
         }
+        if (result.peak_heap_cells > limits.max_heap_cells) {
+            throw std::runtime_error("warmed heap peak exceeds the limit");
+        }
+        cells = std::max(cells, result.peak_heap_cells);
         if (iteration == 0) {
             expected = output.value;
             steps = result.steps;
-            cells = result.peak_heap_cells;
-        } else if (output.value != expected || steps != result.steps || cells != result.peak_heap_cells) {
+        } else if (output.value != expected || steps != result.steps) {
             throw std::runtime_error("warmed workload result changed");
         }
         if (iteration >= warmups) std::cerr << "sample " << elapsed.count() << ' ' << cpu_seconds << '\n';

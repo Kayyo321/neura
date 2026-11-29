@@ -6,6 +6,7 @@
 #include "decompiler/assembly.hpp"
 #include "jit/tier3_native.hpp"
 #include "nvm/heap.hpp"
+#include "nvm/tier1.hpp"
 
 #include "neura_digest.h"
 #include "neura_hash.h"
@@ -355,6 +356,73 @@ NEURA_TEST(heap, scalar_elements_do_not_keep_objects_alive) {
         std::vector<std::uint64_t> handles;
         for (const auto& entry : run.entries) handles.push_back(entry.handle);
         check(handles == std::vector<std::uint64_t>{1, 4}, std::string(label) + ": the objects were collected");
+    }
+}
+
+NEURA_TEST(heap, hard_limit_traces_before_admitting_a_serial_allocation) {
+    const nvr::Value repeated{ValueKind::Constant, 6, 1};
+    auto image = scalar_elements_image(state_block(Op::RepeatCollection, 2, 1, {repeated, repeated}, 5));
+    image.constants[1].payload = {4, 1, 0, 0, 0, 0, 0, 0}; // 260 elements
+    constexpr std::uint32_t objects = 130;
+    auto& make = image.functions[1];
+    make.blocks.clear();
+    for (std::uint32_t block = 0; block < objects; ++block)
+        make.blocks.push_back(state_block(Op::AllocateObject, block + 1, 0));
+    make.blocks.push_back(return_block());
+    image = nvr::load(nvr::encode(image));
+
+    // At the list allocation, all 130 two-cell objects are dead. Only the
+    // one-cell argument array and the incoming 261-cell list need to fit.
+    const auto verify = [&](const std::string& mode, nvm::RunLimits limits) {
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            limits.max_heap_cells = 262;
+            limits.max_handles = objects + 2;
+            const auto accepted = finish(image, limits);
+            check(accepted.event.kind == nvm::Event::Kind::Completed, mode + ": " + describe(accepted, image));
+            check_equal(accepted.live, std::uint64_t{262}, mode + ": admitted cells");
+            check_equal(accepted.entries.size(), std::size_t{2}, mode + ": garbage was collected");
+            check_equal(accepted.entries.back().handle, std::uint64_t{objects + 2}, mode + ": next handle");
+
+            for (const std::uint64_t limit : {261, 260}) {
+                limits.max_heap_cells = limit;
+                const auto rejected = finish(image, limits);
+                const auto& trap = rejected.event.trap;
+                check(rejected.event.kind == nvm::Event::Kind::Trapped && trap.kind == nvm::TrapKind::HeapLimit &&
+                          trap.function == 0 && trap.block == 1,
+                      mode + ": the list fails at the hard bound");
+                check_equal(rejected.live, std::uint64_t{1}, mode + ": the full trace ran before the trap");
+            }
+
+            limits.max_heap_cells = 262;
+            limits.max_handles = objects + 1;
+            const auto exhausted = finish(image, limits);
+            check(exhausted.event.kind == nvm::Event::Kind::Trapped &&
+                      exhausted.event.trap.kind == nvm::TrapKind::HandleLimit &&
+                      exhausted.event.trap.function == 0 && exhausted.event.trap.block == 1,
+                  mode + ": collection does not reset the handle limit");
+        }
+    };
+    nvm::TierOptions options;
+    options.hint_after = 1;
+    options.region_after = 1;
+    options.native_after = 1;
+    options.programs = nvm::TierOptions::Programs::On;
+    options.tier3 = nvm::TierOptions::Tier3::Off;
+    nvm::TierCache regions(image, options);
+    nvm::RunLimits limits;
+    limits.jit = jit::Mode::Off;
+    limits.tier_cache = &regions;
+    for (const std::uint8_t tier : {0, 1, 2}) {
+        limits.tier = tier;
+        verify("tier " + std::to_string(tier), limits);
+    }
+    if (nvm::tier_ceiling() >= 2 && jit::native::supported()) {
+        limits.jit = jit::Mode::On;
+        verify("tier 2 with JIT", limits);
+        options.tier3 = nvm::TierOptions::Tier3::Native;
+        nvm::TierCache native(image, options);
+        limits.tier_cache = &native;
+        verify("native tier 3", limits);
     }
 }
 

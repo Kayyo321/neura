@@ -294,10 +294,13 @@ def cold_runs(commands, out, args, perf):
         row = summary(values)
         row["build_seconds"] = build_seconds
         if is_neura:
-            for key in ("steps", "peak_heap_cells"):
-                if len({sample[key] for sample in values}) != 1:
-                    fail(f"{label}: {key} differs between runs")
-                row[key] = values[0][key]
+            if len({sample["steps"] for sample in values}) != 1:
+                fail(f"{label}: steps differ between runs")
+            row["steps"] = values[0]["steps"]
+            row["peak_heap_cells"] = max(sample["peak_heap_cells"] for sample in values)
+            heap_limit = getattr(args, "max_heap_cells", None)
+            if heap_limit is not None and row["peak_heap_cells"] > heap_limit:
+                fail(f"{label}: observed peak exceeds the heap limit")
             if args.diagnostics:
                 proc = checked(command[:2] + ["--tier-stats"] + command[2:], out, label, env)
                 text = proc.stderr.decode()
@@ -533,9 +536,8 @@ def main():
             if native is None:
                 native = native_available(neura, out, image)
             rows, expected = cold_runs(tier_commands(command, build_seconds, native), out, args, perf)
-            metrics = {(row["steps"], row["peak_heap_cells"]) for row in rows.values()}
-            if len(metrics) != 1:
-                fail(f"{name}: tiers disagree on steps or peak heap cells")
+            if len({row["steps"] for row in rows.values()}) != 1:
+                fail(f"{name}: tiers disagree on steps")
             entry = {"name": name, "size": size, "output": expected, **rows}
         else:
             if args.track == "warmed":

@@ -29,7 +29,8 @@ def execution(neura, image, mode, argument, limit):
     command = [str(neura), "run", "--runtime=off", "--gpu=off", "--stats", *options,
                *limits, str(image), "--", argument]
     process = subprocess.run(command, cwd=ROOT, env=dict(os.environ, **env), capture_output=True)
-    return process.returncode, process.stdout, process.stderr
+    diagnostics = re.sub(rb"^(stats: steps \d+, peak heap cells )\d+", rb"\g<1>0", process.stderr, flags=re.M)
+    return process.returncode, process.stdout, diagnostics
 
 
 def verify_nil_inlining(neura, image, functions, expect_inlined):

@@ -381,7 +381,8 @@ std::pair<std::vector<std::uint64_t>, nvm::Event::Kind> heap_after(const nvr::Im
 // the lists. The heap each tier-3 mode leaves is the one tier 0 leaves.
 NEURA_TEST(tier3, inline_allocations_and_appends_leave_the_heap_the_reference_leaves_word_for_word) {
     const auto image = build_program({backend_dir(environment) / "tier3" / "alloc.nra"});
-    for (const std::uint64_t cells : {std::uint64_t{1} << 26, std::uint64_t{700}, std::uint64_t{3000}}) {
+    constexpr std::uint64_t tight_heap = 700;
+    for (const std::uint64_t cells : {std::uint64_t{1} << 26, tight_heap, std::uint64_t{3000}}) {
         auto reference_limits = heap_limits(0);
         reference_limits.max_heap_cells = cells;
         const auto reference = heap_after(image, reference_limits);
@@ -412,7 +413,9 @@ NEURA_TEST(tier3, inline_allocations_and_appends_leave_the_heap_the_reference_le
                                     stats.native.slow_appends};
             if (heap_mode == nvm::TierOptions::Tier3::Interp) interpreted = counts;
             else check(counts == interpreted, label + ": the fast and slow paths ran as often as on the IR interpreter");
-            check(stats.native.slow_allocations > 0 && stats.native.slow_appends > 0, label + ": the slow paths ran");
+            if (cells == tight_heap)
+                check(stats.native.slow_allocations > 0 && stats.native.slow_appends > 0,
+                      label + ": the bounded heap exercises the slow paths");
             if (heap_mode == nvm::TierOptions::Tier3::Native && machine_code_runs()) {
                 check_equal(stats.native_mode, std::string("native"), label + ": machine code ran");
             }

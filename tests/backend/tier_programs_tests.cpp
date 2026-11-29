@@ -824,17 +824,18 @@ NEURA_TEST(tier, aggregate_collections_run_in_every_tier) {
     // collections. Tier 2 and tier 3 decline every operation on such a
     // collection themselves (docs/design/Storage030.md, "Images and runtime"):
     // component reads and writes inside the program, the allocations, appends
-    // and removals as helpers. Every mode must end with the reference run's
-    // output, steps and peak heap.
+    // and removals as helpers. Each mode must match the reference output and
+    // steps under a heap limit that requires collecting the discarded objects.
     const auto image = aggregate_image(environment);
-    const auto reference = run_captured(image, limits_at(0));
+    const auto bound_heap = [](nvm::RunLimits& limits) { limits.max_heap_cells = 1500; };
+    auto bounded_reference = limits_at(0);
+    bound_heap(bounded_reference);
+    const auto reference = run_captured(image, bounded_reference);
     check(reference.result.completed, "the image runs at tier 0");
     check_equal(reference.output, std::string{aggregate_output}, "tier 0 output");
-    // Garbage alone is over 4000 cells, so the peak shows that collections ran,
-    // and the output that they kept every component's referent.
-    check(reference.result.peak_heap_cells < 1500, "collections ran: peak " +
-                                                       std::to_string(reference.result.peak_heap_cells));
-    check_same(run_captured(image, limits_at(0)), reference, "a second tier 0 run");
+    // Garbage alone exceeds 4,000 cells. Completion under the bound confirms
+    // reclamation, and the output checks that the components retained their referents.
+    check_same(run_captured(image, bounded_reference), reference, "a second tier 0 run");
     using Tier3 = nvm::TierOptions::Tier3;
     for (const auto tier3 : {Tier3::Off, Tier3::Interp, Tier3::Native}) {
         for (const bool programs : {false, true}) {
@@ -846,7 +847,7 @@ NEURA_TEST(tier, aggregate_collections_run_in_every_tier) {
                 std::string("tier3 ") + (tier3 == Tier3::Off ? "off" : tier3 == Tier3::Interp ? "interp" : "native") +
                 (programs ? " with programs" : " with regions");
             nvm::TierCache cache(image, options);
-            compare_with_tier_0(image, cache, label, {});
+            compare_with_tier_0(image, cache, label + " with a bounded heap", {}, bound_heap);
             compare_with_tier_0(image, cache, label + " again", {});
             if (programs && programs_run()) {
                 const auto counts = cache.statistics();
@@ -993,24 +994,24 @@ NEURA_TEST(tier, storage_regions_run_in_every_tier) {
     // entries that hold the only references to heap objects across collections. Function
     // programs of tier 2 and tier 3 run every region operation as a helper through the reference
     // state, and the return of a function that enters a region releases what its frame left
-    // open, so every mode must end with the reference run's output, steps, peak heap cells and
-    // peak stack cells.
+    // open, so every mode must match the reference output, steps and peak stack cells.
     const auto image = region_image(environment);
-    const auto reference = run_captured(image, limits_at(0));
+    const auto bound_heap = [](nvm::RunLimits& limits) { limits.max_heap_cells = 400; };
+    auto bounded_reference = limits_at(0);
+    bound_heap(bounded_reference);
+    const auto reference = run_captured(image, bounded_reference);
     check(reference.result.completed, "the image runs at tier 0");
     check_equal(reference.output, std::string{region_output}, "tier 0 output");
     // The region of the loop is one iteration's 51 cells and the array of F17 grows to 40 * 4.
     check_equal(reference.result.peak_stack_cells, std::uint64_t{160}, "peak stack cells");
     check_equal(reference.result.live_stack_cells, std::uint64_t{0}, "no region cell outlives the run");
-    check(reference.result.peak_heap_cells < 400, "collections ran: peak " +
-                                                      std::to_string(reference.result.peak_heap_cells));
-    check_same(run_captured(image, limits_at(0)), reference, "a second tier 0 run");
+    check_same(run_captured(image, bounded_reference), reference, "a second tier 0 run");
     using Tier3 = nvm::TierOptions::Tier3;
     for (const auto tier3 : {Tier3::Off, Tier3::Interp, Tier3::Native}) {
         for (const bool programs : {false, true}) {
             const auto label = region_mode_label(tier3, programs);
             nvm::TierCache cache(image, region_mode(tier3, programs));
-            compare_with_tier_0(image, cache, label, {});
+            compare_with_tier_0(image, cache, label + " with a bounded heap", {}, bound_heap);
             compare_with_tier_0(image, cache, label + " again", {});
             if (programs && programs_run()) {
                 const auto counts = cache.statistics();
