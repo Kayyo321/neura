@@ -35,6 +35,9 @@ enum class Escape : std::uint8_t {
     KeptByClosure,
     // Captured by a task that may outlive the region.
     Task,
+    // Captured by a function value that returns it, given to a callee that
+    // may keep what the function value returns.
+    ReturnedToCallee,
 };
 
 // How a walk treats what may leave, where its users differ. The defaults are
@@ -50,6 +53,11 @@ struct EscapePolicy {
     // such as one that returns what a function value returned, may return
     // it.
     bool unknown_results_hold = false;
+    // A function value that returns what it captured may be given only to
+    // the trusted pointer library, whose borrow methods return what their
+    // callback returns: another callee may keep it, which no summary
+    // records (a function value's result is unknown to its caller).
+    bool closure_results_escape = false;
 };
 
 // The escape walk of a value that may be used only inside one region of
@@ -94,6 +102,7 @@ private:
     bool holds(const IrType& type) const;
     bool result_unknown(const IrNode& call, bool dispatched) const;
     bool kept_by_closure(SymbolId cls) const;
+    bool returns_capture(const IrNode& literal) const;
     void capture(const IrNode& literal, SymbolId cls) const;
     void escape(Escape kind, const Span& at, const std::string& callee = {}) const;
     void statements(const std::vector<IrNode>& region);

@@ -37,6 +37,7 @@ std::string how(Escape kind, const std::string& callee) {
     case Escape::KeptByClosure: return "captured by a function value whose body keeps it";
     case Escape::Task:
         return "captured by a task that is not joined inside the block: put the 'scope' inside the 'using' block";
+    case Escape::ReturnedToCallee: return "captured by a function value that returns it to '" + callee + "'";
     }
     return "used outside it";
 }

@@ -205,7 +205,9 @@ private:
     // walk of a `using` resource (E0475) checks it over the callback's body,
     // except that a value of a deeply immutable type may leave, a task may
     // not capture it at all, and a call that returns what it cannot describe
-    // (such as the result of a nested with_read) may return it. A named
+    // (such as the result of a nested with_read) may return it, and a
+    // function value that returns the target is given only to a borrow
+    // method of the pointer library, which returns what it returns. A named
     // function given as the callback is called by the closure that names
     // it, so its summary decides.
     void lent_targets() const {
@@ -217,6 +219,7 @@ private:
         policy.joined_tasks = false;
         policy.immutable_leaves = true;
         policy.unknown_results_hold = true;
+        policy.closure_results_escape = true;
         const BorrowCall* current = nullptr;
         SymbolId target = no_symbol;
         const EscapeWalker::Report report = [&](Escape kind, const Span& at, const std::string& callee) {
@@ -309,6 +312,7 @@ private:
         case Escape::FunctionValue: how = "passed to a function value, which may retain it"; break;
         case Escape::KeptByClosure: how = "captured by a function value whose body keeps it"; break;
         case Escape::Task: how = "captured by a task"; break;
+        case Escape::ReturnedToCallee: how = "captured by a function value that returns it to '" + callee + "'"; break;
         }
         const auto& item = program_.symbols[target].name;
         throw Diagnostic(at, "'" + item + "' is lent to this " + name + " callback and cannot be " + how)

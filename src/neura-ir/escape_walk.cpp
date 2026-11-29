@@ -1,5 +1,7 @@
 #include "escape_walk.hpp"
 
+#include "pointer_safety.hpp"
+
 #include <algorithm>
 #include <utility>
 
@@ -78,6 +80,17 @@ void EscapeWalker::capture(const IrNode& literal, SymbolId cls) const {
     if (!report_ || !captured_) return;
     const auto invoke = invokes_.find(cls);
     captured_(literal, invoke == invokes_.end() ? no_symbol : invoke->second);
+}
+
+// Whether a closure literal's body returns what it captured.
+bool EscapeWalker::returns_capture(const IrNode& literal) const {
+    if ((literal.op != IrOp::Allocate && literal.op != IrOp::MakeClosure) || literal.symbol >= program_.symbols.size())
+        return false;
+    const auto invoke = invokes_.find(symbol(literal.symbol).owner);
+    if (invoke == invokes_.end() || !holds(symbol(invoke->second).type)) return false;
+    IrNode call;
+    call.symbol = invoke->second;
+    return retention(call, 0, false) == Retention::ByResult;
 }
 
 void EscapeWalker::escape(Escape kind, const Span& at, const std::string& callee) const {
@@ -196,6 +209,14 @@ bool EscapeWalker::call(const IrNode& node, std::size_t first_slot, bool dispatc
         const auto& operand = node.operands[i];
         if (!expression(operand)) continue;
         given = true;
+        if (policy_.closure_results_escape && returns_capture(operand)) {
+            if (node.symbol < program_.symbols.size() && trusted_pointer_declaration(program_, node.symbol)) {
+                result = true;
+                continue;
+            }
+            const auto& callee = node.symbol < program_.symbols.size() ? symbol(node.symbol).name : std::string("?");
+            escape(Escape::ReturnedToCallee, operand.span, callee);
+        }
         const auto kind = node.op == IrOp::Allocate ? constructed(node.symbol, first_slot + i)
                                                     : retention(node, first_slot + i, dispatched);
         if (kind == Retention::NotRetained) continue;
