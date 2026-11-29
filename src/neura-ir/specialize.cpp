@@ -192,6 +192,7 @@ public:
             }
             auto attributes = specialized_attributes(program_.symbols[id].attributes, context, span);
             program_.symbols[id].attributes = std::move(attributes);
+            specialize_default_variant(id);
         }
         for (std::size_t i = 0; i < original_bodies_; ++i) {
             const auto owner = program_.bodies[i].owner;
@@ -366,6 +367,23 @@ private:
         const auto span = program_.symbols[id].span;
         auto attributes = specialized_attributes(program_.symbols[id].attributes, context, span);
         program_.symbols[id].attributes = std::move(attributes);
+        specialize_default_variant(id);
+    }
+
+    // A parameter's default `Optional<int>.None` names the variant of the
+    // generic enum as written. Like a Reference to it in a body, the default
+    // names that variant's copy in the enum instance that is the parameter's
+    // (already specialized) type. A variant of a non-generic enum stays.
+    void specialize_default_variant(SymbolId parameter) {
+        if (program_.symbols[parameter].kind != SymbolKind::Parameter) return;
+        const auto type = program_.symbols[parameter].type;
+        if (type.kind != TypeKind::Enum || type.symbol == no_symbol) return;
+        const auto count = program_.symbols[parameter].attributes.size();
+        for (std::size_t i = 0; i < count; ++i) {
+            if (program_.symbols[parameter].attributes[i].id != AttributeId::ParameterDefaultVariant) continue;
+            const auto variant = member_of(program_.symbols[parameter].attributes[i].value.symbol, type.symbol);
+            program_.symbols[parameter].attributes[i].value.symbol = variant;
+        }
     }
 
     IrType callable_type(const IrType& signature, const Span& span) {

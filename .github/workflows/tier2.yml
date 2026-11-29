@@ -52,6 +52,14 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNEURA_TEST_TIMEOUT_SCALE=12 -DNEURA_TEST_FRAME_HOOKS=ON
 
+      # The configured CTest inventory, for the expected-inventory check
+      # (docs/ContinuousIntegration.md, "Test inventories").
+      - name: Save the test inventory
+        continue-on-error: true
+        run: |
+          ctest --test-dir build --show-only=json-v1 > build/ctest-inventory.json
+          python3 -c "import json, sys; print(len(json.load(open(sys.argv[1], encoding='utf-8'))['tests']), 'tests registered')" build/ctest-inventory.json
+
       - name: Build
         run: cmake --build build --parallel "$(nproc)" 2>&1 | tee build/build.log
 
@@ -63,6 +71,15 @@ jobs:
           ctest --test-dir build --parallel "$(nproc)" --no-tests=error
           --output-on-failure --output-junit ctest-junit.xml
 
+      # docs/ContinuousIntegration.md, "Test inventories"
+      - name: Require every inventoried test to have run
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-test-inventory.py ran tests/inventory/tier2-linux-arm64.txt build/ctest-inventory.json build/ctest-junit.xml
+
+      - name: Require the registered tests to match the inventory
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-test-inventory.py registered tests/inventory/tier2-linux-arm64.txt build/ctest-inventory.json
+
       - name: Upload the build log and the test report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -70,6 +87,7 @@ jobs:
           name: tier2-linux-arm64
           path: |
             build/build.log
+            build/ctest-inventory.json
             build/ctest-junit.xml
             build/Testing/Temporary/LastTest.log
           if-no-files-found: warn
@@ -87,12 +105,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Each leaves out what its inventory marks `not run`: both leave out
+          # server-sql-postgres, which starts its servers in Docker, which the
+          # macOS runners lack, and x86-64 also the slowest crypto suites.
           - architecture: arm64
             runner: macos-15
-            exclude: "^$"
+            inventory: tests/inventory/tier2-macos-arm64.txt
           - architecture: x86-64
             runner: macos-15-intel
-            exclude: "^(stdlib-crypto-advanced|stdlib-crypto-asymmetric|stdlib-crypto-pqc(-.*)?)$"
+            inventory: tests/inventory/tier2-macos-x86_64.txt
     env:
       NEURA_LIBCLANG_REQUIRED: "1"
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -106,8 +127,26 @@ jobs:
 
       - name: Install the build dependencies
         run: |
-          brew install libffi pkgconf gnu-tar
+          brew install libffi pkgconf gnu-tar gnupg
           echo "PKG_CONFIG_PATH=$(brew --prefix libffi)/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      # The server components of the release archives (TLS, HTTP/2 and the
+      # PostgreSQL provider), as in tier1.yml's Linux job, so the macOS HTTPS,
+      # HTTP/2, TLS-material and PostgreSQL tests run in this job. Without
+      # them, macOS-only TLS and HTTP/2 failures reached no CI job
+      # (lanes/net-b RETURN-01, BF1 to BF3). The built libraries are cached
+      # under a key of the runner, the component lock and the script that
+      # builds them; release.yml rebuilds them from verified sources every time.
+      - name: Restore the server components
+        id: server-components
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/server-components
+          key: server-components-${{ runner.os }}-${{ runner.arch }}-${{ matrix.runner }}-${{ hashFiles('packaging/server-components.lock.toml', 'packaging/build-server-components.sh', 'packaging/server-component-keys/*.asc') }}
+
+      - name: Build the server components
+        if: ${{ steps.server-components.outputs.cache-hit != 'true' }}
+        run: sh packaging/build-server-components.sh --jobs "$(sysctl -n hw.ncpu)" "$HOME/server-components"
 
       - name: Describe the machine
         run: |
@@ -118,24 +157,47 @@ jobs:
           xcode-select --print-path
 
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNEURA_TEST_TIMEOUT_SCALE=12 -DNEURA_TEST_FRAME_HOOKS=ON
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNEURA_TEST_TIMEOUT_SCALE=12 -DNEURA_TEST_FRAME_HOOKS=ON
+          -DNEURA_ENABLE_SERVER_TLS=ON "-DOPENSSL_ROOT_DIR=$HOME/server-components/openssl"
+          "-DOPENSSL_INCLUDE_DIR=$HOME/server-components/openssl/include"
+          -DNEURA_ENABLE_SERVER_HTTP2=ON "-DNEURA_NGHTTP2_ROOT=$HOME/server-components/nghttp2"
+          -DNEURA_ENABLE_POSTGRES=ON "-DNEURA_LIBPQ_SOURCE=$HOME/server-components/postgresql"
+          "-DNEURA_LIBPQ_BUILD=$HOME/server-components/postgresql"
+          "-DNEURA_COMPONENT_LICENSES=$HOME/server-components/licenses"
+          "-DNEURA_SERVER_TEST_OPENSSL=$HOME/server-components/openssl/bin/openssl"
+
+      # The configured CTest inventory, for the expected-inventory check
+      # (docs/ContinuousIntegration.md, "Test inventories").
+      - name: Save the test inventory
+        continue-on-error: true
+        run: |
+          ctest --test-dir build --show-only=json-v1 > build/ctest-inventory.json
+          python3 -c "import json, sys; print(len(json.load(open(sys.argv[1], encoding='utf-8'))['tests']), 'tests registered')" build/ctest-inventory.json
 
       - name: Build
         run: cmake --build build --parallel "$(sysctl -n hw.ncpu)" 2>&1 | tee build/build.log
 
       - name: Test
         env:
-          EXCLUDE: ${{ matrix.exclude }}
-        run: >
-          ctest --test-dir build --parallel "$(sysctl -n hw.ncpu)" --no-tests=error
-          --output-on-failure --output-junit ctest-junit.xml -E "$EXCLUDE"
+          INVENTORY: ${{ matrix.inventory }}
+        run: |
+          selection=$(python3 scripts/check-test-inventory.py select "$INVENTORY")
+          ctest --test-dir build --parallel "$(sysctl -n hw.ncpu)" --no-tests=error \
+            --output-on-failure --output-junit ctest-junit.xml -R "$selection"
 
-      # 174 = the historical 180-test floor on Linux without a GPU, less the 6
-      # that need the Linux native launcher (native-build, native-run,
-      # native-container, native-policy, native-install, native-c-import).
-      - name: Require every test to have run
+      # docs/ContinuousIntegration.md, "Test inventories"
+      - name: Require every inventoried test to have run
         if: ${{ !cancelled() }}
-        run: python3 scripts/check-test-report.py build/ctest-junit.xml --minimum 174
+        env:
+          INVENTORY: ${{ matrix.inventory }}
+        run: python3 scripts/check-test-inventory.py ran "$INVENTORY" build/ctest-inventory.json build/ctest-junit.xml
+
+      - name: Require the registered tests to match the inventory
+        if: ${{ !cancelled() }}
+        env:
+          INVENTORY: ${{ matrix.inventory }}
+        run: python3 scripts/check-test-inventory.py registered "$INVENTORY" build/ctest-inventory.json
 
       - name: Upload the build log and the test report
         if: ${{ !cancelled() }}
@@ -144,6 +206,7 @@ jobs:
           name: tier2-macos-${{ matrix.architecture }}
           path: |
             build/build.log
+            build/ctest-inventory.json
             build/ctest-junit.xml
             build/Testing/Temporary/LastTest.log
           if-no-files-found: warn
@@ -186,11 +249,14 @@ jobs:
       # launcher and the static dispatcher are left out of this configuration.
       # Every time limit is multiplied by 6: at the usual limits 28 tests of
       # the 0.3.0 suite ran out of time here without a sanitizer report. With
-      # the scale, backend-reference gets 5.5 hours (it ran for more than 3),
-      # decompiler-behavior 3 hours (it took 2.6), program-fuzz 2 hours
-      # (it took 1) and lifetime-programs 5 hours (3 were not enough while it
-      # decompiled every image; with NEURA_TEST_SANITIZERS it decompiles only
-      # where a check needs the names).
+      # the scale, each backend-reference-library shard inherits the former
+      # suite's 5.5-hour limit (it ran for more than 3),
+      # each decompiler behavior case inherits 3 hours (the former suite took
+      # 2.6), and program-fuzz 2 hours
+      # (it took 1), and expressions-equivalence 1 hour (it reached its former
+      # 30 minutes). Keep the previous lifetime suite limit of 5 hours for
+      # each independent fixture until the split entries have sanitizer data.
+      # With NEURA_TEST_SANITIZERS they decompile only where a check needs the names.
       - name: Configure
         run: >
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNEURA_TEST_FRAME_HOOKS=ON
@@ -201,6 +267,7 @@ jobs:
           -DNEURA_DECOMPILER_BEHAVIOR_TEST_TIMEOUT=1800
           -DNEURA_PROGRAM_FUZZ_TEST_TIMEOUT=1200
           -DNEURA_LIFETIME_PROGRAMS_TEST_TIMEOUT=3000
+          -DNEURA_EXPRESSIONS_EQUIVALENCE_TEST_TIMEOUT=600
           "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
           "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
           "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
@@ -217,7 +284,7 @@ jobs:
       # busy").
       #
       # The stack is raised to 1 GiB because sanitized frames are several
-      # times larger: backend-reference runs test programs 400 calls deep in
+      # times larger: the reference library shards run test programs 400 calls deep in
       # an evaluator that recurses on the native stack, and overflows the
       # default 8 MiB before the evaluator's own depth limit stops it.
       #
@@ -246,15 +313,29 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  # Each preset runs in three jobs of one build each: shard 1 runs every
+  # entry but the crypto suites that had never run on Windows before 0.3.1,
+  # and shards 2 and 3 share those by their estimated Windows times
+  # (docs/ContinuousIntegration.md, "Test inventories").
   windows:
-    name: Build and test (Windows ${{ matrix.preset }})
+    name: Build and test (Windows ${{ matrix.preset }}, shard ${{ matrix.shard }} of 3)
     runs-on: windows-2022
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
         preset: [windows-msvc, windows-clang-cl]
+        shard: [1, 2, 3]
+    env:
+      INVENTORY: tests/inventory/tier2-${{ matrix.preset }}.txt
+      WEIGHTS: tests/inventory/windows-weights.txt
+      DEDICATED: "^stdlib-crypto-(asymmetric|advanced|pqc)"
+      SHARDING: --shards 3 --dedicated-shards 2
+      SHARD: ${{ matrix.shard }}
+      PARALLEL: ${{ matrix.shard >= 2 && '4' || '6' }}
     steps:
+      - name: Record when the job started
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - name: Keep LF line endings before checkout
         shell: pwsh
         run: git config --global core.autocrlf false
@@ -267,6 +348,13 @@ jobs:
         uses: ./.github/actions/windows
       - name: Configure
         run: cmake --preset '${{ matrix.preset }}' -DNEURA_TEST_TIMEOUT_SCALE=12 -DNEURA_TEST_FRAME_HOOKS=ON
+      # The configured CTest inventory, for the expected-inventory check
+      # (docs/ContinuousIntegration.md, "Test inventories").
+      - name: Save the test inventory
+        continue-on-error: true
+        run: |
+          ctest --test-dir build-${{ matrix.preset }} --show-only=json-v1 > build-${{ matrix.preset }}/ctest-inventory.json
+          python -c "import json, sys; print(len(json.load(open(sys.argv[1], encoding='utf-8'))['tests']), 'tests registered')" build-${{ matrix.preset }}/ctest-inventory.json
       - name: Build
         run: cmake --build --preset '${{ matrix.preset }}' --parallel 4 2>&1 | tee build-${{ matrix.preset }}/build.log
       - name: Require an MSVC build without Neura compiler warnings
@@ -278,25 +366,31 @@ jobs:
           python scripts/check-windows-binaries.py build-${{ matrix.preset }}
           python scripts/check-core-closure.py build-${{ matrix.preset }}
           sh scripts/check-kernels.sh build-${{ matrix.preset }}
-      # The crypto suites that x86-64 macOS leaves out are left out here too:
-      # without the JIT stdlib-crypto-asymmetric alone runs for hours
-      # (docs/ContinuousIntegration.md, "Tests that run on fewer targets").
-      # 321 = the 327 tests CMake registers on Windows, less those 6.
+      # CTest stops every test still running 340 minutes after the job
+      # started, so the report is written, checked and uploaded in time.
       - name: Test
-        run: >
-          ctest --test-dir build-${{ matrix.preset }} --parallel 6 --no-tests=error
-          --output-on-failure --output-junit ctest-junit.xml
-          -E "^(stdlib-crypto-advanced|stdlib-crypto-asymmetric|stdlib-crypto-pqc(-.*)?)$"
-      - name: Require every registered test to have run
+        run: |
+          # SHARDING holds no shell pattern characters, so it splits into words.
+          selection=$(python scripts/check-test-inventory.py select "$INVENTORY" $SHARDING --shard "$SHARD" --weights "$WEIGHTS" --dedicated "$DEDICATED")
+          stop=$(date -d "@$((JOB_START + 340 * 60))" +%H:%M:%S)
+          ctest --test-dir build-${{ matrix.preset }} --parallel "$PARALLEL" --no-tests=error \
+            --output-on-failure --output-junit ctest-junit.xml -R "$selection" --stop-time "$stop"
+      - name: Require every test of this shard to have run
         if: ${{ !cancelled() }}
-        run: python scripts/check-test-report.py build-${{ matrix.preset }}/ctest-junit.xml --minimum 321
+        run: >
+          python scripts/check-test-inventory.py ran "$INVENTORY" build-${{ matrix.preset }}/ctest-inventory.json
+          build-${{ matrix.preset }}/ctest-junit.xml $SHARDING --shard "$SHARD" --weights "$WEIGHTS" --dedicated "$DEDICATED"
+      - name: Require the registered tests to match the inventory
+        if: ${{ !cancelled() }}
+        run: python scripts/check-test-inventory.py registered "$INVENTORY" build-${{ matrix.preset }}/ctest-inventory.json
       - name: Upload the build and test evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tier2-${{ matrix.preset }}
+          name: tier2-${{ matrix.preset }}-shard-${{ matrix.shard }}
           path: |
             build-${{ matrix.preset }}/build.log
+            build-${{ matrix.preset }}/ctest-inventory.json
             build-${{ matrix.preset }}/ctest-junit.xml
             build-${{ matrix.preset }}/Testing/Temporary/LastTest.log
           if-no-files-found: warn
