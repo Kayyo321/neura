@@ -382,6 +382,20 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
         sockets->sockets[id] = {socket, listener};
         return HostCompletion::ok(int64_value(id));
     };
+    // An accepted stream and its peer, as neura.net.accept version 3 answers.
+    // A peer that cannot be formatted is empty text and port 0: the
+    // connection is kept. Every accept site passes its address through here.
+    const auto remember_peer = [sockets](NativeSocket socket, const sockaddr_storage& peer, int length) {
+        const auto id = sockets->next_socket++;
+        sockets->sockets[id] = {socket, false};
+        // accept may report a length larger than the buffer it filled when
+        // the address was truncated; format only what the buffer holds.
+        const auto filled = std::min(static_cast<std::size_t>(length), sizeof peer);
+        auto text = socket_address_text(&peer, filled)
+                        .value_or(std::pair<std::string, std::int32_t>{});
+        return HostCompletion::ok(
+            tuple_value({int64_value(id), bytes_value(std::move(text.first)), int32_value(text.second)}));
+    };
 
     const auto connect_now_signature = signature("neura.net.connect", {text(), int32(), int64()}, int64());
     const FunctionService::Handler connect_now = [=](const HostRequest& request) {
@@ -467,22 +481,30 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
     });
 
     const auto accept_now_signature = signature("neura.net.accept", {int64()}, int64());
-    const FunctionService::Handler accept_now = [=](const HostRequest& request) {
-        if (!granted->net) return denied();
-        auto* listener = lookup(request.arguments.at(0), true);
-        if (listener == nullptr) return fail(host_error::invalid_input);
-        if (sockets->sockets.size() >= max_open_ids) return fail(host_error::other);
-        for (;;) {
-            const auto socket = ::accept(listener->descriptor, nullptr, nullptr);
-            if (socket != invalid_native_socket) {
-                prepare_accepted(socket);
-                return remember(socket, false);
+    // Version 3 answers [ID, address, port] with the peer that accept
+    // reported; versions 1 and 2 the ID alone.
+    const HostSignature accept_peer_signature{"neura.net.accept", 3, {int64()}, tuple({int64(), text(), int32()}),
+                                              uint32()};
+    const auto accept_now = [=](bool with_peer) -> FunctionService::Handler {
+        return [=](const HostRequest& request) {
+            if (!granted->net) return denied();
+            auto* listener = lookup(request.arguments.at(0), true);
+            if (listener == nullptr) return fail(host_error::invalid_input);
+            if (sockets->sockets.size() >= max_open_ids) return fail(host_error::other);
+            for (;;) {
+                sockaddr_storage peer{};
+                int length = sizeof peer;
+                const auto socket = ::accept(listener->descriptor, reinterpret_cast<sockaddr*>(&peer), &length);
+                if (socket != invalid_native_socket) {
+                    prepare_accepted(socket);
+                    return with_peer ? remember_peer(socket, peer, length) : remember(socket, false);
+                }
+                // WSAECONNRESET: the peer gave up before the accept, which POSIX
+                // reports as ECONNABORTED.
+                const int code = ::WSAGetLastError();
+                if (code != WSAEINTR && code != WSAECONNRESET) return fail(host_error::from_wsa(code));
             }
-            // WSAECONNRESET: the peer gave up before the accept, which POSIX
-            // reports as ECONNABORTED.
-            const int code = ::WSAGetLastError();
-            if (code != WSAEINTR && code != WSAECONNRESET) return fail(host_error::from_wsa(code));
-        }
+        };
     };
 
     const auto read_now_signature = signature("neura.net.read", {int64(), int32(), int64()}, byte_list());
@@ -602,41 +624,45 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
         return operation;
     };
 
-    const auto begin_accept = [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
-        if (!granted->net) return denied();
-        const auto id = as_int64(request.arguments.at(0));
-        auto* listener = lookup(request.arguments.at(0), true);
-        if (listener == nullptr) return fail(host_error::invalid_input);
-        if (sockets->sockets.size() >= max_open_ids) return fail(host_error::other);
-        const auto held = std::make_shared<const HeldSocket>(listener->descriptor);
-        const auto accept_once = [=](bool cancelled) -> std::optional<HostCompletion> {
-            const auto found = sockets->sockets.find(id);
-            // The program closed the listener while the request was pending.
-            if (found == sockets->sockets.end() || !found->second.listener) return fail(host_error::invalid_input);
+    const auto begin_accept = [=](bool with_peer) -> FunctionService::Begin {
+        return [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
+            if (!granted->net) return denied();
+            const auto id = as_int64(request.arguments.at(0));
+            auto* listener = lookup(request.arguments.at(0), true);
+            if (listener == nullptr) return fail(host_error::invalid_input);
             if (sockets->sockets.size() >= max_open_ids) return fail(host_error::other);
-            if (ready_now(held->socket, platform::poll_in)) {
-                NativeSocket socket = invalid_native_socket;
-                const auto attempted = without_blocking(held->socket, [&] {
-                    socket = ::accept(held->socket, nullptr, nullptr);
-                    return socket == invalid_native_socket ? -1LL : 0LL;
-                });
-                if (socket != invalid_native_socket) {
-                    prepare_accepted(socket);
-                    return remember(socket, false);
+            const auto held = std::make_shared<const HeldSocket>(listener->descriptor);
+            const auto accept_once = [=](bool cancelled) -> std::optional<HostCompletion> {
+                const auto found = sockets->sockets.find(id);
+                // The program closed the listener while the request was pending.
+                if (found == sockets->sockets.end() || !found->second.listener) return fail(host_error::invalid_input);
+                if (sockets->sockets.size() >= max_open_ids) return fail(host_error::other);
+                if (ready_now(held->socket, platform::poll_in)) {
+                    NativeSocket socket = invalid_native_socket;
+                    sockaddr_storage peer{};
+                    int length = sizeof peer;
+                    const auto attempted = without_blocking(held->socket, [&] {
+                        socket = ::accept(held->socket, reinterpret_cast<sockaddr*>(&peer), &length);
+                        return socket == invalid_native_socket ? -1LL : 0LL;
+                    });
+                    if (socket != invalid_native_socket) {
+                        prepare_accepted(socket);
+                        return with_peer ? remember_peer(socket, peer, length) : remember(socket, false);
+                    }
+                    if (attempted.error != WSAEWOULDBLOCK && attempted.error != WSAECONNRESET &&
+                        attempted.error != WSAEINTR) {
+                        return fail(host_error::from_wsa(attempted.error));
+                    }
                 }
-                if (attempted.error != WSAEWOULDBLOCK && attempted.error != WSAECONNRESET &&
-                    attempted.error != WSAEINTR) {
-                    return fail(host_error::from_wsa(attempted.error));
-                }
-            }
-            if (cancelled) return cancelled_answer();
-            return std::nullopt;
+                if (cancelled) return cancelled_answer();
+                return std::nullopt;
+            };
+            if (auto done = accept_once(false)) return *done;
+            PendingOperation operation;
+            operation.wait_source = PosixWait{{wait_descriptor(held->socket), PosixWait::Events::Read}};
+            operation.attempt = accept_once;
+            return operation;
         };
-        if (auto done = accept_once(false)) return *done;
-        PendingOperation operation;
-        operation.wait_source = PosixWait{{wait_descriptor(held->socket), PosixWait::Events::Read}};
-        operation.attempt = accept_once;
-        return operation;
     };
 
     const auto begin_read = [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
@@ -716,7 +742,8 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
     };
 
     overlap(connect_now_signature, connect_now, begin_connect);
-    overlap(accept_now_signature, accept_now, begin_accept);
+    overlap(accept_now_signature, accept_now(false), begin_accept(false));
+    overlap(accept_peer_signature, accept_now(true), begin_accept(true));
     overlap(read_now_signature, read_now, begin_read);
     overlap(write_now_signature, write_now, begin_write);
 
@@ -1070,6 +1097,20 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
         sockets->sockets[id] = {descriptor, listener};
         return HostCompletion::ok(int64_value(id));
     };
+    // An accepted stream and its peer, as neura.net.accept version 3 answers.
+    // A peer that cannot be formatted is empty text and port 0: the
+    // connection is kept. Every accept site passes its address through here.
+    const auto remember_peer = [sockets](int descriptor, const sockaddr_storage& peer, socklen_t length) {
+        const auto id = sockets->next_socket++;
+        sockets->sockets[id] = {descriptor, false};
+        // accept may report a length larger than the buffer it filled when
+        // the address was truncated; format only what the buffer holds.
+        const auto filled = std::min(static_cast<std::size_t>(length), sizeof peer);
+        auto text = socket_address_text(&peer, filled)
+                        .value_or(std::pair<std::string, std::int32_t>{});
+        return HostCompletion::ok(
+            tuple_value({int64_value(id), bytes_value(std::move(text.first)), int32_value(text.second)}));
+    };
 
     const auto connect_now_signature = signature("neura.net.connect", {text(), int32(), int64()}, int64());
     const FunctionService::Handler connect_now = [=](const HostRequest& request) {
@@ -1149,23 +1190,31 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
     });
 
     const auto accept_now_signature = signature("neura.net.accept", {int64()}, int64());
-    const FunctionService::Handler accept_now = [=](const HostRequest& request) {
-        if (!granted->net) return denied();
-        auto* listener = lookup(request.arguments.at(0), true);
-        if (listener == nullptr) return fail(host_error::invalid_input);
-        if (sockets->sockets.size() >= max_open_ids) return fail(host_error::other);
-        for (;;) {
-            const int descriptor = ::accept(listener->descriptor, nullptr, nullptr);
-            if (descriptor >= 0) {
-                ::fcntl(descriptor, F_SETFD, FD_CLOEXEC);
+    // Version 3 answers [ID, address, port] with the peer that accept
+    // reported; versions 1 and 2 the ID alone.
+    const HostSignature accept_peer_signature{"neura.net.accept", 3, {int64()}, tuple({int64(), text(), int32()}),
+                                              uint32()};
+    const auto accept_now = [=](bool with_peer) -> FunctionService::Handler {
+        return [=](const HostRequest& request) {
+            if (!granted->net) return denied();
+            auto* listener = lookup(request.arguments.at(0), true);
+            if (listener == nullptr) return fail(host_error::invalid_input);
+            if (sockets->sockets.size() >= max_open_ids) return fail(host_error::other);
+            for (;;) {
+                sockaddr_storage peer{};
+                socklen_t length = sizeof peer;
+                const int descriptor = ::accept(listener->descriptor, reinterpret_cast<sockaddr*>(&peer), &length);
+                if (descriptor >= 0) {
+                    ::fcntl(descriptor, F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
-                int one = 1;
-                ::setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+                    int one = 1;
+                    ::setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
-                return remember(descriptor, false);
+                    return with_peer ? remember_peer(descriptor, peer, length) : remember(descriptor, false);
+                }
+                if (errno != EINTR && errno != ECONNABORTED) return errno_failure();
             }
-            if (errno != EINTR && errno != ECONNABORTED) return errno_failure();
-        }
+        };
     };
 
     const auto read_now_signature = signature("neura.net.read", {int64(), int32(), int64()}, byte_list());
@@ -1294,50 +1343,55 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
         return operation;
     };
 
-    const auto begin_accept = [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
-        if (!granted->net) return denied();
-        const auto id = as_int64(request.arguments.at(0));
-        auto* listener = lookup(request.arguments.at(0), true);
-        if (listener == nullptr) return fail(host_error::invalid_input);
-        if (sockets->sockets.size() >= max_open_ids) return fail(host_error::other);
-        const auto held = duplicate(listener->descriptor);
-        if (!held) return errno_failure();
-        const auto accept_once = [=](bool cancelled) -> std::optional<HostCompletion> {
-            const auto found = sockets->sockets.find(id);
-            // The program closed the listener while the request was pending.
-            if (found == sockets->sockets.end() || !found->second.listener) return fail(host_error::invalid_input);
+    const auto begin_accept = [=](bool with_peer) -> FunctionService::Begin {
+        return [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
+            if (!granted->net) return denied();
+            const auto id = as_int64(request.arguments.at(0));
+            auto* listener = lookup(request.arguments.at(0), true);
+            if (listener == nullptr) return fail(host_error::invalid_input);
             if (sockets->sockets.size() >= max_open_ids) return fail(host_error::other);
-            if (ready_now(held->fd, POLLIN)) {
-                // The listener's description is shared with the program's own
-                // descriptor: make it non-blocking only for this call.
-                set_blocking(held->fd, false);
-                int descriptor = -1;
-                do {
-                    descriptor = ::accept(held->fd, nullptr, nullptr);
-                } while (descriptor < 0 && errno == EINTR);
-                const int failure = errno;
-                set_blocking(held->fd, true);
-                if (descriptor >= 0) {
-                    ::fcntl(descriptor, F_SETFD, FD_CLOEXEC);
-#ifdef SO_NOSIGPIPE
-                    int one = 1;
-                    ::setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-#endif
-                    set_blocking(descriptor, true);
-                    return remember(descriptor, false);
+            const auto held = duplicate(listener->descriptor);
+            if (!held) return errno_failure();
+            const auto accept_once = [=](bool cancelled) -> std::optional<HostCompletion> {
+                const auto found = sockets->sockets.find(id);
+                // The program closed the listener while the request was pending.
+                if (found == sockets->sockets.end() || !found->second.listener) return fail(host_error::invalid_input);
+                if (sockets->sockets.size() >= max_open_ids) return fail(host_error::other);
+                if (ready_now(held->fd, POLLIN)) {
+                    // The listener's description is shared with the program's own
+                    // descriptor: make it non-blocking only for this call.
+                    set_blocking(held->fd, false);
+                    int descriptor = -1;
+                    sockaddr_storage peer{};
+                    socklen_t length = sizeof peer;
+                    do {
+                        length = sizeof peer;
+                        descriptor = ::accept(held->fd, reinterpret_cast<sockaddr*>(&peer), &length);
+                    } while (descriptor < 0 && errno == EINTR);
+                    const int failure = errno;
+                    set_blocking(held->fd, true);
+                    if (descriptor >= 0) {
+                        ::fcntl(descriptor, F_SETFD, FD_CLOEXEC);
+    #ifdef SO_NOSIGPIPE
+                        int one = 1;
+                        ::setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    #endif
+                        set_blocking(descriptor, true);
+                        return with_peer ? remember_peer(descriptor, peer, length) : remember(descriptor, false);
+                    }
+                    if (failure != EAGAIN && failure != EWOULDBLOCK && failure != ECONNABORTED) {
+                        return fail(host_error::from_errno(failure));
+                    }
                 }
-                if (failure != EAGAIN && failure != EWOULDBLOCK && failure != ECONNABORTED) {
-                    return fail(host_error::from_errno(failure));
-                }
-            }
-            if (cancelled) return cancelled_answer();
-            return std::nullopt;
+                if (cancelled) return cancelled_answer();
+                return std::nullopt;
+            };
+            if (auto done = accept_once(false)) return *done;
+            PendingOperation operation;
+            operation.wait_source = PosixWait{{held->fd, PosixWait::Events::Read}};
+            operation.attempt = accept_once;
+            return operation;
         };
-        if (auto done = accept_once(false)) return *done;
-        PendingOperation operation;
-        operation.wait_source = PosixWait{{held->fd, PosixWait::Events::Read}};
-        operation.attempt = accept_once;
-        return operation;
     };
 
     const auto begin_read = [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
@@ -1422,7 +1476,8 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
     };
 
     overlap(connect_now_signature, connect_now, begin_connect);
-    overlap(accept_now_signature, accept_now, begin_accept);
+    overlap(accept_now_signature, accept_now(false), begin_accept(false));
+    overlap(accept_peer_signature, accept_now(true), begin_accept(true));
     overlap(read_now_signature, read_now, begin_read);
     overlap(write_now_signature, write_now, begin_write);
 

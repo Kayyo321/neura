@@ -245,9 +245,20 @@ def request(port, method, path, body=None, headers=None, timeout=30):
 
 
 def raw(port, data, timeout=10):
-    """Sends bytes and reads until the peer closes or the timeout."""
+    """Sends bytes and reads until the peer closes or the timeout.
+
+    The bytes go out from a second thread while this one reads, as an HTTP client does: a server that answers
+    before the request ends (413 for a body over S-6) and closes after its bounded lingering close would otherwise
+    reset a connection whose client is still sending, and the send fails (EPIPE or ECONNRESET) before the answer
+    is read, sooner on a slower host."""
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
-        sock.sendall(data)
+        def send():
+            try:
+                sock.sendall(data)
+            except OSError:
+                pass  # The server stopped reading; its answer is read below.
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
         chunks = []
         try:
             while True:
@@ -257,6 +268,7 @@ def raw(port, data, timeout=10):
                 chunks.append(chunk)
         except (socket.timeout, ConnectionResetError):
             pass
+        sender.join(timeout)
     return b"".join(chunks)
 
 
@@ -892,8 +904,7 @@ def test_tls(args, image):
     if not args.tls:
         result = subprocess.run([args.host, "--tls-listen", "127.0.0.1:0", "--cert", "c.pem", "--key", "k.pem",
                                  str(image)], capture_output=True, text=True, timeout=60)
-        expected = "TLS listeners are unavailable on Windows in Neura 0.3.0" if os.name == "nt" else "no TLS adapter"
-        check(result.returncode == 1 and expected in result.stderr, f"no TLS build: {result.stderr}")
+        check(result.returncode == 1 and "no TLS adapter" in result.stderr, f"no TLS build: {result.stderr}")
         return
     directory = Path(args.work) / "tls"
     directory.mkdir(exist_ok=True)
@@ -975,8 +986,7 @@ def test_http2_curl(args, image):
     if not args.http2_client:
         result = subprocess.run([args.host, "--listen", "127.0.0.1:0", "--h2c", str(image)], capture_output=True,
                                 text=True, timeout=60)
-        expected = "HTTP/2 is unavailable on Windows in Neura 0.3.0" if os.name == "nt" else "no HTTP/2"
-        check(result.returncode == 1 and expected in result.stderr, f"--h2c without HTTP/2: {result.stderr}")
+        check(result.returncode == 1 and "no HTTP/2" in result.stderr, f"--h2c without HTTP/2: {result.stderr}")
         return
     if not args.curl:
         print("skipped: no curl")

@@ -6,6 +6,7 @@ let optional = import:Std.Core.Optional;
 let proto = import:Std.Net.Rpc.ProtoWire;
 let.promote _ = import:Std.Core.Result;
 let.promote _ = import:Std.Net.Service;
+let.promote _ = import:Std.Core.Unit;
 let statuses = import:Std.Net.Rpc.Status;
 
 /// @brief The gRPC health checking protocol `grpc.health.v1` (grpc/grpc doc/health-checking.md, fetched to
@@ -15,8 +16,10 @@ let statuses = import:Std.Net.Rpc.Status;
 /// `check` answers a registered name's status and fails with NOT_FOUND for any other name; `watch` reports the
 /// current status at once (SERVICE_UNKNOWN for an unregistered name) and then every change. The messages are
 /// `HealthCheckRequest { string service = 1; }` and `HealthCheckResponse { ServingStatus status = 1; }`, encoded
-/// with `Std.Net.Rpc.ProtoWire`; `register` installs `Check` on a `GrpcServer`. The streaming `Watch` RPC needs a
-/// live stream (see `Std.Net.Rpc.Grpc`); in process, watchers are callbacks.
+/// with `Std.Net.Rpc.ProtoWire`; `register` installs `Check` and `Watch` on a `GrpcServer`. In 0.3.1 the `Watch` RPC
+/// answers a typed UNIMPLEMENTED: a server serves a connection's calls one at a time, so a watch would hold the
+/// connection's other calls for as long as it runs, and a status set in another task could not reach it. It waits
+/// for the started-request `select` arm (release item 12). In process, watchers are callbacks.
 /// @see [Std.Net.Rpc.Health](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Rpc-Health)
 .Since("0.3.0")
 export let Health = module (
@@ -260,9 +263,21 @@ export let Health = module (
         };
     );
 
-    /// @brief Installs the `Check` method of `health` on `server`.
-    export let register = func(health: HealthService, server: grpc.GrpcServer) =>
+    /// @brief Why `Watch` answers UNIMPLEMENTED in this release.
+    .Since("0.3.1")
+    export const WatchUnavailable: string = "Health.Watch is not available in this release: a watch would hold the "
+        .. "connection's other calls while it runs; it waits for the started-request select arm (release item 12)";
+
+    /// @brief Installs the `Check` method of `health` on `server`, and `Watch`, which answers UNIMPLEMENTED with
+    /// `WatchUnavailable` in this release.
+    export let register = func(health: HealthService, server: grpc.GrpcServer) {
         server.add_unary(check_path(), health.check_handler());
+        server.add_streaming(watch_path(), new grpc.FunctionStreamHandler(watch_unavailable));
+    };
+
+    /// @brief The `Watch` handler of this release.
+    let watch_unavailable = func(stream: grpc.ServerStream) -> Result<Unit> =>
+        Result<Unit>.Err(statuses.error(statuses.Code.Unimplemented, WatchUnavailable));
 
     /// @brief Calls `Check` for `service` over `channel`.
     .NoDiscard

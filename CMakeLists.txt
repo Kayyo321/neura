@@ -287,6 +287,8 @@ set(neura_nvm_sources
     src/nvm/layered.cpp
     src/nvm/machine.cpp
     src/nvm/net_provider.cpp
+    src/nvm/handoff_provider.cpp
+    src/nvm/ebpf_provider.cpp
     src/nvm/pending_requests.cpp
     src/nvm/placement.cpp
     src/nvm/providers.cpp
@@ -628,6 +630,9 @@ if(NEURA_ENABLE_SERVER_TLS AND WIN32)
     endif()
     target_compile_definitions(neura_nvm PRIVATE NEURA_NVM_TLS)
     target_link_libraries(neura_nvm PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    # The server listeners' TLS adapter and neura_openssl
+    # (cmake/windows/server-components.cmake).
+    neura_windows_required_hook(server_tls server-components.cmake)
 elseif(NEURA_ENABLE_SERVER_TLS)
     if(NOT UNIX OR EMSCRIPTEN)
         message(FATAL_ERROR "The Neura server TLS transport requires POSIX sockets")
@@ -725,7 +730,8 @@ if(NEURA_ENABLE_SQL AND NOT EMSCRIPTEN)
     target_compile_definitions(neura_sql PUBLIC NEURA_HAS_SQL)
     neura_target_defaults(neura_sql)
     if(NEURA_ENABLE_POSTGRES AND WIN32)
-        neura_windows_required_hook(postgres server-components.cmake)
+        message(FATAL_ERROR "NEURA_ENABLE_POSTGRES is not available on Windows: the PostgreSQL provider of "
+            "Std.Data.Sql is a Windows limit of Neura 0.3.1 (docs/lang/Neura0.3.1.md)")
     elseif(NEURA_ENABLE_POSTGRES)
         if(NOT NEURA_ENABLE_SERVER_TLS)
             message(FATAL_ERROR "NEURA_ENABLE_POSTGRES needs NEURA_ENABLE_SERVER_TLS for static OpenSSL")
@@ -1675,6 +1681,26 @@ if(BUILD_TESTING AND NEURA_SDK)
                 ${NEURA_SERVER_HOST_TEST_OPTIONS} --protocol h2c)
             set_tests_properties(server-host-h2c PROPERTIES TIMEOUT 300)
         endif()
+        if(TARGET neura_http2_test_client AND NEURA_SERVER_TEST_OPENSSL)
+            # Std.Net.Http.H2's own client and server against nghttp2 (the test client and
+            # neura-server-host --h2c), against each other over h2c and TLS, and against curl.
+            add_test(NAME stdlib-net-http-h2-interop COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-http-proto/h2-interop.py"
+                --neura "$<TARGET_FILE:neura>" --host "$<TARGET_FILE:neura-server-host>"
+                --source "${CMAKE_CURRENT_SOURCE_DIR}" --openssl "${NEURA_SERVER_TEST_OPENSSL}"
+                --http2-client "$<TARGET_FILE:neura_http2_test_client>")
+            set_tests_properties(stdlib-net-http-h2-interop PROPERTIES TIMEOUT 300)
+        endif()
+    endif()
+    # grpc-go 1.84's interop cases against Std.Net.Rpc, both directions (tests/interop/grpc-go). The Go peers are
+    # built from the module cache only, with GOPROXY=off; without Go or the modules it reports SKIP. CI has no Go
+    # module cache, and Tier 1 fails on a skipped test, so the entry is opt-in.
+    option(NEURA_TEST_GRPC_GO "Register the grpc-go interop test (needs Go and the grpc-go 1.84 modules)" OFF)
+    if(NEURA_TEST_GRPC_GO)
+        add_test(NAME stdlib-net-rpc-grpc-go-interop COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/interop/grpc-go/run.py" --neura "$<TARGET_FILE:neura>"
+            --work "${CMAKE_CURRENT_BINARY_DIR}/grpc-go-interop")
+        set_tests_properties(stdlib-net-rpc-grpc-go-interop PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
     endif()
     foreach(suite IN ITEMS formatter_tests lsp_format_regressions test_protocol lsp_protocol lsp_editor_regressions lsp_parameters lsp_hooks lsp_scaling laws refactor_protocol debug_protocol coverage release_gate image_inspection)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/${suite}.py")
@@ -2014,6 +2040,7 @@ if(BUILD_TESTING AND NEURA_SDK)
         tests/backend/fixtures.cpp
     tests/backend/float_tests.cpp
         tests/backend/format_tests.cpp
+        tests/backend/container_tests.cpp
     tests/backend/generics_tests.cpp
         tests/backend/heap_executor_tests.cpp
         tests/backend/heap_tests.cpp
@@ -2041,7 +2068,7 @@ if(BUILD_TESTING AND NEURA_SDK)
         tests/ir-optimization/main.cpp
         tests/ir-optimization/support.cpp
     )
-    target_link_libraries(neura_backend_tests PRIVATE neura_compiler neura_nvm neura_decompiler)
+    target_link_libraries(neura_backend_tests PRIVATE neura_compiler neura_nvm neura_decompiler neura_runner)
     target_include_directories(neura_backend_tests PRIVATE tests)
     neura_target_defaults(neura_backend_tests)
     if(NEURA_ENABLE_SERVER_TLS)
@@ -2158,7 +2185,7 @@ if(BUILD_TESTING AND NEURA_SDK)
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/each.cmake"
     )
 
-    foreach(feature IN ITEMS raw mptcp udp-coalescing)
+    foreach(feature IN ITEMS raw mptcp udp-coalescing seqpacket ebpf)
         set(socket_feature_arguments)
         if(feature STREQUAL "raw" AND NOT WIN32)
             list(APPEND socket_feature_arguments --backend-tests "$<TARGET_FILE:neura_backend_tests>")
@@ -2246,6 +2273,24 @@ if(BUILD_TESTING AND NEURA_SDK)
         "-DNEURA=$<TARGET_FILE:neura>"
         "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/backend-stdlib-tests"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/stdlib.cmake"
+    )
+
+    # Std.Encoding.Internal.Deflate against Python's zlib (tests/backend/deflate.cmake).
+    add_test(NAME backend-encoding-deflate-internal COMMAND ${CMAKE_COMMAND}
+        "-DNEURA=$<TARGET_FILE:neura>"
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/backend-deflate-tests"
+        "-DPYTHON=${Python3_EXECUTABLE}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/deflate.cmake"
+    )
+
+    # Std.Net.Http.Internal.Huffman and Hpack against RFC 7541 and nghttp2 (tests/backend/hpack.cmake).
+    add_test(NAME backend-http-hpack-internal COMMAND ${CMAKE_COMMAND}
+        "-DNEURA=$<TARGET_FILE:neura>"
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/backend-hpack-tests"
+        "-DPYTHON=${Python3_EXECUTABLE}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/hpack.cmake"
     )
 
     add_test(NAME backend-install COMMAND ${CMAKE_COMMAND}
@@ -2375,6 +2420,15 @@ if(BUILD_TESTING AND NEURA_SDK)
         neura_target_defaults(neura_http_fetch_origin_tests)
         add_test(NAME http-fetch-origins COMMAND neura_http_fetch_origin_tests)
         set_tests_properties(http-fetch-origins PROPERTIES TIMEOUT 20)
+    endif()
+    # Windows qualification of secret memory and the VM generation counter (B7). It is registered on Windows
+    # only: Tier 1 fails on a skipped test.
+    if(WIN32)
+        add_executable(neura_windows_secret_memory_tests tests/host-standalone/windows-secret-memory.cpp)
+        target_link_libraries(neura_windows_secret_memory_tests PRIVATE neura_nvm)
+        neura_target_defaults(neura_windows_secret_memory_tests)
+        add_test(NAME host-windows-secret-memory COMMAND neura_windows_secret_memory_tests)
+        set_tests_properties(host-windows-secret-memory PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
     endif()
     add_executable(neura_hpack_codec_tests tests/host-standalone/hpack-codec.cpp)
     target_link_libraries(neura_hpack_codec_tests PRIVATE neura_nvm)

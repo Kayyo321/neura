@@ -59,6 +59,8 @@ std::vector<std::string> loader_variables(const std::vector<std::string>& enviro
 std::optional<std::string> unsupported_option(const cli::Options& options) {
     if (options.each) return "--each";
     if (options.record) return "--record";
+    // eBPF programs are privileged tools of one run, not services.
+    if (options.capabilities.ebpf) return "--allow-ebpf";
     if (options.replay) return "--replay";
 #ifdef NEURA_HAS_GPU
     // A graph device: any mode but off may open one.

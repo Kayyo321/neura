@@ -1,0 +1,258 @@
+let errors = import:Std.Core.Error;
+let flat = import:Std.Net.Rpc.FlatBuffersWire;
+let hex = import:Std.Encoding.Hex;
+let optional = import:Std.Core.Optional;
+let result = import:Std.Core.Result;
+let test = import:Std.Test;
+
+// The FlatBuffers binary format. Reference holds a buffer that the Python reference builder (the `flatbuffers`
+// package 25.12.19) wrote with `python3 -I gen.py`:
+//   b = flatbuffers.Builder(0)
+//   fname = b.CreateString("Sidekick")
+//   b.StartObject(10); b.PrependInt16Slot(0, -7, 100); b.PrependUOffsetTRelativeSlot(1, fname, 0)
+//   friend = b.EndObject()
+//   name = b.CreateString("Orc ü"); inv = b.CreateByteVector(bytes([0, 1, 2, 255]))
+//   b.StartVector(4, 3, 4); PrependInt32 2147483647, -2, 1; scores = b.EndVector()
+//   t1 = b.CreateString("a"); t2 = b.CreateString(""); b.StartVector(4, 2, 4); PrependUOffsetTRelative t2, t1
+//   tags = b.EndVector()
+//   b.StartObject(10); Int16Slot(0, 300, 100); slot 1 name; slot 2 inv; slot 3 friend; slot 4 scores;
+//   Float64Slot(5, -1.5, 0.0); Uint64Slot(6, 2**64 - 1, 0); slot 7 tags; BoolSlot(8, True, False)
+//   b.Finish(b.EndObject()); print(b.Output().hex())
+// Slot 9 (an int32 with default 150) is never written. A buffer this builder writes was read back by that
+// package's Table reader (recorded in the lane notes), and the tests below read it back here too.
+let FlatBuffersTests = module (
+    const Reference: string = "1c0000000000160030002e002800240020001c0014000c0008000700160000000000000128000000ffffffffffffffff000000000000f8bf3000000058000000380000003c00000000002c01020000001000000004000000000000000000000001000000610000000300000001000000feffffffffffff7f04000000000102ff060000004f726320c3bc000008000c000a00040008000000080000000000f9ff08000000536964656b69636b00000000";
+
+    let bytes_of = func(text: string) -> uint8[list] => test.assert_ok<uint8[list]>(hex.decode(text));
+
+    let check_bytes = func(expected: uint8[list], actual: uint8[list]) {
+        test.assert_equal<int>(expected.length, actual.length);
+        for (let i = 0; i < expected.length; i++) {
+            test.assert_equal<uint8>(expected[i], actual[i]);
+        }
+    };
+
+    let kind_of = func(error: errors.Error) -> errors.ParseErrorKind => match (error) {
+        errors.Error.Parse { kind, offset, message } => kind,
+        _ => errors.ParseErrorKind.Empty,
+    };
+
+    let text_at = func(table: flat.FlatTable, slot: int) -> string =>
+        test.assert_some<string>(test.assert_ok<optional.Optional<string>>(table.string_at(slot)));
+
+    // Checks the fields of the reference monster.
+    let check_monster = func(monster: flat.FlatTable) {
+        test.assert_equal<int16>(300, test.assert_ok<int16>(monster.int16_at(0, 100)));
+        test.assert_equal_string("Orc ü", text_at(monster, 1));
+        check_bytes(new([0, 1, 2, 255]),
+            test.assert_some<uint8[list]>(test.assert_ok<optional.Optional<uint8[list]>>(monster.bytes_at(2))));
+        last friend = test.assert_some<flat.FlatTable>(test.assert_ok<optional.Optional<flat.FlatTable>>(monster.table_at(3)));
+        test.assert_equal<int16>(-7, test.assert_ok<int16>(friend.int16_at(0, 100)));
+        test.assert_equal_string("Sidekick", text_at(friend, 1));
+        // Schema evolution: a slot past the friend's vtable reads as its default.
+        test.assert_equal<int32>(150, test.assert_ok<int32>(friend.int32_at(9, 150)));
+        test.assert(not test.assert_ok<bool>(friend.has(4)));
+        last scores = test.assert_some<flat.FlatVector>(test.assert_ok<optional.Optional<flat.FlatVector>>(monster.vector_at(4)));
+        test.assert_equal<int>(3, scores.length);
+        test.assert_equal<int32>(1, test.assert_ok<int32>(scores.int32_at(0)));
+        test.assert_equal<int32>(-2, test.assert_ok<int32>(scores.int32_at(1)));
+        test.assert_equal<int32>(2147483647, test.assert_ok<int32>(scores.int32_at(2)));
+        test.assert(test.assert_ok<float64>(monster.float64_at(5, 0.0)) == -1.5);
+        test.assert_equal<uint64>(18446744073709551615, test.assert_ok<uint64>(monster.uint64_at(6, 0)));
+        last tags = test.assert_some<flat.FlatVector>(test.assert_ok<optional.Optional<flat.FlatVector>>(monster.vector_at(7)));
+        test.assert_equal<int>(2, tags.length);
+        test.assert_equal_string("a", test.assert_ok<string>(tags.string_at(0)));
+        test.assert_equal_string("", test.assert_ok<string>(tags.string_at(1)));
+        test.assert(test.assert_ok<bool>(monster.bool_at(8, false)));
+        test.assert_equal<int32>(150, test.assert_ok<int32>(monster.int32_at(9, 150)));
+        test.assert_none<string>(test.assert_ok<optional.Optional<string>>(friend.string_at(2)));
+    };
+
+    // Writes the reference monster with this library's builder.
+    let build_monster = func -> uint8[list] {
+        last b = new flat.FlatBuilder();
+        last friend_name = b.create_string("Sidekick");
+        b.start_table(10);
+        b.add_int16(0, -7, 100);
+        b.add_offset(1, friend_name);
+        last friend = b.end_table();
+        last name = b.create_string("Orc ü");
+        last inventory = b.create_bytes(new([0, 1, 2, 255]));
+        last scores = b.create_int32_vector(new([1, -2, 2147483647]));
+        last tags = b.create_offset_vector(new([b.create_string("a"), b.create_string("")]));
+        b.start_table(10);
+        b.add_int16(0, 300, 100);
+        b.add_offset(1, name);
+        b.add_offset(2, inventory);
+        b.add_offset(3, friend);
+        b.add_offset(4, scores);
+        b.add_float64(5, -1.5, 0.0);
+        b.add_uint64(6, 18446744073709551615, 0);
+        b.add_offset(7, tags);
+        b.add_bool(8, true, false);
+        // Equal to its default: omitted.
+        b.add_int32(9, 150, 150);
+        return b.finish(b.end_table());
+    };
+
+    // Reads every field the reference schema has, ignoring the outcome: the reader must not trap.
+    let walk = func(buffer: uint8[list]) {
+        match (flat.root(buffer)) {
+            result.Result.Ok(monster) => {
+                let _ = monster.int16_at(0, 100);
+                let _ = monster.string_at(1);
+                let _ = monster.bytes_at(2);
+                match (monster.table_at(3)) {
+                    result.Result.Ok(optional.Optional.Some(friend)) => {
+                        let _ = friend.int16_at(0, 100);
+                        let _ = friend.string_at(1);
+                        let _ = friend.int32_at(9, 150);
+                    },
+                    _ => {},
+                }
+                match (monster.vector_at(4)) {
+                    result.Result.Ok(optional.Optional.Some(scores)) => {
+                        for (let i = 0; i < scores.length && i < 8; i++) {
+                            let _ = scores.int32_at(i);
+                        }
+                    },
+                    _ => {},
+                }
+                let _ = monster.float64_at(5, 0.0);
+                let _ = monster.uint64_at(6, 0);
+                match (monster.vector_at(7)) {
+                    result.Result.Ok(optional.Optional.Some(tags)) => {
+                        for (let i = 0; i < tags.length && i < 8; i++) {
+                            let _ = tags.string_at(i);
+                            let _ = tags.table_at(i);
+                        }
+                    },
+                    _ => {},
+                }
+                let _ = monster.bool_at(8, false);
+                let _ = monster.int32_at(9, 150);
+            },
+            result.Result.Err(_) => {},
+        }
+    };
+
+    export let test_reads_the_reference_builders_buffer = func {
+        check_monster(test.assert_ok<flat.FlatTable>(flat.root(bytes_of(Reference))));
+    };
+
+    export let test_round_trip_through_the_builder = func {
+        last built = build_monster();
+        check_monster(test.assert_ok<flat.FlatTable>(flat.root(built)));
+        // The root offset is aligned, the buffer a multiple of the widest field (8 bytes).
+        test.assert_equal<int>(0, built.length % 8);
+    };
+
+    export let test_scalar_widths_and_defaults = func {
+        last b = new flat.FlatBuilder();
+        b.start_table(12);
+        b.add_int8(0, -128, 0);
+        b.add_uint8(1, 255, 0);
+        b.add_uint16(2, 65535, 0);
+        b.add_int32(3, -2147483648, 0);
+        b.add_uint32(4, 4294967295, 0);
+        b.add_int64(5, -9223372036854775807 - 1, 0);
+        b.add_float32(6, 0.5, 0.0);
+        b.add_int16(7, -32768, 0);
+        // Equal to the default, so absent; the reader gives the default back.
+        b.add_int64(8, 42, 42);
+        last table = test.assert_ok<flat.FlatTable>(flat.root(b.finish(b.end_table())));
+        test.assert_equal<int8>(-128, test.assert_ok<int8>(table.int8_at(0, 0)));
+        test.assert_equal<uint8>(255, test.assert_ok<uint8>(table.uint8_at(1, 0)));
+        test.assert_equal<uint16>(65535, test.assert_ok<uint16>(table.uint16_at(2, 0)));
+        test.assert_equal<int32>(-2147483648, test.assert_ok<int32>(table.int32_at(3, 0)));
+        test.assert_equal<uint32>(4294967295, test.assert_ok<uint32>(table.uint32_at(4, 0)));
+        test.assert_equal<int64>(-9223372036854775807 - 1, test.assert_ok<int64>(table.int64_at(5, 0)));
+        test.assert(test.assert_ok<float32>(table.float32_at(6, 0.0)) == 0.5);
+        test.assert_equal<int16>(-32768, test.assert_ok<int16>(table.int16_at(7, 0)));
+        test.assert(not test.assert_ok<bool>(table.has(8)));
+        test.assert_equal<int64>(42, test.assert_ok<int64>(table.int64_at(8, 42)));
+        // A slot past the vtable is absent.
+        test.assert_equal<int64>(7, test.assert_ok<int64>(table.int64_at(20, 7)));
+    };
+
+    export let test_vectors_of_wide_scalars = func {
+        last b = new flat.FlatBuilder();
+        last longs = b.create_int64_vector(new([-1, 9223372036854775807]));
+        last unsigned = b.create_uint64_vector(new([18446744073709551615]));
+        last doubles = b.create_float64_vector(new([0.25]));
+        last words = b.create_uint32_vector(new([4294967295]));
+        b.start_table(4);
+        b.add_offset(0, longs);
+        b.add_offset(1, unsigned);
+        b.add_offset(2, doubles);
+        b.add_offset(3, words);
+        last table = test.assert_ok<flat.FlatTable>(flat.root(b.finish(b.end_table())));
+        last first = test.assert_some<flat.FlatVector>(test.assert_ok<optional.Optional<flat.FlatVector>>(table.vector_at(0)));
+        test.assert_equal<int64>(-1, test.assert_ok<int64>(first.int64_at(0)));
+        test.assert_equal<int64>(9223372036854775807, test.assert_ok<int64>(first.int64_at(1)));
+        last second = test.assert_some<flat.FlatVector>(test.assert_ok<optional.Optional<flat.FlatVector>>(table.vector_at(1)));
+        test.assert_equal<uint64>(18446744073709551615, test.assert_ok<uint64>(second.uint64_at(0)));
+        last third = test.assert_some<flat.FlatVector>(test.assert_ok<optional.Optional<flat.FlatVector>>(table.vector_at(2)));
+        test.assert(test.assert_ok<float64>(third.float64_at(0)) == 0.25);
+        last fourth = test.assert_some<flat.FlatVector>(test.assert_ok<optional.Optional<flat.FlatVector>>(table.vector_at(3)));
+        test.assert_equal<uint32>(4294967295, test.assert_ok<uint32>(fourth.uint32_at(0)));
+    };
+
+    // Every truncation and every single-byte change of the reference buffer reads without a trap.
+    export let test_damaged_buffers_never_trap = func {
+        last reference = bytes_of(Reference);
+        for (let length = 0; length < reference.length; length++) {
+            last cut: uint8[list] = new;
+            for (let i = 0; i < length; i++) {
+                cut.append(reference[i]);
+            }
+            walk(cut);
+        }
+        last changes: uint8[list] = new([0, 1, 127, 128, 255]);
+        for (let at = 0; at < reference.length; at++) {
+            for (let change in changes) {
+                last damaged: uint8[list] = new;
+                for (let i = 0; i < reference.length; i++) {
+                    damaged.append(i == at ? change : reference[i]);
+                }
+                walk(damaged);
+            }
+        }
+    };
+
+    export let test_named_malformed_buffers = func {
+        // Shorter than the root offset.
+        test.assert(kind_of(test.assert_err<flat.FlatTable>(flat.root(bytes_of("0100"))))
+            == errors.ParseErrorKind.UnexpectedEnd);
+        // The root offset points past the end.
+        test.assert(kind_of(test.assert_err<flat.FlatTable>(flat.root(bytes_of("ffffff7f00000000"))))
+            == errors.ParseErrorKind.UnexpectedEnd);
+        // The soffset puts the vtable before the buffer.
+        test.assert_err<flat.FlatTable>(flat.root(bytes_of("04000000ffffff7f")));
+        // A vtable whose size is odd, and one smaller than its two header fields.
+        test.assert_err<flat.FlatTable>(flat.root(bytes_of("080000000500040004000000")));
+        test.assert_err<flat.FlatTable>(flat.root(bytes_of("080000000200040004000000")));
+        // A table inline size past the end.
+        test.assert_err<flat.FlatTable>(flat.root(bytes_of("0800000004007f0004000000")));
+        // A table of 4 inline bytes whose field 0 is at offset 8, outside it: an error when read.
+        last outside = test.assert_ok<flat.FlatTable>(flat.root(bytes_of("0c000000060004000800000008000000" .. "00000000")));
+        test.assert_err<int32>(outside.int32_at(0, 0));
+        // A table whose field 0 refers to byte 20: a string length of 2^32 - 1, and a string without its NUL.
+        last huge = test.assert_ok<flat.FlatTable>(flat.root(
+            bytes_of("0c000000060008000400000008000000" .. "04000000ffffffff")));
+        test.assert_err<optional.Optional<string>>(huge.string_at(0));
+        last unterminated = test.assert_ok<flat.FlatTable>(flat.root(
+            bytes_of("0c000000060008000400000008000000" .. "040000000100000041")));
+        test.assert_err<optional.Optional<string>>(unterminated.string_at(0));
+        // A string that is not UTF-8.
+        last invalid = test.assert_ok<flat.FlatTable>(flat.root(
+            bytes_of("0c000000060008000400000008000000" .. "0400000001000000ff000000")));
+        test.assert_err<optional.Optional<string>>(invalid.string_at(0));
+        // A vector of two 8-byte elements with room for one: its elements are checked when read.
+        last wide = test.assert_ok<flat.FlatTable>(flat.root(
+            bytes_of("0c000000060008000400000008000000" .. "0400000002000000" .. "0000000000000000")));
+        last vector = test.assert_some<flat.FlatVector>(test.assert_ok<optional.Optional<flat.FlatVector>>(wide.vector_at(0)));
+        test.assert_err<int64>(vector.int64_at(1));
+        test.assert_err<int64>(vector.int64_at(0));
+    };
+);

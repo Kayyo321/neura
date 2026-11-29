@@ -153,7 +153,7 @@ Neura 0.3.1 completes the first networking slice in `Std.Net.Core`, `Dns`, `Sock
 
 The software keystore and offline verification of attestation evidence are supported and are not exceptions.
 
-`Std.Net.Http` supports server body I/O, native HTTP/1.1 and HTTP/2 client exchanges, HTTP/2 frames and HPACK. See [HTTP build options and capabilities](../runtime/NVM.md#http-client-services). HTTP/3, QPACK and MASQUE transport operations return typed `Unsupported` in 0.3.1. General QUIC, RPC, Realtime and Mesh remain in progress for 0.3.1.
+`Std.Net.Http` supports server body I/O, native HTTP/1.1 and HTTP/2 client exchanges, HTTP/2 frames and HPACK. See [HTTP build options and capabilities](../runtime/NVM.md#http-client-services). HTTP/3, QPACK and MASQUE transport operations return typed `Unsupported` in 0.3.1. General QUIC, RPC, Realtime and Mesh remain in progress for 0.3.1. The internal DEFLATE, zlib and gzip implementation is in place ([Stdlib 13.1](Stdlib.md#131-stdencoding)). WebSocket permessage-deflate (RFC 7692), gRPC `gzip` and `deflate` compression, and compact JWE `"zip":"DEF"` use it. `H2Client` and `H2.serve_connection` run HTTP/2 connections in Neura, with an internal stateful HPACK and the Huffman code that QPACK shares; `Std.Net.Rpc.Grpc` runs gRPC over them (`Grpc.connect`, and `GrpcServer.serve` in a module of its own), with live client, server and bidirectional streams (`GrpcChannel.open_call`, `H2.serve_streams`), per-read deadlines from `grpc-timeout`, and a limit on the connections served at once (`ServeSettings.max_concurrent`); fourteen of grpc-go 1.84's interop cases pass in both directions, run locally ([Stdlib 11.4](Stdlib.md#114-stdnet)). A gRPC deadline bounds each wait of a call, in real time, not the whole call, which waits for the `select` arm on host reads. `H2.hpack_*` still use nghttp2. A server serves the streams of one connection in turn (head-of-line blocking per connection, which with a long live stream starves the connection's other calls until release item 12); concurrent streams across tasks wait for the TLS read/write halves.
 
 Direct TLS uses OpenSSL 4.1.0. Windows needs runtime verification for Winsock TLS and HTTP, guest-generation polling and the locked-memory provider. Generic secret locking protects the retained encoded representation with Linux page locking and dump exclusion or Windows `VirtualLock` with Windows Error Reporting memory exclusion. The original value and its aliases use ordinary program storage.
 
@@ -203,6 +203,10 @@ After install, `neura update`, `neura uninstall`, the SDK/runtime split, and `ne
   - file paths and line endings.
 
   A host feature that Windows cannot provide is a documented, typed `Unsupported` result. It is never a crash or a silent difference.
+
+  Windows limits of 0.3.1:
+  - **PostgreSQL:** the PostgreSQL provider of `Std.Data.Sql` is not built on Windows. Configuring with `NEURA_ENABLE_POSTGRES` there stops with an error, and at run time the provider reports that it is unavailable. SQLite works on Windows as elsewhere.
+  - **TLS and HTTP/2 (in progress, B7):** the server listeners' TLS adapter and HTTP/2 build on Windows from the pinned OpenSSL 4.1 and nghttp2 (`cmake/windows/server-components.cmake`). The Windows CI job that qualifies them is still to come, so until it passes they remain unverified on Windows.
 - Native tier-3 code generation either supports the Windows x64 calling convention or declines to tier 2 on Windows. Both paths must give identical results under the runtime-identity and tier-boundary gates.
 - Apps:
   - `neura build --target web|server|desktop` and `neura run` work on Windows;

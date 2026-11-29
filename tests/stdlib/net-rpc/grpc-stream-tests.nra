@@ -1,0 +1,681 @@
+// test-options: --allow-net
+// host-dependent-counts: the client and the server exchange bytes over a real loopback socket
+let accepted = import:Std.Net.AcceptedConnection;
+let calls = import:Std.Net.Rpc.Call;
+let duration = import:Std.Time.Duration;
+let errors = import:Std.Core.Error;
+let framing = import:Std.Net.Rpc.Framing;
+let grpc = import:Std.Net.Rpc.Grpc;
+let h2 = import:Std.Net.Http.H2;
+let listeners = import:Std.Net.TcpListener;
+let meta = import:Std.Net.Rpc.Metadata;
+let optional = import:Std.Core.Optional;
+let result = import:Std.Core.Result;
+let statuses = import:Std.Net.Rpc.Status;
+let streams = import:Std.Net.TcpStream;
+let strings = import:Std.Text.Strings;
+let test = import:Std.Test;
+let timers = import:Std.Concurrent.Timer;
+let unit = import:Std.Core.Unit;
+
+// Streaming gRPC over Std.Net.Http.H2 on loopback: live ServerStreams on the server (GrpcServer.serve_connection
+// over H2.serve_streams) and ClientCalls on the client (GrpcChannel.open_call), with statuses, metadata, cancels,
+// deadlines, and streams longer than the body limits of the whole-body path.
+let GrpcStreamTests = module (
+    let path = func(name: string) -> calls.MethodPath => new calls.MethodPath("test.v1.Stream", name);
+
+    let none = func -> optional.Optional<duration.Duration> => optional.Optional<duration.Duration>.None;
+
+    let within = func(millis: int64) -> optional.Optional<duration.Duration> =>
+        optional.Optional<duration.Duration>.Some(duration.of_millis(millis));
+
+    let code_of = func(e: errors.Error) -> int => statuses.number(statuses.of_error(e).code);
+
+    let filled = func(size: int, value: uint8) -> uint8[list] {
+        last out: uint8[list] = new;
+        for (let i = 0; i < size; i++) {
+            out.append(value);
+        }
+        return out;
+    };
+
+    let pause = func(millis: int64) {
+        match (timers.after(duration.of_millis(millis))) {
+            result.Result.Ok(timer) => {
+                let _ = timer.wait();
+            },
+            result.Result.Err(_) => {},
+        }
+    };
+
+    // Server streaming: the request's first byte is the count, the next two the size in KiB and octets.
+    let count = func(stream: grpc.ServerStream) -> result.Result<unit.Unit> {
+        last request = optional.expect<uint8[list]>(stream.receive(), "the request");
+        last size = (request[1] as int) * 1024 + (request[2] as int);
+        for (let i = 0; i < (request[0] as int); i++) {
+            stream.send(filled(size, i as uint8));
+        }
+        return result.Result<unit.Unit>.Ok(unit.Unit.Value);
+    };
+
+    // Client streaming: answers the number of messages and octets received.
+    let sum = func(stream: grpc.ServerStream) -> result.Result<unit.Unit> {
+        let messages = 0;
+        let octets = 0;
+        while (true) {
+            match (stream.receive()) {
+                optional.Optional.Some(message) => {
+                    messages++;
+                    octets += message.length;
+                },
+                optional.Optional.None => {
+                    break;
+                },
+            }
+        }
+        stream.send(strings.to_bytes(messages.to_string() + " " + octets.to_string()));
+        return result.Result<unit.Unit>.Ok(unit.Unit.Value);
+    };
+
+    // Bidirectional: answers each message as it arrives, in upper case.
+    let echo = func(stream: grpc.ServerStream) -> result.Result<unit.Unit> {
+        while (true) {
+            match (stream.receive()) {
+                optional.Optional.Some(message) => {
+                    stream.send(strings.to_bytes(strings.to_ascii_upper(strings.from_bytes_lossy(message))));
+                },
+                optional.Optional.None => {
+                    return result.Result<unit.Unit>.Ok(unit.Unit.Value);
+                },
+            }
+        }
+        return result.Result<unit.Unit>.Ok(unit.Unit.Value);
+    };
+
+    // Two messages, then an error status with custom trailing metadata.
+    let broken = func(stream: grpc.ServerStream) -> result.Result<unit.Unit> {
+        let _ = stream.receive();
+        let _ = stream.headers.add("x-head", "early");
+        stream.send(strings.to_bytes("one"));
+        stream.send(strings.to_bytes("two"));
+        let _ = stream.trailers.add("x-detail", "after two");
+        return result.Result<unit.Unit>.Err(statuses.error(statuses.Code.DataLoss, "broken"));
+    };
+
+    // Waits 400 ms, then answers: longer than the clients' 100 ms deadlines.
+    let slow = func(message: uint8[list]) -> result.Result<uint8[list]> {
+        pause(400);
+        return result.Result<uint8[list]>.Ok(message);
+    };
+
+    // Reads until the client's requests end or the call's deadline passes, then reports which.
+    let patient = func(stream: grpc.ServerStream) -> result.Result<unit.Unit> {
+        while (true) {
+            match (stream.receive()) {
+                optional.Optional.Some(_) => {},
+                optional.Optional.None => {
+                    break;
+                },
+            }
+        }
+        return result.Result<unit.Unit>.Ok(unit.Unit.Value);
+    };
+
+    let make_server = func() -> grpc.GrpcServer {
+        last server = new grpc.GrpcServer(65536);
+        server.add_streaming(path("Count"), new grpc.FunctionStreamHandler(count));
+        server.add_streaming(path("Sum"), new grpc.FunctionStreamHandler(sum));
+        server.add_streaming(path("Echo"), new grpc.FunctionStreamHandler(echo));
+        server.add_streaming(path("Broken"), new grpc.FunctionStreamHandler(broken));
+        server.add_streaming(path("Patient"), new grpc.FunctionStreamHandler(patient));
+        server.add_unary(path("Slow"), grpc.unary_handler(slow));
+        server.add_unary(path("Ping"), grpc.unary_handler(func(message: uint8[list]) -> result.Result<uint8[list]> =>
+            result.Result<uint8[list]>.Ok(message)));
+        return server;
+    };
+
+    let serve = func(connection: accepted.AcceptedConnection) -> string {
+        match (streams.adopt(connection)) {
+            result.Result.Ok(stream) => {
+                last served = make_server().serve_connection(new h2.TcpTransport(stream), server_settings());
+                let _ = stream.close();
+                return match (served) {
+                    result.Result.Ok(_) => "served",
+                    result.Result.Err(problem) => "serve failed: " + problem.to_string(),
+                };
+            },
+            result.Result.Err(problem) => {
+                return "adopt failed: " + problem.to_string();
+            },
+        }
+    };
+
+    // A request body limit of 64 KiB, so that a stream longer than it is still short.
+    let server_settings = func -> h2.H2Settings => new h2.H2Settings(16384, 100, 65535, 65536);
+
+    let connect = func(port: int) -> result.Result<h2.H2Client> =>
+        h2.connect_cleartext("127.0.0.1", port, duration.of_seconds(5), new h2.H2Settings());
+
+    // Runs `body` with a channel to a server task on loopback; the channel's messages may be 64 KiB.
+    let with_server = func(body: func(grpc.GrpcChannel, h2.H2Client) -> void) {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let outcome = "";
+        scope {
+            last client_task = spawn connect(listener.local_port);
+            last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
+            last server_task = spawn serve(connection);
+            last client = test.assert_ok<h2.H2Client>(client_task.join());
+            last channel = grpc.channel_over(client, "proto", 65536);
+            body(channel, client);
+            // Frames of the calls may be left unread here, such as a RST_STREAM NO_ERROR after a complete answer:
+            // closing drains them, so the server sees a clean end and not a reset (RULINGS-19 answer 3).
+            let _ = client.close();
+            outcome = server_task.join();
+        }
+        let _ = listener.close();
+        test.assert_equal_string("served", outcome);
+    };
+
+    let request_of = func(messages: int, kib: int, octets: int) -> uint8[list] =>
+        new([messages as uint8, kib as uint8, octets as uint8]);
+
+    export let test_server_streaming = func() -> void {
+        with_server(func(channel: grpc.GrpcChannel, client: h2.H2Client) {
+            last call = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Count"), meta.empty(), none()));
+            test.assert_ok<unit.Unit>(call.send(request_of(3, 0, 10)));
+            test.assert_ok<unit.Unit>(call.close_send());
+            for (let i = 0; i < 3; i++) {
+                last message = optional.expect<uint8[list]>(test.assert_ok<optional.Optional<uint8[list]>>(call.receive()),
+                    "a message");
+                test.assert_equal<int>(10, message.length);
+                test.assert_equal<int>(i, message[0] as int);
+            }
+            test.assert(not optional.is_some<uint8[list]>(test.assert_ok<optional.Optional<uint8[list]>>(call.receive())));
+            test.assert(optional.expect<statuses.RpcStatus>(call.status(), "the status").is_ok());
+        });
+    };
+
+    export let test_client_streaming = func() -> void {
+        with_server(func(channel: grpc.GrpcChannel, client: h2.H2Client) {
+            last call = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Sum"), meta.empty(), none()));
+            for (let i = 0; i < 5; i++) {
+                test.assert_ok<unit.Unit>(call.send(filled(i * 100, 7)));
+            }
+            test.assert_ok<unit.Unit>(call.close_send());
+            last reply = optional.expect<uint8[list]>(test.assert_ok<optional.Optional<uint8[list]>>(call.receive()),
+                "the sum");
+            test.assert_equal_string("5 1000", strings.from_bytes_lossy(reply));
+            test.assert(test.assert_ok<statuses.RpcStatus>(call.finish()).is_ok());
+        });
+    };
+
+    // Ping-pong: each answer is read before the next request is sent, which a whole-body call cannot do.
+    export let test_ping_pong = func() -> void {
+        with_server(func(channel: grpc.GrpcChannel, client: h2.H2Client) {
+            last call = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Echo"), meta.empty(), none()));
+            for (let word in ["ping", "pong", "again"]) {
+                test.assert_ok<unit.Unit>(call.send(strings.to_bytes(word)));
+                last answer = optional.expect<uint8[list]>(test.assert_ok<optional.Optional<uint8[list]>>(call.receive()),
+                    "an answer");
+                test.assert_equal_string(strings.to_ascii_upper(word), strings.from_bytes_lossy(answer));
+            }
+            test.assert_ok<unit.Unit>(call.close_send());
+            test.assert(not optional.is_some<uint8[list]>(test.assert_ok<optional.Optional<uint8[list]>>(call.receive())));
+        });
+    };
+
+    // Streams longer than the server's body limit (64 KiB) and than the client's message limit (64 KiB) plus its
+    // framing, the limits of the whole-body path: 256 KiB up in 256 messages of 1 KiB, and 256 KiB down in 32
+    // messages of 8 KiB.
+    export let test_streams_longer_than_the_body_limit = func() -> void {
+        with_server(func(channel: grpc.GrpcChannel, client: h2.H2Client) {
+            last up = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Sum"), meta.empty(), none()));
+            last piece = filled(1024, 1);
+            for (let i = 0; i < 256; i++) {
+                test.assert_ok<unit.Unit>(up.send(piece));
+            }
+            test.assert_ok<unit.Unit>(up.close_send());
+            last total = optional.expect<uint8[list]>(test.assert_ok<optional.Optional<uint8[list]>>(up.receive()), "sum");
+            test.assert_equal_string("256 262144", strings.from_bytes_lossy(total));
+            test.assert(test.assert_ok<statuses.RpcStatus>(up.finish()).is_ok());
+            last down = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Count"), meta.empty(), none()));
+            test.assert_ok<unit.Unit>(down.send(request_of(32, 8, 0)));
+            test.assert_ok<unit.Unit>(down.close_send());
+            let octets = 0;
+            let messages = 0;
+            while (true) {
+                match (test.assert_ok<optional.Optional<uint8[list]>>(down.receive())) {
+                    optional.Optional.Some(message) => {
+                        messages++;
+                        octets += message.length;
+                    },
+                    optional.Optional.None => {
+                        break;
+                    },
+                }
+            }
+            test.assert_equal<int>(32, messages);
+            test.assert_equal<int>(262144, octets);
+        });
+    };
+
+    // Messages, then a non-OK status in the trailers with custom header and trailing metadata.
+    export let test_status_after_messages = func() -> void {
+        with_server(func(channel: grpc.GrpcChannel, client: h2.H2Client) {
+            last call = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Broken"), meta.empty(), none()));
+            test.assert_ok<unit.Unit>(call.send(strings.to_bytes("go")));
+            test.assert_ok<unit.Unit>(call.close_send());
+            test.assert_equal_string("one", strings.from_bytes_lossy(optional.expect<uint8[list]>(
+                test.assert_ok<optional.Optional<uint8[list]>>(call.receive()), "one")));
+            test.assert_equal_string("two", strings.from_bytes_lossy(optional.expect<uint8[list]>(
+                test.assert_ok<optional.Optional<uint8[list]>>(call.receive()), "two")));
+            last ended = test.assert_err<optional.Optional<uint8[list]>>(call.receive());
+            test.assert_equal<int>(15, code_of(ended));
+            test.assert_equal_string("broken", statuses.of_error(ended).message);
+            test.assert_equal_string("early", optional.value_or<string>(call.headers().get("x-head"), ""));
+            test.assert_equal_string("after two", optional.value_or<string>(call.trailers().get("x-detail"), ""));
+            // An unknown method is answered Trailers-Only, before any request is read.
+            last unknown = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Nope"), meta.empty(), none()));
+            test.assert_equal<int>(12, code_of(test.assert_err<optional.Optional<uint8[list]>>(unknown.receive())));
+            // A message past the server's 64 KiB limit is RESOURCE_EXHAUSTED.
+            last large = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Sum"), meta.empty(), none()));
+            test.assert_ok<unit.Unit>(large.send(filled(65537, 2)));
+            test.assert_ok<unit.Unit>(large.close_send());
+            test.assert_equal<int>(8, code_of(test.assert_err<optional.Optional<uint8[list]>>(large.receive())));
+        });
+    };
+
+    // A client cancel in mid-stream resets the stream; the connection's next call still works.
+    export let test_cancel_in_mid_stream = func() -> void {
+        with_server(func(channel: grpc.GrpcChannel, client: h2.H2Client) {
+            last call = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Echo"), meta.empty(), none()));
+            test.assert_ok<unit.Unit>(call.send(strings.to_bytes("first")));
+            test.assert(optional.is_some<uint8[list]>(test.assert_ok<optional.Optional<uint8[list]>>(call.receive())));
+            call.cancel();
+            test.assert_equal<int>(1, code_of(test.assert_err<optional.Optional<uint8[list]>>(call.receive())));
+            last next = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Echo"), meta.empty(), none()));
+            test.assert_ok<unit.Unit>(next.send(strings.to_bytes("second")));
+            test.assert_ok<unit.Unit>(next.close_send());
+            test.assert_equal_string("SECOND", strings.from_bytes_lossy(optional.expect<uint8[list]>(
+                test.assert_ok<optional.Optional<uint8[list]>>(next.receive()), "second")));
+            test.assert(test.assert_ok<statuses.RpcStatus>(next.finish()).is_ok());
+        });
+    };
+
+    // A client deadline: grpc-timeout is sent, and a wait for the server past it ends the call with
+    // DEADLINE_EXCEEDED, unary or streaming; the connection stays usable.
+    export let test_client_deadline = func() -> void {
+        with_server(func(channel: grpc.GrpcChannel, client: h2.H2Client) {
+            last failure = test.assert_err<uint8[list]>(channel.unary(path("Slow"), strings.to_bytes("late"), meta.empty(),
+                within(100)));
+            test.assert_equal<int>(4, code_of(failure));
+            last call = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Slow"), meta.empty(), within(100)));
+            test.assert_ok<unit.Unit>(call.send(strings.to_bytes("late")));
+            test.assert_ok<unit.Unit>(call.close_send());
+            test.assert_equal<int>(4, code_of(test.assert_err<optional.Optional<uint8[list]>>(call.receive())));
+            last reply = test.assert_ok<uint8[list]>(channel.unary(path("Slow"), strings.to_bytes("on time"), meta.empty(),
+                within(5000)));
+            test.assert_equal_string("on time", strings.from_bytes_lossy(reply));
+        });
+    };
+
+    // A received grpc-timeout bounds the server's waits for the client: the call ends with DEADLINE_EXCEEDED.
+    export let test_server_deadline = func() -> void {
+        with_server(func(channel: grpc.GrpcChannel, client: h2.H2Client) {
+            last fields: [string, string][list] = new;
+            fields.append([":method", "POST"]);
+            fields.append([":scheme", "http"]);
+            fields.append([":path", "/test.v1.Stream/Patient"]);
+            fields.append([":authority", client.authority]);
+            fields.append(["grpc-timeout", "100m"]);
+            fields.append(["content-type", "application/grpc+proto"]);
+            fields.append(["te", "trailers"]);
+            last stream = test.assert_ok<h2.H2Stream>(client.open_streaming(fields, false));
+            let status = "";
+            while (true) {
+                match (test.assert_ok<h2.StreamEvent>(stream.next())) {
+                    h2.StreamEvent.Fields(list) => {
+                        for (let pair in list) {
+                            if (pair[0] == "grpc-status") {
+                                status = pair[1];
+                            }
+                        }
+                    },
+                    h2.StreamEvent.Trailers(list) => {
+                        for (let pair in list) {
+                            if (pair[0] == "grpc-status") {
+                                status = pair[1];
+                            }
+                        }
+                    },
+                    h2.StreamEvent.End => {
+                        break;
+                    },
+                    _ => {},
+                }
+            }
+            test.assert_equal_string("4", status);
+        });
+    };
+
+    // The request's grpc-encoding applies per message: a gzip message and an uncompressed one on one stream.
+    export let test_request_encoding_per_message = func() -> void {
+        with_server(func(channel: grpc.GrpcChannel, client: h2.H2Client) {
+            last fields: [string, string][list] = new;
+            fields.append([":method", "POST"]);
+            fields.append([":scheme", "http"]);
+            fields.append([":path", "/test.v1.Stream/Sum"]);
+            fields.append([":authority", client.authority]);
+            fields.append(["content-type", "application/grpc"]);
+            fields.append(["grpc-encoding", "gzip"]);
+            fields.append(["te", "trailers"]);
+            last stream = test.assert_ok<h2.H2Stream>(client.open_streaming(fields, false));
+            test.assert_ok<unit.Unit>(stream.send(test.assert_ok<uint8[list]>(framing.encode_with(framing.Compression.Gzip,
+                filled(1000, 65))), false));
+            test.assert_ok<unit.Unit>(stream.send(framing.encode_message(filled(10, 66), false), true));
+            last body: uint8[list] = new;
+            while (true) {
+                match (test.assert_ok<h2.StreamEvent>(stream.next())) {
+                    h2.StreamEvent.Data(piece) => {
+                        for (let b in piece) {
+                            body.append(b);
+                        }
+                    },
+                    h2.StreamEvent.End => {
+                        break;
+                    },
+                    _ => {},
+                }
+            }
+            last frames = test.assert_ok<framing.Frame[list]>(framing.decode_all(body, 65536, false));
+            test.assert_equal<int>(1, frames.length);
+            test.assert_equal_string("2 1010", strings.from_bytes_lossy(frames[0].payload));
+        });
+    };
+
+    // A call in a task whose scope deadline passes is cancelled: CANCELLED, since the call has no timeout of its own
+    // and Grpc asks the scheduler nothing, so that a program that makes calls may use native bindings.
+    let call_slowly = func(port: int) -> int {
+        match (grpc.connect("127.0.0.1:" + port.to_string(), grpc.Protocol.Http2, false, "proto")) {
+            result.Result.Ok(channel) => {
+                last outcome = channel.unary(path("Slow"), strings.to_bytes("late"), meta.empty(), none());
+                let _ = channel.close();
+                return match (outcome) {
+                    result.Result.Ok(_) => 0,
+                    result.Result.Err(problem) => code_of(problem),
+                };
+            },
+            result.Result.Err(_) => {
+                return -1;
+            },
+        }
+    };
+
+    export let test_scope_deadline = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let code = 0;
+        let outcome = "";
+        scope {
+            let pending: optional.Optional<accepted.AcceptedConnection> = optional.Optional<accepted.AcceptedConnection>.None;
+            scope (bounded) {
+                test.assert_ok<unit.Unit>(bounded.cancel_after(duration.of_millis(100)));
+                last caller = spawn call_slowly(listener.local_port);
+                // The connection is served only after the call ended, so nothing answers it in time.
+                pending = optional.Optional<accepted.AcceptedConnection>.Some(
+                    test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle()));
+                code = caller.join();
+            }
+            last server_task = spawn serve(optional.expect<accepted.AcceptedConnection>(pending, "the connection"));
+            outcome = server_task.join();
+        }
+        let _ = listener.close();
+        test.assert_equal<int>(1, code);
+    };
+
+    // RULINGS-19 item 1: requests queued behind a live call must not fill the connection buffer and get the live
+    // call reset. Three requests open behind a client-streaming call and push 512 KiB each; then the live call
+    // sends its next message, which fits its window, and must still be answered.
+    let serve_with = func(connection: accepted.AcceptedConnection, settings: h2.H2Settings) -> string {
+        match (streams.adopt(connection)) {
+            result.Result.Ok(stream) => {
+                last served = make_server().serve_connection(new h2.TcpTransport(stream), settings);
+                let _ = stream.close();
+                return match (served) {
+                    result.Result.Ok(_) => "served",
+                    result.Result.Err(problem) => "serve failed: " + problem.to_string(),
+                };
+            },
+            result.Result.Err(problem) => {
+                return "adopt failed: " + problem.to_string();
+            },
+        }
+    };
+
+    export let test_queued_requests_leave_the_live_call_alone = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        // Four streams of 65,535-octet windows, a 1 MiB body limit and a 1 MiB connection buffer.
+        last settings = new h2.H2Settings(16384, 4, 65535, 1048576, 1048576);
+        let outcome = "";
+        scope {
+            last client_task = spawn connect(listener.local_port);
+            last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
+            last server_task = spawn serve_with(connection, settings);
+            last client = test.assert_ok<h2.H2Client>(client_task.join());
+            last channel = grpc.channel_over(client, "proto", 65536);
+            last live = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Sum"), meta.empty(), none()));
+            test.assert_ok<unit.Unit>(live.send(filled(1000, 1)));
+            last queued: h2.H2Stream[list] = new;
+            for (let i = 0; i < 3; i++) {
+                last fields: [string, string][list] = new;
+                fields.append([":method", "POST"]);
+                fields.append([":scheme", "http"]);
+                fields.append([":path", "/test.v1.Stream/Sum"]);
+                fields.append([":authority", client.authority]);
+                fields.append(["content-type", "application/grpc"]);
+                fields.append(["te", "trailers"]);
+                last stream = test.assert_ok<h2.H2Stream>(client.open_streaming(fields, false));
+                // A send past the window waits for WINDOW_UPDATE: bounded, so a server that grants none ends it.
+                stream.set_read_timeout(duration.of_millis(300));
+                let _ = stream.send(filled(524288, 2), false);
+                queued.append(stream);
+            }
+            test.assert_ok<unit.Unit>(live.send(filled(1000, 3)));
+            test.assert_ok<unit.Unit>(live.close_send());
+            last reply = live.receive();
+            for (let stream in queued) {
+                stream.cancel();
+            }
+            test.assert_equal_string("2 2000", strings.from_bytes_lossy(optional.expect<uint8[list]>(
+                test.assert_ok<optional.Optional<uint8[list]>>(reply), "the sum")));
+            let _ = client.close();
+            outcome = server_task.join();
+        }
+        let _ = listener.close();
+        test.assert_equal_string("served", outcome);
+    };
+
+    // RULINGS-19 answer 4: a connection idle past the server's idle timeout is ended by the server, in order.
+    export let test_idle_timeout = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        last settings = server_settings().with_timeouts(duration.of_seconds(10), duration.of_millis(1000));
+        let outcome = "";
+        scope {
+            last client_task = spawn connect(listener.local_port);
+            last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
+            last server_task = spawn serve_with(connection, settings);
+            last client = test.assert_ok<h2.H2Client>(client_task.join());
+            last channel = grpc.channel_over(client, "proto", 65536);
+            test.assert_ok<uint8[list]>(channel.unary(path("Ping"), strings.to_bytes("one"), meta.empty(), none()));
+            pause(2500);
+            test.assert_err<uint8[list]>(channel.unary(path("Ping"), strings.to_bytes("two"), meta.empty(), within(2000)));
+            let _ = client.close();
+            outcome = server_task.join();
+        }
+        let _ = listener.close();
+        // An idle end is an orderly close (GOAWAY NO_ERROR), so the server's result is Ok.
+        test.assert_equal_string("served", outcome);
+    };
+
+    // The longest grpc-timeout there is, on both ends: the client's own wait and the server's parse saturate at the
+    // largest duration, and the call runs normally.
+    export let test_largest_timeout = func() -> void {
+        with_server(func(channel: grpc.GrpcChannel, client: h2.H2Client) {
+            last longest = optional.Optional<duration.Duration>.Some(duration.of_nanos(9223372036854775807));
+            last call = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Echo"), meta.empty(), longest));
+            test.assert_ok<unit.Unit>(call.send(strings.to_bytes("far")));
+            test.assert_equal_string("FAR", strings.from_bytes_lossy(optional.expect<uint8[list]>(
+                test.assert_ok<optional.Optional<uint8[list]>>(call.receive()), "far")));
+            test.assert(test.assert_ok<statuses.RpcStatus>(call.finish()).is_ok());
+            // The largest value the header can hold, 99,999,999 hours, past the int64 range.
+            last fields: [string, string][list] = new;
+            fields.append([":method", "POST"]);
+            fields.append([":scheme", "http"]);
+            fields.append([":path", "/test.v1.Stream/Sum"]);
+            fields.append([":authority", client.authority]);
+            fields.append(["grpc-timeout", "99999999H"]);
+            fields.append(["content-type", "application/grpc"]);
+            fields.append(["te", "trailers"]);
+            last stream = test.assert_ok<h2.H2Stream>(client.open_streaming(fields, false));
+            test.assert_ok<unit.Unit>(stream.send(framing.encode_message(filled(5, 1), false), true));
+            let status = "";
+            while (true) {
+                match (test.assert_ok<h2.StreamEvent>(stream.next())) {
+                    h2.StreamEvent.Trailers(list) => {
+                        for (let pair in list) {
+                            if (pair[0] == "grpc-status") {
+                                status = pair[1];
+                            }
+                        }
+                    },
+                    h2.StreamEvent.End => {
+                        break;
+                    },
+                    _ => {},
+                }
+            }
+            test.assert_equal_string("0", status);
+        });
+    };
+
+    // A raw HTTP/2 server for what the gRPC server never sends: a RST_STREAM CANCEL, and a gzip response.
+    let raw_handler = func(stream: h2.H2ServerStream) -> result.Result<unit.Unit> {
+        let target = "";
+        for (let pair in stream.fields()) {
+            if (pair[0] == ":path") {
+                target = pair[1];
+            }
+        }
+        if (target == "/raw/Cancel") {
+            stream.cancel();
+            return result.Result<unit.Unit>.Ok(unit.Unit.Value);
+        }
+        if (target == "/raw/Late") {
+            // A message every 100 ms for a second, then CANCEL: past a 500 ms deadline, though no wait passed it.
+            last fields: [string, string][list] = new;
+            fields.append([":status", "200"]);
+            fields.append(["content-type", "application/grpc"]);
+            stream.send_headers(fields, false)?;
+            for (let i = 0; i < 10; i++) {
+                pause(100);
+                stream.send(framing.encode_message(strings.to_bytes("tick"), false), false)?;
+            }
+            stream.cancel();
+            return result.Result<unit.Unit>.Ok(unit.Unit.Value);
+        }
+        last head: [string, string][list] = new;
+        head.append([":status", "200"]);
+        head.append(["content-type", "application/grpc"]);
+        head.append(["grpc-encoding", "gzip"]);
+        stream.send_headers(head, false)?;
+        stream.send((framing.encode_with(framing.Compression.Gzip, strings.to_bytes(strings.repeat("zip", 300))))?,
+            false)?;
+        stream.send(framing.encode_message(strings.to_bytes("plain"), false), false)?;
+        last trailers: [string, string][list] = new;
+        trailers.append(["grpc-status", "0"]);
+        return stream.send_trailers(trailers);
+    };
+
+    let serve_raw = func(connection: accepted.AcceptedConnection) -> string {
+        match (streams.adopt(connection)) {
+            result.Result.Ok(stream) => {
+                last served = h2.serve_streams(new h2.TcpTransport(stream), raw_handler, new h2.H2Settings());
+                let _ = stream.close();
+                return match (served) {
+                    result.Result.Ok(_) => "served",
+                    result.Result.Err(problem) => "serve failed: " + problem.to_string(),
+                };
+            },
+            result.Result.Err(problem) => {
+                return "adopt failed: " + problem.to_string();
+            },
+        }
+    };
+
+    // A server's CANCEL is DEADLINE_EXCEEDED only once the call's deadline has passed on the clock, as when a
+    // server cancels a call whose grpc-timeout passed; well before it, or without a timeout, it is CANCELLED.
+    // A gzip response is decompressed per message.
+    export let test_server_cancel_and_compressed_response = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let outcome = "";
+        scope {
+            last client_task = spawn connect(listener.local_port);
+            last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
+            last server_task = spawn serve_raw(connection);
+            last client = test.assert_ok<h2.H2Client>(client_task.join());
+            last channel = grpc.channel_over(client, "proto", 65536);
+            last bounded = test.assert_ok<grpc.ClientCall>(channel.open_call(new calls.MethodPath("raw", "Cancel"),
+                meta.empty(), within(5000)));
+            test.assert_ok<unit.Unit>(bounded.close_send());
+            test.assert_equal<int>(1, code_of(test.assert_err<optional.Optional<uint8[list]>>(bounded.receive())));
+            last late = test.assert_ok<grpc.ClientCall>(channel.open_call(new calls.MethodPath("raw", "Late"),
+                meta.empty(), within(500)));
+            test.assert_ok<unit.Unit>(late.close_send());
+            let ticks = 0;
+            let code = 0;
+            while (code == 0) {
+                match (late.receive()) {
+                    result.Result.Ok(next) => {
+                        if (optional.is_some<uint8[list]>(next)) {
+                            ticks++;
+                        } else {
+                            code = -1;
+                        }
+                    },
+                    result.Result.Err(problem) => {
+                        code = code_of(problem);
+                    },
+                }
+            }
+            test.assert_equal<int>(10, ticks);
+            test.assert_equal<int>(4, code);
+            last unbounded = test.assert_ok<grpc.ClientCall>(channel.open_call(new calls.MethodPath("raw", "Cancel"),
+                meta.empty(), none()));
+            test.assert_ok<unit.Unit>(unbounded.close_send());
+            test.assert_equal<int>(1, code_of(test.assert_err<optional.Optional<uint8[list]>>(unbounded.receive())));
+            last zipped = test.assert_ok<grpc.ClientCall>(channel.open_call(new calls.MethodPath("raw", "Gzip"),
+                meta.empty(), none()));
+            test.assert_ok<unit.Unit>(zipped.close_send());
+            test.assert_equal<int>(900, optional.expect<uint8[list]>(test.assert_ok<optional.Optional<uint8[list]>>(
+                zipped.receive()), "the gzip message").length);
+            test.assert_equal_string("plain", strings.from_bytes_lossy(optional.expect<uint8[list]>(
+                test.assert_ok<optional.Optional<uint8[list]>>(zipped.receive()), "the plain message")));
+            test.assert(not optional.is_some<uint8[list]>(test.assert_ok<optional.Optional<uint8[list]>>(zipped.receive())));
+            let _ = client.close();
+            outcome = server_task.join();
+        }
+        let _ = listener.close();
+        test.assert_equal_string("served", outcome);
+    };
+
+    // Over an in-memory transport a ClientCall is whole-body: the first receive ends the requests.
+    export let test_in_memory_call = func() -> void {
+        last server = make_server();
+        last channel = new grpc.GrpcChannel("local", "http", "proto", server.as_transport(), 65536);
+        last call = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Sum"), meta.empty(), none()));
+        test.assert_ok<unit.Unit>(call.send(filled(3, 1)));
+        test.assert_ok<unit.Unit>(call.send(filled(4, 1)));
+        test.assert_equal_string("2 7", strings.from_bytes_lossy(optional.expect<uint8[list]>(
+            test.assert_ok<optional.Optional<uint8[list]>>(call.receive()), "the sum")));
+        test.assert(test.assert_ok<statuses.RpcStatus>(call.finish()).is_ok());
+    };
+);

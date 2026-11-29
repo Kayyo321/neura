@@ -75,11 +75,7 @@ std::vector<TlsContextHandle> load_contexts(std::span<const ListenEndpoint> endp
         contexts.push_back(load_tls_context(endpoint.tls->certificate_chain, endpoint.tls->private_key, offer_http2));
 #else
         (void)offer_http2;
-#ifdef _WIN32
-        throw std::invalid_argument("TLS listeners are unavailable on Windows in Neura 0.3.0");
-#else
         throw std::invalid_argument("this server build has no TLS adapter");
-#endif
 #endif
     }
     return contexts;
