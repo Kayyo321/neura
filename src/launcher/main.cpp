@@ -3,6 +3,7 @@
 #include "neura/version.hpp"
 #include "nvr/format.hpp"
 #include "platform/console.hpp"
+#include "platform/host_memory.hpp"
 #include "platform/self.hpp"
 #include "platform/text.hpp"
 #include "runner/runner.hpp"
@@ -13,6 +14,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -202,6 +205,8 @@ extern constinit const auto neura_launcher_descriptor = descriptor_bytes();
 #endif
 
 int main(int argc, char** argv) {
+    // Before the container is read (docs/runtime/NVM.md, "Host memory").
+    neura::platform::end_process_when_host_memory_runs_out();
     const std::string_view name = argc > 0 && *argv[0] ? argv[0] : "neura-launcher";
     try {
         neura::platform::set_unattended_error_mode();
@@ -216,6 +221,11 @@ int main(int argc, char** argv) {
         neura::runner::Host host(capabilities);
         neura::runner::provide_native_library(image, host.services);
         return neura::runner::run(image, host, arguments, options, name, executable.image.size());
+    } catch (const std::bad_alloc&) {
+        // A size refused before any allocation ends as a failed one does.
+        neura::platform::exit_out_of_host_memory();
+    } catch (const std::length_error&) {
+        neura::platform::exit_out_of_host_memory();
     } catch (const std::exception& error) {
         std::cerr << name << ": error: " << error.what() << '\n';
         return 1;
