@@ -413,6 +413,109 @@ jobs:
           Write-Output "::error::desktop-native-child, desktop-shell, desktop-app and desktop-package did not run: $env:REASON"
           exit 1
 
+  # B7 (RULINGS-21 Q2): Windows with TLS and HTTP/2 over the pinned server
+  # components, a separate job while the Winsock TLS branches are qualified,
+  # so build-and-test-windows above stays green. Not in tier1.needs yet; it
+  # is folded into build-and-test-windows (windows-msvc with the cached
+  # components) before rc.1, and this job is then removed.
+  build-and-test-windows-tls:
+    name: Build and test (Windows x86-64, TLS and HTTP/2)
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      NEURA_SERVER_COMPONENTS: ${{ github.workspace }}\server-components
+    steps:
+      - name: Keep LF line endings before checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - name: Check out the repository and its submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Select the Windows build environment
+        uses: ./.github/actions/windows
+      # The pinned archives and their signatures, fetched and verified in a
+      # step of their own: the build below never downloads (RULINGS-21 Q1).
+      - name: Restore the server component sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: server-downloads
+          key: server-sources-${{ hashFiles('packaging/server-components.lock.toml') }}
+      - name: Fetch and verify the server component sources
+        shell: pwsh
+        run: ./packaging/build-server-components.ps1 -Fetch -Downloads server-downloads
+      - name: Name the built server components
+        id: server-key
+        shell: pwsh
+        env:
+          RECIPE: ${{ hashFiles('packaging/server-components.lock.toml', 'packaging/build-server-components.ps1', 'packaging/server-component-keys/*.asc') }}
+        run: |
+          $compiler = (Get-Item -LiteralPath (Get-Command cl.exe).Source).VersionInfo.FileVersion -replace '[^0-9A-Za-z_.-]', '-'
+          $nasm = if (Get-Command nasm -ErrorAction SilentlyContinue) { 'nasm' } else { 'no-asm' }
+          "key=server-components-windows-x64-$compiler-$nasm-$env:RECIPE" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+      - name: Restore the built server components
+        id: server-built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: server-components
+          key: ${{ steps.server-key.outputs.key }}
+      - name: Build the server components
+        if: ${{ steps.server-built.outputs.cache-hit != 'true' }}
+        shell: pwsh
+        run: ./packaging/build-server-components.ps1 -Downloads server-downloads -Jobs $env:JOBS $env:NEURA_SERVER_COMPONENTS
+      # Which OpenSSL build this run got: NASM or the no-asm fallback.
+      - name: Report the server components
+        shell: pwsh
+        run: |
+          Get-Content -LiteralPath "$env:NEURA_SERVER_COMPONENTS\components.txt"
+          Get-Content -LiteralPath "$env:NEURA_SERVER_COMPONENTS\components.txt" | Select-String '^openssl-assembler' |
+            ForEach-Object { "Server components: $($_.Line)" } | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+      - name: Configure
+        run: cmake --preset windows-msvc-tls -DNEURA_TEST_TIMEOUT_SCALE=12
+      - name: Require the pinned server components
+        shell: pwsh
+        run: |
+          $status = 0
+          foreach ($entry in 'OPENSSL_SSL_LIBRARY', 'OPENSSL_CRYPTO_LIBRARY', 'OPENSSL_INCLUDE_DIR', 'NEURA_NGHTTP2_LIBRARY') {
+            $line = Select-String -LiteralPath build-windows-msvc-tls/CMakeCache.txt -Pattern "^${entry}:[A-Z]*=(.*)$"
+            $value = if ($line) { $line.Matches[0].Groups[1].Value } else { '' }
+            "${entry}: $value"
+            $normalized = $value.Replace('\', '/')
+            if (-not $normalized.StartsWith($env:NEURA_SERVER_COMPONENTS.Replace('\', '/'))) {
+              "::error::$entry is $value, not under $env:NEURA_SERVER_COMPONENTS"
+              $status = 1
+            }
+          }
+          exit $status
+      - name: Build
+        run: cmake --build --preset windows-msvc-tls --parallel 4 2>&1 | tee build-windows-msvc-tls/build.log
+      - name: Require an MSVC build without Neura compiler warnings
+        shell: pwsh
+        run: ./.github/scripts/check-msvc-warnings.ps1 build-windows-msvc-tls/build.log
+      # The TLS and HTTP/2 entries, and the Windows crypto host test; the
+      # rest of the suite runs in build-and-test-windows above.
+      - name: Test the TLS and HTTP/2 entries
+        run: >
+          ctest --test-dir build-windows-msvc-tls --parallel 6 --no-tests=error
+          --output-on-failure --output-junit ctest-junit.xml
+          -R "^(tls-material|stdlib-net-tls|stdlib-net-tls-loopback|stdlib-net-dtls-loopback|server-http-tls|server-http-listeners|server-host|server-host-h2c|hpack-codec|stdlib-net-http-h2-loopback|stdlib-net-http-h2-interop|stdlib-net-http-native-fetch|stdlib-net-http-proto|stdlib-net-rpc|host-windows-secret-memory)$"
+      - name: Require every selected test to have run
+        if: ${{ !cancelled() }}
+        run: python scripts/check-test-report.py build-windows-msvc-tls/ctest-junit.xml --minimum 15
+      - name: Upload the build and test evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tier1-windows-tls
+          path: |
+            build-windows-msvc-tls/build.log
+            build-windows-msvc-tls/ctest-junit.xml
+            build-windows-msvc-tls/Testing/Temporary/LastTest.log
+            server-components/components.txt
+          if-no-files-found: warn
+          retention-days: 30
+
   runtime-only-windows:
     name: Runtime-only build (Windows x86-64)
     needs: build-and-test-windows
