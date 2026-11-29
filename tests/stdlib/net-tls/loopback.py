@@ -149,7 +149,8 @@ def handoff_server(neura, openssl, certificate, key, root):
                                  "-CAfile", str(certificate)], text=True, input="ping", capture_output=True, timeout=20)
         assert client.returncode == 0 and client.stdout == "pong", (client.stdout, client.stderr)
         assert server.stdout.readline().strip() == "as TCP: net.handoff_kind"
-        assert server.stdout.readline().strip() == "speaking served 4 bytes over h2"
+        served = server.stdout.readline().strip()
+        assert served.startswith("speaking served 4 bytes over h2 from 127.0.0.1:"), served
         silent.close()
         output, error = server.communicate(timeout=20)
         assert server.returncode == 0, (output, error)

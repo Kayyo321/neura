@@ -35,7 +35,7 @@ REFUSALS = {
               [("test_mptcp_refused_as_unsupported", [])]),
     "udp-coalescing": ({errno.ENOPROTOOPT, errno.EOPNOTSUPP, 10042, 10045},
                        [("test_udp_coalescing_refused_as_unsupported", [])]),
-    "seqpacket": ({errno.EPROTONOSUPPORT, errno.ESOCKTNOSUPPORT, errno.EOPNOTSUPP, errno.EAFNOSUPPORT},
+    "seqpacket": ({errno.EPROTONOSUPPORT, errno.EOPNOTSUPP, errno.EAFNOSUPPORT},
                   [("test_seqpacket_refused_as_unsupported", [])]),
 }
 
