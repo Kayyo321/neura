@@ -383,6 +383,18 @@ bool EscapeWalker::expression(const IrNode& node) {
         // A string, a bool or a hash.
         return false;
     }
+    // A scheduler operation: a transfer check yields its operand; a send,
+    // also a select's send arm, is an escape; any other is not listed.
+    case IrOp::SchedulerCall: {
+        bool held = false;
+        for (const auto& operand : node.operands) held = expression(operand) || held;
+        if (!held) return false;
+        if (node.text == "transfer.check") return holds(node.type);
+        if (node.text == "channel.send" || node.text == "channel.try_send" || node.text.starts_with("select"))
+            escape(Escape::Sent, node.span);
+        escape(Escape::Unlisted, node.span, node.text);
+        return false;
+    }
     // Listed as safe: each reads a number, a tag, a type or an identity from
     // its operands, or builds a string, and keeps none of them.
     case IrOp::Length:
