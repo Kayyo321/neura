@@ -211,6 +211,11 @@ std::optional<SocketReference> hold_socket(NativeSocket descriptor);
 // address cannot be formatted. neura.net.local_address and neura.net.accept
 // version 3 answer with it.
 std::optional<std::pair<std::string, std::int32_t>> socket_address_text(const void* address, std::size_t length);
+// neura.net.unix.seqpacket.*: Unix-domain SOCK_SEQPACKET sockets, on Linux;
+// Unsupported elsewhere. `cancellable` adds a service as it is given, at its
+// own version, overlapping and cancellable.
+void add_seqpacket_services(const Adder& add, const OverlapAdder& cancellable, StandardServices::Tables& tables,
+                            const Capabilities& capabilities);
 void add_socket_services(const Adder& add, const OverlapAdder& overlap, StandardServices::Tables& tables,
                          const Capabilities& capabilities);
 // TLS client and server streams (OpenSSL when built with NEURA_NVM_TLS).

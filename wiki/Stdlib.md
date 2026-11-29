@@ -387,6 +387,8 @@ The networking contracts, TCP streams and listeners, and the packages added in 0
 | [`Std.Net.Socket.UdpSocket`](Stdlib-Net-Socket-UdpSocket) | [Contracts](Stdlib-Net-Socket-UdpSocket#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UdpSocket#exported-declarations) |
 | [`Std.Net.Socket.UnixDatagram`](Stdlib-Net-Socket-UnixDatagram) | [Contracts](Stdlib-Net-Socket-UnixDatagram#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UnixDatagram#exported-declarations) |
 | [`Std.Net.Socket.UnixListener`](Stdlib-Net-Socket-UnixListener) | [Contracts](Stdlib-Net-Socket-UnixListener#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UnixListener#exported-declarations) |
+| [`Std.Net.Socket.UnixSeqPacketListener`](Stdlib-Net-Socket-UnixSeqPacketListener) | [Contracts](Stdlib-Net-Socket-UnixSeqPacketListener#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UnixSeqPacketListener#exported-declarations) |
+| [`Std.Net.Socket.UnixSeqPacketSocket`](Stdlib-Net-Socket-UnixSeqPacketSocket) | [Contracts](Stdlib-Net-Socket-UnixSeqPacketSocket#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UnixSeqPacketSocket#exported-declarations) |
 | [`Std.Net.Socket.UnixStream`](Stdlib-Net-Socket-UnixStream) | [Contracts](Stdlib-Net-Socket-UnixStream#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UnixStream#exported-declarations) |
 | [`Std.Net.TcpListener`](Stdlib-Net-TcpListener) | [Contracts](Stdlib-Net-TcpListener#detailed-contracts) | [Declarations](Stdlib-Net-TcpListener#exported-declarations) |
 | [`Std.Net.Http.Fetch`](Stdlib-Net-Http-Fetch) | [Contracts](Stdlib-Net-Http-Fetch#api-and-shared-contracts) | [Declarations](Stdlib-Net-Http-Fetch#exported-declarations) |

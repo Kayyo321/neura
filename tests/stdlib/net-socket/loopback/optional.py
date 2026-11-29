@@ -16,6 +16,7 @@ TESTS = {
     "raw": "test_raw_loopback",
     "mptcp": "test_mptcp_loopback",
     "udp-coalescing": "test_udp_segmentation_and_coalescing",
+    "seqpacket": "test_seqpacket_loopback",
 }
 # Probe failures with a documented refusal, by feature (Winsock codes for Windows), and the refusal tests that
 # check it, each with the capability options it runs under.
@@ -23,6 +24,8 @@ TESTS = {
 #        capability check refuses first with CapabilityDenied (docs/runtime/NVM.md, "Capabilities").
 #   mptcp: no Multipath TCP, which neura.net.mptcp.* report as Unsupported (docs/runtime/NVM.md).
 #   udp-coalescing: no UDP_GRO or UDP_RECV_MAX_COALESCED_SIZE, which option.set reports as Unsupported.
+#   seqpacket: no SOCK_SEQPACKET for AF_UNIX (only Linux has it), which neura.net.unix.seqpacket.* report as
+#              Unsupported.
 REFUSALS = {
     "raw": ({errno.EPERM, errno.EACCES, 10013},
             [("test_raw_open_refused_without_privilege", ["--allow-raw"]),
@@ -32,6 +35,8 @@ REFUSALS = {
               [("test_mptcp_refused_as_unsupported", [])]),
     "udp-coalescing": ({errno.ENOPROTOOPT, errno.EOPNOTSUPP, 10042, 10045},
                        [("test_udp_coalescing_refused_as_unsupported", [])]),
+    "seqpacket": ({errno.EPROTONOSUPPORT, errno.ESOCKTNOSUPPORT, errno.EOPNOTSUPP, errno.EAFNOSUPPORT},
+                  [("test_seqpacket_refused_as_unsupported", [])]),
 }
 
 
@@ -46,6 +51,11 @@ def probe(feature):
             listener.bind(("127.0.0.1", 0))
             listener.listen()
         return
+    if feature == "seqpacket":
+        if not sys.platform.startswith("linux"):
+            raise OSError(errno.EOPNOTSUPP, "Unix-domain sequenced-packet sockets require Linux")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET):
+            return
     if not (sys.platform.startswith("linux") or sys.platform == "win32"):
         raise OSError(errno.EOPNOTSUPP, "UDP receive coalescing requires Linux or Winsock")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:

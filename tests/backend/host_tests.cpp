@@ -217,6 +217,9 @@ NEURA_TEST(host, ungranted_groups_return_capability_denied) {
     denied("neura.net.local_port", {i64(1)});
     denied("neura.net.accept", {i64(1)});
     expect_error(host.call("neura.net.accept", {i64(1)}, 3), host_error::capability_denied, "neura.net.accept v3");
+    denied("neura.net.unix.seqpacket.listen", {text("x")});
+    denied("neura.net.unix.seqpacket.connect", {text("x")});
+    denied("neura.net.unix.seqpacket.receive", {i64(1), i32(8), i64(0)});
     denied("neura.net.read", {i64(1), i32(4), i64(0)});
     denied("neura.net.write", {i64(1), bytes("x")});
     denied("neura.net.close", {i64(1)});
@@ -1013,6 +1016,62 @@ NEURA_TEST(host, accept_version_3_reports_the_peer) {
     const auto [plain_listener, client, server] = connected(host);
     check(plain_listener > 0 && server > 0, "version 1 still answers the ID alone");
     expect_error(host.call("neura.net.accept", {i64(client)}, 3), host_error::invalid_input, "accept v3 on a stream");
+}
+
+// neura.net.unix.seqpacket.*: Unix-domain SOCK_SEQPACKET sockets, Linux
+// only. A record keeps its boundary, one longer than the maximum comes back
+// cut with truncated set, and the end of the connection is an empty record
+// that is not truncated. Elsewhere every service answers Unsupported (13).
+NEURA_TEST(host, seqpacket_services_keep_record_boundaries) {
+    Host host(everything());
+    TemporaryDirectory directory("seqpacket");
+    const auto path = directory / "p.sock";
+    const auto listener = host.call("neura.net.unix.seqpacket.listen", {text(path)});
+#ifndef __linux__
+    expect_error(listener, host_error::unsupported, "seqpacket listen off Linux");
+    expect_error(host.call("neura.net.unix.seqpacket.connect", {text(path)}), host_error::unsupported,
+                 "seqpacket connect off Linux");
+    expect_error(host.call("neura.net.unix.seqpacket.receive", {i64(1), i32(8), i64(0)}), host_error::invalid_input,
+                 "seqpacket receive on an unknown ID");
+#else
+    expect_ok(listener, "seqpacket listen");
+    const auto client = host.call("neura.net.unix.seqpacket.connect", {text(path)});
+    expect_ok(client, "seqpacket connect");
+    const auto server = host.call("neura.net.accept", {listener.value}, 3);
+    expect_ok(server, "accept a seqpacket connection");
+    const auto served = server.value.elements.at(0);
+    check_equal(as_i32(host.call("neura.net.write", {client.value, bytes("one")}).value), 3, "first record");
+    check_equal(as_i32(host.call("neura.net.write", {client.value, bytes("second")}).value), 6, "second record");
+    check_equal(as_i32(host.call("neura.net.write", {client.value, bytes("a longer record")}).value), 15,
+                "third record");
+    const auto first = host.call("neura.net.unix.seqpacket.receive", {served, i32(64), i64(2'000'000'000)});
+    expect_ok(first, "receive one record");
+    check_equal(first.value.elements.at(0).bytes, std::string("one"), "the first record alone");
+    check(first.value.elements.at(1).bits == 0, "not truncated");
+    const auto second = host.call("neura.net.unix.seqpacket.receive", {served, i32(64), i64(0)});
+    check_equal(second.value.elements.at(0).bytes, std::string("second"), "the second record alone");
+    const auto cut = host.call("neura.net.unix.seqpacket.receive", {served, i32(4), i64(0)});
+    check_equal(cut.value.elements.at(0).bytes, std::string("a lo"), "a record cut at the maximum");
+    check(cut.value.elements.at(1).bits != 0, "truncated");
+    expect_error(host.call("neura.net.unix.seqpacket.receive", {served, i32(8), i64(20'000'000)}),
+                 host_error::timed_out, "the rest of a cut record is discarded");
+    expect_error(host.call("neura.net.unix.seqpacket.receive", {served, i32(0), i64(0)}), host_error::invalid_input,
+                 "max 0");
+    expect_error(host.call("neura.net.unix.seqpacket.receive", {listener.value, i32(8), i64(0)}),
+                 host_error::invalid_input, "receive on a listener");
+    const auto [tcp_listener, tcp_client, tcp_server] = connected(host);
+    (void)tcp_listener;
+    (void)tcp_client;
+    expect_error(host.call("neura.net.unix.seqpacket.receive", {i64(tcp_server), i32(8), i64(0)}),
+                 host_error::invalid_input, "receive on a TCP stream");
+    expect_error(host.call("neura.net.unix.seqpacket.listen", {text(path)}), host_error::already_exists, "path in use");
+    expect_error(host.call("neura.net.unix.seqpacket.connect", {text(directory / "none")}), host_error::not_found,
+                 "no such socket");
+    check(host.call("neura.net.close", {client.value}).success, "close the client");
+    const auto end = host.call("neura.net.unix.seqpacket.receive", {served, i32(8), i64(2'000'000'000)});
+    expect_ok(end, "the end of the connection");
+    check(end.value.elements.at(0).bytes.empty() && end.value.elements.at(1).bits == 0, "an empty, whole record");
+#endif
 }
 
 // UDP, Unix-domain sockets, options, resolution and send_file

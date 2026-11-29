@@ -51,6 +51,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 #if defined(IP_RECVIF)
@@ -2404,6 +2405,168 @@ void add_socket_services(const Adder& add, const OverlapAdder& overlap, Standard
         return multicast_exchange(request.arguments.at(0).bytes, as_int64(request.arguments.at(1)),
                                   request.arguments.at(2).bytes);
     });
+}
+
+
+void add_seqpacket_services(const Adder& add, const OverlapAdder& cancellable, StandardServices::Tables& tables,
+                            const Capabilities& capabilities) {
+    const auto listen_signature = signature("neura.net.unix.seqpacket.listen", {text()}, int64());
+    const auto connect_signature = signature("neura.net.unix.seqpacket.connect", {text()}, int64());
+    const auto receive_signature =
+        signature("neura.net.unix.seqpacket.receive", {int64(), int32(), int64()}, tuple({byte_list(), boolean()}));
+    auto* table = &tables;
+    const auto* granted = &capabilities;
+#ifdef _WIN32
+    // Windows AF_UNIX serves streams only.
+    const FunctionService::Handler unsupported = [=](const HostRequest&) {
+        return granted->net ? fail(host_error::unsupported) : denied();
+    };
+    const FunctionService::Begin unsupported_begin =
+        [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
+        return unsupported(request);
+    };
+    const FunctionService::Handler receive_unsupported = [=](const HostRequest& request) {
+        if (!granted->net) return denied();
+        const auto found = table->sockets.find(as_int64(request.arguments.at(0)));
+        return found == table->sockets.end() ? fail(host_error::invalid_input) : fail(host_error::unsupported);
+    };
+    const FunctionService::Begin receive_unsupported_begin =
+        [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
+        return receive_unsupported(request);
+    };
+    add(listen_signature, unsupported);
+    cancellable(connect_signature, unsupported, unsupported_begin);
+    cancellable(receive_signature, receive_unsupported, receive_unsupported_begin);
+#else
+    const auto remember = [table](int descriptor, bool listener) {
+        const auto id = table->next_socket++;
+        table->sockets[id] = {descriptor, listener, false};
+        return HostCompletion::ok(int64_value(id));
+    };
+    const auto full = [table] { return table->sockets.size() >= max_open_ids; };
+    // A sequenced-packet socket, or the failure of socket(2): a system
+    // without SOCK_SEQPACKET for AF_UNIX (macOS answers EPROTONOSUPPORT) is
+    // Unsupported.
+    const auto open_socket = [](int& descriptor) -> std::optional<HostCompletion> {
+        descriptor = new_socket(AF_UNIX, SOCK_SEQPACKET);
+        if (descriptor >= 0) return std::nullopt;
+        if (errno == EPROTONOSUPPORT || errno == ESOCKTNOSUPPORT || errno == EPROTOTYPE || errno == EAFNOSUPPORT ||
+            errno == EOPNOTSUPP) {
+            return fail(host_error::unsupported);
+        }
+        return errno_failure();
+    };
+
+    add(listen_signature, [=](const HostRequest& request) {
+        if (!granted->net) return denied();
+        const auto& path = request.arguments.at(0).bytes;
+        sockaddr_un address{};
+        socklen_t length = 0;
+        if (!unix_address(path, address, length)) return unix_address_failure(path);
+        if (full()) return fail(host_error::other);
+        int descriptor = -1;
+        if (auto failure = open_socket(descriptor)) return *failure;
+        if (::bind(descriptor, reinterpret_cast<sockaddr*>(&address), length) != 0 || ::listen(descriptor, 128) != 0) {
+            const auto failure = errno_failure();
+            ::close(descriptor);
+            return failure;
+        }
+        return remember(descriptor, true);
+    });
+
+    // A Unix-domain connect does not wait for the peer to accept: it
+    // completes at once, and a listener whose queue is full answers busy (17)
+    // at once (EAGAIN) rather than waiting. So the request never pends, and a
+    // cancel has nothing to stop.
+    const FunctionService::Begin begin_connect =
+        [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
+        if (!granted->net) return denied();
+        const auto& path = request.arguments.at(0).bytes;
+        sockaddr_un address{};
+        socklen_t length = 0;
+        if (!unix_address(path, address, length)) return unix_address_failure(path);
+        if (full()) return fail(host_error::other);
+        int descriptor = -1;
+        if (auto failure = open_socket(descriptor)) return *failure;
+        const int flags = ::fcntl(descriptor, F_GETFL);
+        ::fcntl(descriptor, F_SETFL, flags | O_NONBLOCK);
+        int result;
+        do {
+            result = ::connect(descriptor, reinterpret_cast<sockaddr*>(&address), length);
+        } while (result != 0 && errno == EINTR);
+        if (result != 0) {
+            const auto failure = errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS
+                                     ? fail(host_error::busy)
+                                     : errno_failure();
+            ::close(descriptor);
+            return failure;
+        }
+        ::fcntl(descriptor, F_SETFL, flags);
+        return remember(descriptor, false);
+    };
+    cancellable(connect_signature, [=](const HostRequest& request) {
+        return finish_socket_operation(begin_connect(request), socket_time_nanos());
+    }, begin_connect);
+
+    // One record per request, through recvmsg: MSG_TRUNC in msg_flags says
+    // that the record was longer than the buffer, whose rest the kernel
+    // discards. The end of the connection reads as an empty, whole record,
+    // and so does a zero-length record from a peer that sends one.
+    const FunctionService::Begin begin_receive =
+        [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
+        if (!granted->net) return denied();
+        const auto id = as_int64(request.arguments.at(0));
+        const auto found = table->sockets.find(id);
+        const auto max = as_int32(request.arguments.at(1));
+        const auto timeout = as_int64(request.arguments.at(2));
+        if (found == table->sockets.end() || found->second.raw || found->second.listener || found->second.datagram ||
+            found->second.pipe || max < 1 || timeout < 0) {
+            return fail(host_error::invalid_input);
+        }
+        int type = 0;
+        socklen_t type_length = sizeof type;
+        if (::getsockopt(found->second.descriptor, SOL_SOCKET, SO_TYPE, &type, &type_length) != 0 ||
+            type != SOCK_SEQPACKET) {
+            return fail(host_error::invalid_input);
+        }
+        const auto held = hold_socket(found->second.descriptor);
+        if (!held) return errno_failure();
+        const auto count = std::min(static_cast<std::size_t>(max), max_read_bytes);
+        const auto attempt = [=](bool cancelled) -> std::optional<HostCompletion> {
+            if (!table->sockets.contains(id)) return fail(host_error::invalid_input);
+            std::string bytes(count, '\0');
+            iovec part{bytes.data(), bytes.size()};
+            msghdr message{};
+            message.msg_iov = &part;
+            message.msg_iovlen = 1;
+            ssize_t got;
+            do {
+                got = ::recvmsg(held->descriptor, &message, MSG_DONTWAIT);
+            } while (got < 0 && errno == EINTR);
+            if (got >= 0) {
+                bytes.resize(std::min(static_cast<std::size_t>(got), count));
+                const bool truncated = (message.msg_flags & MSG_TRUNC) != 0;
+                return HostCompletion::ok(tuple_value({bytes_value(std::move(bytes)), scalar(truncated ? 1 : 0)}));
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK) return errno_failure();
+            if (cancelled) return cancelled_answer();
+            return std::nullopt;
+        };
+        if (auto done = attempt(false)) return *done;
+        PendingOperation operation;
+        operation.wait_source = PosixWait{{static_cast<std::intptr_t>(held->descriptor), PosixWait::Events::Read}};
+        operation.attempt = attempt;
+        if (timeout > 0) {
+            operation.deadline = deadline_after(request.now, timeout);
+            operation.expire = [] { return fail(host_error::timed_out); };
+        }
+        return operation;
+    };
+    cancellable(receive_signature, [=](const HostRequest& request) {
+        const auto started_at = socket_time_nanos();
+        return finish_socket_operation(begin_receive(request), started_at);
+    }, begin_receive);
+#endif
 }
 
 } // namespace neura::nvm::provider

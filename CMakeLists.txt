@@ -2093,7 +2093,7 @@ if(BUILD_TESTING AND NEURA_SDK)
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/each.cmake"
     )
 
-    foreach(feature IN ITEMS raw mptcp udp-coalescing)
+    foreach(feature IN ITEMS raw mptcp udp-coalescing seqpacket)
         set(socket_feature_arguments)
         if(feature STREQUAL "raw" AND NOT WIN32)
             list(APPEND socket_feature_arguments --backend-tests "$<TARGET_FILE:neura_backend_tests>")

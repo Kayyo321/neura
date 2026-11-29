@@ -28,6 +28,8 @@
 
 #ifdef _WIN32
 #include "platform/windows.hpp"
+#else
+#include <unistd.h>
 #endif
 
 namespace neura::testing {
@@ -979,6 +981,41 @@ NEURA_TEST(concurrency, accept_version_3_overlaps_and_reports_the_peer) {
     check(read.success && read.value.bytes == "v3", "the accepted ID is the client's peer");
     check(host.pending.empty(), "nothing is pending");
 }
+
+#ifdef __linux__
+// neura.net.unix.seqpacket.receive is overlapping and cancellable at
+// version 1, the first version of a new service: a cancelled receive answers
+// 15 and takes no record, which the next receive gets.
+NEURA_TEST(concurrency, seqpacket_receive_overlaps_and_is_cancellable) {
+    Loopback host;
+    const auto path = (std::filesystem::temp_directory_path() /
+                       ("neura-seqpacket-" + std::to_string(::getpid()) + ".sock")).string();
+    std::filesystem::remove(path);
+    const auto listener = host.call("neura.net.unix.seqpacket.listen", {Loopback::text(path)});
+    check(listener.success, "seqpacket listen (error " + std::to_string(listener.value.bits) + ")");
+    const auto connecting = host.begin("neura.net.unix.seqpacket.connect", {Loopback::text(path)}, 1);
+    const auto accepting = host.begin("neura.net.accept", {listener.value}, 3);
+    host.wait_for({connecting, accepting});
+    const auto client = host.value_of(connecting);
+    const auto server = host.value_of(accepting).elements.at(0);
+
+    const auto cancelled = host.begin("neura.net.unix.seqpacket.receive",
+                                      {server, Loopback::number(64), Loopback::number(0)}, 1);
+    host.take(host.pending.poll());
+    check(!host.answers.contains(cancelled), "a receive waits for a record");
+    host.pending.cancel(cancelled);
+    host.wait_for({cancelled});
+    check_equal(host.error_of(cancelled), std::uint64_t{host_error::cancelled}, "a cancelled receive");
+
+    check(host.call("neura.net.write", {client, Loopback::text("record")}).success, "send a record");
+    const auto receiving = host.begin("neura.net.unix.seqpacket.receive",
+                                      {server, Loopback::number(64), Loopback::number(0)}, 1);
+    host.wait_for({receiving});
+    check_equal(host.value_of(receiving).elements.at(0).bytes, std::string("record"), "the record");
+    check(host.pending.empty(), "nothing is pending");
+    std::filesystem::remove(path);
+}
+#endif
 
 #ifdef _WIN32
 // IPv6 sockets are dual-stack on Windows, as Linux and macOS make them by
