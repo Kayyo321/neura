@@ -501,7 +501,7 @@ Static use of a managed pointer at the `Std.DynamicForeign` boundary is an error
 
 | Type | Target type | Between tasks | Constructor and operations |
 | --- | --- | --- | --- |
-| `UniquePointer<T>` | A class or interface (E0418 otherwise) | Stays in its task (`#NotThreadSafe`) | Moves, placement and borrows of callbacks and deferred calls implemented (section 2.4); the escape and read-only checks of borrows are planned |
+| `UniquePointer<T>` | A class or interface (E0418 otherwise) | Stays in its task (`#NotThreadSafe`) | Implemented (section 2.4): moves, placement, and borrows with their escape and read-only checks; a borrow of an owner in a field is checked at run time |
 | `SharedPointer<T>`, `WeakPointer<T>` | A class, interface, array, or list (E0418 otherwise) | Shared when `T` is deeply immutable and transferable; otherwise stays in its task (E0602) | Implemented (sections 2.5 and 2.6) |
 | `SoftPointer<T>` | A class, interface, array, or list (E0418 otherwise) | Shared when `T` is deeply immutable and transferable; otherwise stays in its task (E0602) | Implemented (section 2.7) |
 | `AtomicPointer<T>` | An `#Immutable` class (E0418 for any other type, E0580 for a mutable class) | Shared | Implemented (section 2.8) |
@@ -595,7 +595,10 @@ The library must not simulate exclusive ownership solely through runtime referen
 - `defer owner.with_read(...)` and `defer owner.with_mut(...)` borrow the owner until the deferred call runs, at the end of its block: moving or assigning the owner before then is E0463.
 - A nil test of a `UniquePointer` field read through a binding that is never assigned, such as `if (holder.owner) { holder.owner.move(); }`, narrows the field for the nil analysis (W0006) until the field is assigned or a call is made, other than the owner's own `with_read`, `with_mut` and `to_string`: another reference to the holder could clear the field. The narrowing only decides the warning; the run-time check of the owner is the guarantee.
 - `Std.Reflect` does not show a `UniquePointer`'s `move`, `with_read` or `with_mut`.
-- The remaining borrow checks of rules 4 to 7 are a later milestone of 0.3.1: a borrowed value that escapes its callback (rule 6), a callback that the compiler cannot check, and a `with_read` callback that changes its target. Until then, rule 6 is not checked, and a conflicting borrow through a field (rules 5 and 7) only at run time.
+- A `with_read` or `with_mut` callback is a lambda or the name of a function, written at the call (E0464), where it is checked. A function value passed in or kept in a binding is rejected, and so is `with_read` or `with_mut` taken as a function value. `defer` keeps the callback written in it.
+- The target is lent to the callback as its parameter and cannot escape it (rule 6, E0462). It, or a part of it that can refer to objects, is not returned, stored in a field, a global, an element, a list or a binding outside the callback, or sent on a channel. It is not passed to a function whose retention summary keeps it, or to a function value. It is not captured by a function value whose body keeps it, or by a task, even one joined inside the callback. A number, a string or a deeply immutable value read from it may leave. This is the escape check of a `using` resource, over the callback's body; a named function is checked by its summary. It is conservative: appending the target to a list that never leaves the callback is rejected too.
+- A `with_read` callback does not write its target or an object reached from it (rule 5, E0467). The check reads the write facts of the callback's summary, which follow aliases and calls. A function value made in the callback that captures the target may not write anything it captured.
+- A conflicting borrow of an owner in a field (rules 4, 5 and 7), which the compiler cannot follow, is checked when it runs.
 
 ### Safety guarantees
 

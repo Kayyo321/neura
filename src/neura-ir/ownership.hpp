@@ -21,7 +21,15 @@ namespace neura {
 //   and the other methods on it are allowed, and the owner object checks
 //   them when they run.
 //
-// The trusted pointer implementation is not checked. Throws E0460 or E0461.
+// - with_read and with_mut take a callback written at the call (E0464): a
+//   lambda or a named function. It borrows the other owners it names
+//   (E0463), and the target it is lent may not escape it (E0462, the escape
+//   walk of escape_walk.hpp); a with_read callback may not write the target
+//   (E0467, by the write facts of purity.hpp).
+// - An owner is not placed where it could be copied (E0466).
+//
+// The trusted pointer implementation is not checked. Throws E0460-E0464,
+// E0466 or E0467.
 void check_ownership(const IrProgram& program);
 
 } // namespace neura
