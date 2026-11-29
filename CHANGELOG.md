@@ -59,6 +59,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 ### Changed
 
 - `Std.Net.Http.H2.H2Client.close` half-closes the connection and drains what the server still sends, for at most the connection buffer and one second, before it closes, so frames left unread no longer reset the connection under the server.
+- `Std.Net.Core.Idna.to_ascii` and `to_ascii_strict` apply the UTS 46 validity criteria with Unicode 17.0.0 data: NFC, no leading combining mark, the exact valid and deviation statuses, CheckJoiners and CheckBidi, also on the decoded form of an `xn--` label. Names that only the earlier heuristic accepted now fail with `InvalidCharacter`. Unicode's IdnaTestV2.txt 17.0.0 is a test, all rows but the two with surrogates; a final root dot is still kept. [Stdlib 11.4](docs/lang/Stdlib.md#114-stdnet)
 - `Std.Net.Rpc.Reflection.ReflectionRegistry.file_by_filename` and `file_containing_symbol` return the UNIMPLEMENTED status error `Reflection.NoDescriptors` instead of trapping as stubs.
 - An `Std.Net.Http.H2` read that times out or is cancelled now fails the operation that waited and leaves the connection usable, where it used to end the connection with GOAWAY. `serve_connection` and `serve_streams` still end the connection after one.
 - `Std.Net.Rpc.Grpc.ServerStream` is live under `GrpcServer.serve_connection`: `receive` reads from the wire and `send` writes at once, and its `sent` list stays empty. In-memory calls keep the buffered stream.
