@@ -1763,6 +1763,47 @@ export let Main = module:program.Entry (
     }
     if (!invalid) return;
     expect_invalid(*invalid, "unknown append-run kind");
+    // A run's index and end must be its loop's (MemorySafety031.md, gap 33):
+    // each edit below would let a batch append iterations the loop never
+    // makes. Every compiled form above loads.
+    for (std::size_t f = 0; f < image.functions.size(); ++f) {
+        for (std::size_t b = 0; b < image.functions[f].blocks.size(); ++b) {
+            const auto& exits = image.functions[f].blocks[b].exits;
+            for (std::size_t e = 0; e < exits.size(); ++e) {
+                if (exits[e].kind != nvr::ExitKind::State || exits[e].operation != nvr::StateOp::AppendRun) continue;
+                const auto edited = [&](auto edit) {
+                    auto copy = image;
+                    edit(copy.functions[f], copy.functions[f].blocks[b].exits[e]);
+                    return copy;
+                };
+                // A constant of the bound's type: the image's first int32 constant.
+                const auto constant_of = [&](nvr::Function&, const nvr::Value& v) {
+                    std::uint32_t found = 0;
+                    while (found < image.constants.size() && image.constants[found].type != v.type) ++found;
+                    return nvr::Value{nvr::ValueKind::Constant, v.type, found};
+                };
+                expect_invalid(edited([&](nvr::Function& fn, nvr::Exit& x) { x.arguments[2] = constant_of(fn, x.arguments[2]); }),
+                               "append-run end is not its loop's bound");
+                expect_invalid(edited([](nvr::Function&, nvr::Exit& x) { x.arguments[2] = x.arguments[1]; }),
+                               "append-run end is not its loop's bound");
+                expect_invalid(edited([&](nvr::Function& fn, nvr::Exit& x) { x.arguments[1] = constant_of(fn, x.arguments[1]); }),
+                               "append-run index is not the slot that receives its result");
+                expect_invalid(edited([](nvr::Function&, nvr::Exit& x) { x.result_slot = x.arguments[2].index; }),
+                               "append-run index is not the slot that receives its result");
+                // Another text kind than the loop's shape: other steps per iteration.
+                if (exits[e].immediate >= 2) {
+                    expect_invalid(edited([](nvr::Function&, nvr::Exit& x) { x.immediate = x.immediate == 4 ? 2 : x.immediate + 1; }),
+                                   "append-run kind does not match its loop");
+                }
+                // The latch also writes the end.
+                expect_invalid(edited([](nvr::Function& fn, nvr::Exit& x) {
+                                   auto& latch = fn.blocks[x.resume].exits.front();
+                                   latch.assignments.push_back({x.arguments[2].index, x.arguments[1]});
+                               }),
+                               "append-run end is not its loop's bound");
+            }
+        }
+    }
     check(std::ranges::all_of(seen, [](bool present) { return present; }), "all five list-run forms are emitted");
     fallback.minor_version = nvr::required_minor_version(fallback);
     const auto elementwise = nvr::load(nvr::encode(fallback));

@@ -47,6 +47,10 @@ every mode against the reference:
                                                calls, which --profile turns off
     NEURA_TIER3=interp NEURA_TIER_EAGER=1 NEURA_TIER_CHECK=1      the region check runs tier 3's checkable variant,
                                                and the same with NEURA_TIER3=native
+    the shipped variant: no NEURA_TIER3, no verifier, without --profile (against a reference without it), alone,
+                                               with NEURA_TIER_EAGER=1 and with NEURA_TIER3_AFTER=7: the sparse-frame,
+                                               inlining programs a release build runs (native on x86-64 Linux); every
+                                               other tier 3 mode verifies, which forces full frames
 
 and then repeats the comparison under sweeps of limits that land a trap on every
 block, so that a deoptimization or a trap in place is exercised at each of them:
@@ -1462,6 +1466,11 @@ MODES = [
      {"NEURA_TIER3": "interp", "NEURA_TIER3_AFTER": "7", "NEURA_TIER3_VERIFY": "1"}),
     ("tier3-native-inline", [NO_PROFILE, "--jit=on"],
      {"NEURA_TIER3": "native", "NEURA_TIER3_AFTER": "7", "NEURA_TIER3_VERIFY": "1"}),
+    # The shipped variant (MemorySafety031.md, gap 1): what a release build runs, with neither the verifier, which
+    # forces full frames, nor --profile, which turns inlining off; compared with tier 0 without --profile.
+    ("shipped", [NO_PROFILE, "--jit=on"], {}),
+    ("shipped-eager", [NO_PROFILE, "--jit=on"], {"NEURA_TIER_EAGER": "1"}),
+    ("shipped-after", [NO_PROFILE, "--jit=on"], {"NEURA_TIER3_AFTER": "7"}),
     # The region check runs the checkable variant, whose heap writes go through the logging helpers.
     ("tier3-interp-check1", ["--jit=on"],
      {"NEURA_TIER3": "interp", "NEURA_TIER_EAGER": "1", "NEURA_TIER3_VERIFY": "1", "NEURA_TIER_CHECK": "1"}),

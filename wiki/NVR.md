@@ -365,6 +365,16 @@ Ordinary reads of hooked storage are strict. Only the hidden previous-value read
 
 Minor version 10 adds state operation 36, `append-run`, with the same state exit record and graph profile 1. The first argument is a list. The next two are the `int32` loop index and exclusive end. In the repeat form (0) the remaining arguments are one element's words, assignable to the element type or its components as in `append-element`. The byte forms take a `uint8` list, an already evaluated `uint8` byte as their fourth argument, and a source as their fifth. Kind 1 reads a `uint8` list. Kinds 2, 3, and 4 read text. Kind 2 handles one byte per iteration, kind 3 also accounts for a backing-list field read, and kind 4 handles a group of four bytes and starts on its final append. All forms require an `int32` result slot. The result is the last iteration's index, which the loop's continuation increments before the next test.
 
+The index and the end must be the loop's own, because a batch skips iterations of that loop. The loader checks the shape the converter emits:
+
+- The index is a slot, and it is the result slot. A different index is rejected with "append-run index is not the slot that receives its result".
+- The end is another slot.
+- The exit resumes at the latch. The latch's first exit continues to the loop's head, assigns the index, and does not assign the end.
+- The head's inputs are exactly the index and end slots.
+- The head's first exit (the body) reaches the run's block in at most 16 first exits, all continues or state operations. None of them writes either slot.
+
+Any other end is rejected with "append-run end is not its loop's bound". The kind must match the body, because it fixes the steps a batch charges per iteration, which are the loop's blocks. A repeat (0) has no body, so 3 blocks. A byte or text range (1 and 2) reads the byte it appends from the source just before the run, so 4 blocks. Kind 3 reads the builder's field first, so 5 blocks. Kind 4 appends three bytes of its group before the run's, so 10 blocks. A mismatch is rejected with "append-run kind does not match its loop". The loader does not check the arithmetic of the graphs: the head's test and the latch's increment. Without this check, a batch could append iterations the loop never makes, so a run could differ from the same run taken element by element (under a block observer, a scheduler or a fleet).
+
 The runtime can charge only consecutive additional iterations whose checks and heap growth can all succeed. Otherwise the operation appends the supplied element and returns the given index, with the usual `append-element` semantics. [Managed list runs in the NVM](NVM#managed-list-runs)
 
 The writer selects 1.10 for an image using `append-run`. The loader and assembler reject it in an image declaring an earlier version. Images without it keep their earlier version and bytes. The decompiler shows `append_repeat(...)`, `append_byte_range(...)`, `append_text_range(...)`, `append_text_field_range(...)`, and `append_text_quad_range(...)` for the five forms.

@@ -756,6 +756,18 @@ elseif(NOT host_memory_status STREQUAL "71" OR NOT host_memory_stdout STREQUAL "
     message(FATAL_ERROR "running out of host memory: status ${host_memory_status}\n${host_memory_stderr}")
 endif()
 
+# A size refused before it is asked for (std::bad_array_new_length) is a bug,
+# not exhaustion: status 70 and one "internal error" line.
+neura(size_refusal_assemble "${TEST_DIR}" assemble "${tests}/size-refusal.nvra" -o "${TEST_DIR}/size-refusal.nvr")
+if(NOT size_refusal_assemble_status STREQUAL "0")
+    message(FATAL_ERROR "assembling the size refusal image failed\n${size_refusal_assemble_stderr}")
+endif()
+neura(size_refusal "${TEST_DIR}" run --max-heap-cells 4611686018427387904 "${TEST_DIR}/size-refusal.nvr")
+if(NOT size_refusal_status STREQUAL "70" OR NOT size_refusal_stdout STREQUAL "" OR
+   NOT size_refusal_stderr MATCHES "^neura: fatal: internal error: [^\n]+\n$")
+    message(FATAL_ERROR "a refused size: status ${size_refusal_status}\n${size_refusal_stderr}")
+endif()
+
 # Storage regions (NVR 1.7): --stats reports the peak stack cells of an image that uses regions and
 # of no other, --max-stack-cells limits them, and a trap of the region operations is the status of
 # its class. The compiler does not emit regions yet, so the images are assembled from text.

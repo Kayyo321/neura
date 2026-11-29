@@ -2740,12 +2740,15 @@ private:
             item.trapped = true;
             item.trap = failure.trap;
 #ifndef NEURA_WASM_RUNTIME
-        } catch (const std::bad_alloc&) {
+        } catch (const std::bad_array_new_length& error) {
             // Not an item's trap: the process ends (docs/runtime/NVM.md,
-            // "Host memory").
+            // "Host memory"). A size refused before it was asked for is a
+            // bug (status 70); only a failed allocation is exhaustion (71).
+            platform::exit_on_internal_error(error.what());
+        } catch (const std::bad_alloc&) {
             platform::exit_out_of_host_memory();
-        } catch (const std::length_error&) {
-            platform::exit_out_of_host_memory();
+        } catch (const std::length_error& error) {
+            platform::exit_on_internal_error(error.what());
 #endif
         } catch (const std::exception& error) {
             refuse(std::string("a parallel item could not run: ") + error.what());
