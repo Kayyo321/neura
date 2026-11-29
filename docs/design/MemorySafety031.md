@@ -474,12 +474,13 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
      - whether any green sanitizer run exists on `6168fec2` or after is **U** (no remote access).
    - *Owner:* win (`.github/`).
    - *Fix:* a patch that runs `check-test-report.py` with a list of skips the shards allow. The lead records the run ID of a green run on the release commit. Setting `NEURA_TIER3_VERIFY=1` for the whole shard is **not** proposed: it would force full frames and stop the shards from running the release frame layout (section 2.4). A seventh shard could rerun only the Tier 3 entries with it set.
-   - *Status:* open. RULINGS-03 approved a required job. `win-ci-sanitizer-core.patch` adds "Sanitizer core" to `tier1.yml`. It runs the case's eleven entries that fit in 60 minutes by Tier 2 run 46216579390's times:
+   - *Status:* open. RULINGS-03 approved a required job. `win-ci-sanitizer-core.patch` adds "Sanitizer core" to `tier1.yml`. It runs thirteen of the case's entries, which fit in 60 minutes by Tier 2 run 46216579390's times:
      - `backend-host`, `backend-tier3-check`, `backend-vm`, `backend-heap` and `backend-format`;
      - `concurrency-schedules`, `concurrency-tiers-schedules`, `concurrency-monitors` and `concurrency-tiers-monitors`;
-     - `pointer-qualification` and `pointer-unused-import`.
+     - `pointer-qualification` and `pointer-unused-import`;
+     - `service-isolation` and `backend-concurrency` (RULINGS-04).
 
-     That is about 20 minutes of build and 613 s of tests one at a time. `backend-tier3` (5,373 s) and `program-fuzz` (3,878 s) stay in the six shards. The VMClock shim entries, which win's `8f65acea` drops from sanitized builds, are not in it. The lead makes the job required after its first green run.
+     That is about 20 minutes of build and 895 s of tests one at a time, about 35 minutes. `backend-tier3` (5,373 s) and `program-fuzz` (3,878 s) stay in the six shards. The VMClock shim entries, which win's `8f65acea` drops from sanitized builds, are not in it. The lead makes the job required after its first green run.
 8. **No ThreadSanitizer run, and no audit of shared C++ state across threads.**
    - *Kind:* argued only.
    - *Location:*
