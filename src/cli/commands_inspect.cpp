@@ -57,6 +57,7 @@ int inspect(const Options& options) {
     }
     if (caps.net) std::cout << ", network";
     if (caps.raw) std::cout << ", raw";
+    if (caps.ebpf) std::cout << ", ebpf";
     if (caps.http_client) {
         std::cout << ", http_client";
         if (const auto& origins = caps.http_client_origins) {

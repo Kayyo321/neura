@@ -78,6 +78,25 @@ struct StandardServices::Tables {
     // (handoff_provider.cpp): (kind, ID) to the ID of the listener that
     // accepted them. The only kind is 0, a socket of `sockets`.
     std::map<std::pair<std::int32_t, std::int64_t>, std::int64_t> unadopted;
+    // eBPF programs and maps of neura.net.ebpf.* (ebpf_provider.cpp, Linux).
+    struct EbpfObject {
+        struct Attachment {
+            // The target (a cgroup directory or a map) or, for a link, the link.
+            int descriptor = -1;
+            int attach_type = 0;
+            // Whether the provider opened the target and closes it.
+            bool owned = true;
+            bool link = false;
+        };
+        int descriptor = -1;
+        bool program = false;
+        // A program's attach point (0 SockOps, 1 SkMsg, 2 SkLookup) or a map's kind.
+        std::int32_t kind = 0;
+        std::int32_t key_size = 0;
+        std::vector<Attachment> attachments;
+    };
+    std::map<std::int64_t, EbpfObject> ebpf;
+    std::int64_t next_ebpf = 1;
     // Native memory and libraries of Std.DynamicForeign. Arena 0 is the
     // global arena, released at the end of the run.
     using Upcall = provider::Upcall;
@@ -223,6 +242,9 @@ void add_tls_services(const Adder& add, const OverlapAdder& cancellable, Standar
                       const Capabilities& capabilities,
                       const std::vector<ResolvedPath>& prefixes);
 void close_tls(StandardServices::Tables& tables);
+// neura.net.ebpf.* (ebpf and net groups; Linux, Unsupported elsewhere).
+void add_ebpf_services(const Adder& add, StandardServices::Tables& tables, const Capabilities& capabilities);
+void close_ebpf(StandardServices::Tables& tables);
 // The hand-off of accepted connections between tasks (neura.net.handoff.*).
 void add_handoff_services(const Adder& add, StandardServices::Tables& tables, const Capabilities& capabilities);
 void add_doq_services(const Adder& add, const Capabilities& capabilities,

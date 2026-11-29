@@ -103,6 +103,9 @@ struct Capabilities {
     bool net = false;
     // The raw IP socket boundary also requires net.
     bool raw = false;
+    // eBPF programs and socket maps (neura.net.ebpf.*), privileged and
+    // Linux only; also requires net. Never implied by net.
+    bool ebpf = false;
     bool env = false;
     bool clock = false;
     bool entropy = false;

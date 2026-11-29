@@ -36,11 +36,13 @@ constexpr std::uint64_t task_settings_size = 4 * sizeof(std::uint64_t) + sizeof(
 constexpr std::uint64_t policy_tail_size(std::uint32_t version) {
     return 24 + (version >= 2 ? task_settings_size : 0) + (version >= 3 ? sizeof(std::uint64_t) : 0);
 }
-constexpr std::uint64_t origin_count_size(std::uint32_t version) {
-    return version >= 4 ? sizeof(std::uint32_t) : 0;
+// Version 4 always has an origin list; version 5 has one when its policy
+// flags say so.
+constexpr std::uint64_t origin_count_size(std::uint32_t version, bool scoped) {
+    return version == 4 || (version >= 5 && scoped) ? sizeof(std::uint32_t) : 0;
 }
 constexpr std::uint64_t minimum_payload_size(std::uint32_t version) {
-    return 12 + origin_count_size(version) + policy_tail_size(version);
+    return 12 + origin_count_size(version, false) + policy_tail_size(version);
 }
 constexpr std::size_t io_chunk = 64U << 10;
 
@@ -53,7 +55,11 @@ constexpr std::uint32_t entropy = 1U << 4;
 constexpr std::uint32_t native = 1U << 5;
 constexpr std::uint32_t raw = 1U << 6;
 constexpr std::uint32_t http_client = 1U << 7;
+// Since version 5.
+constexpr std::uint32_t ebpf = 1U << 8;
 constexpr std::uint32_t capabilities_mask = files | network | environment | clock | entropy | native | raw | http_client;
+// A policy flag since version 5: the HTTP client origin list follows.
+constexpr std::uint32_t scoped_origins = 1U << 1;
 
 constexpr auto crc_table = [] {
     std::array<std::uint32_t, 256> table{};
@@ -199,10 +205,13 @@ Container read_payload(PayloadReader& input, const Footer& footer) {
     auto& policy = result.policy;
     const auto tail_size = policy_tail_size(footer.version);
     const auto flags = input.integer<std::uint32_t>();
-    if ((flags & ~sealed) != 0) malformed("reserved policy flags");
+    const bool v5 = footer.version >= 5;
+    if ((flags & ~(sealed | (v5 ? scoped_origins : 0U))) != 0) malformed("reserved policy flags");
     policy.sealed = (flags & sealed) != 0;
+    const bool scoped = footer.version == 4 || (v5 && (flags & scoped_origins) != 0);
     const auto caps = input.integer<std::uint32_t>();
-    if ((caps & ~capabilities_mask) != 0) malformed("reserved capability bits");
+    if ((caps & ~(capabilities_mask | (v5 ? ebpf : 0U))) != 0) malformed("reserved capability bits");
+    policy.capabilities.ebpf = (caps & ebpf) != 0;
     policy.capabilities.fs = (caps & files) != 0;
     policy.capabilities.net = (caps & network) != 0;
     policy.capabilities.raw = (caps & raw) != 0;
@@ -214,10 +223,10 @@ Container read_payload(PayloadReader& input, const Footer& footer) {
 
     const auto prefixes = input.integer<std::uint32_t>();
     if (!policy.capabilities.fs && prefixes != 0) malformed("file-system prefixes require the files capability");
-    read_policy_list(input, prefixes, origin_count_size(footer.version) + tail_size, "file-system prefix",
+    read_policy_list(input, prefixes, origin_count_size(footer.version, scoped) + tail_size, "file-system prefix",
                      policy.capabilities.fs_prefixes);
 
-    if (footer.version >= 4) {
+    if (scoped) {
         if (!policy.capabilities.http_client) malformed("HTTP client origins require the HTTP client capability");
         const auto count = input.integer<std::uint32_t>();
         read_policy_list(input, count, tail_size, "HTTP client origin", policy.capabilities.http_client_origins.emplace());
@@ -268,12 +277,14 @@ std::vector<std::uint8_t> encode_policy(const Policy& policy, std::uint32_t imag
     if (!caps.fs && !caps.fs_prefixes.empty()) malformed("file-system prefixes require the files capability");
     if (!caps.http_client && caps.http_client_origins) malformed("HTTP client origins require the HTTP client capability");
 
+    const auto version = policy_version(caps);
     std::vector<std::uint8_t> bytes;
-    append_integer(bytes, policy.sealed ? sealed : 0U);
+    append_integer(bytes, (policy.sealed ? sealed : 0U) |
+                              (version >= 5 && caps.http_client_origins ? scoped_origins : 0U));
     append_integer(bytes, (caps.fs ? files : 0U) | (caps.net ? network : 0U) |
                           (caps.env ? environment : 0U) | (caps.clock ? clock : 0U) |
                           (caps.entropy ? entropy : 0U) | (caps.native ? native : 0U) | (caps.raw ? raw : 0U) |
-                          (caps.http_client ? http_client : 0U));
+                          (caps.http_client ? http_client : 0U) | (caps.ebpf ? ebpf : 0U));
     append_policy_list(bytes, caps.fs_prefixes, "file-system prefix");
     if (caps.http_client_origins) append_policy_list(bytes, *caps.http_client_origins, "HTTP client origin");
     append_integer(bytes, policy.limits.max_steps);
@@ -450,7 +461,7 @@ void write_executable(const std::filesystem::path& path, std::span<const std::ui
     append_integer(footer, static_cast<std::uint64_t>(launcher.size()));
     append_integer(footer, std::uint64_t{policy_bytes.size()} + image.size());
     append_integer(footer, checksum);
-    append_integer(footer, policy.capabilities.http_client_origins ? container_version : unscoped_container_version);
+    append_integer(footer, policy_version(policy.capabilities));
     footer.insert(footer.end(), magic.begin(), magic.end());
 
     AtomicOutput output(path);

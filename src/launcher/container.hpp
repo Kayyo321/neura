@@ -13,10 +13,13 @@
 namespace neura::launcher {
 
 // Version 2 added the task settings to the policy, version 3 the stack cell
-// limit (NVR 1.7 storage regions), and version 4 a scoped HTTP client grant.
-// An executable without an origin list still uses version 3.
+// limit (NVR 1.7 storage regions), version 4 a scoped HTTP client grant, and
+// version 5 the ebpf capability, with a policy flag saying whether the origin
+// list follows. An executable without an origin list or ebpf still uses
+// version 3, and one with an origin list but no ebpf version 4.
 inline constexpr std::uint32_t unscoped_container_version = 3;
-inline constexpr std::uint32_t container_version = 4;
+inline constexpr std::uint32_t scoped_container_version = 4;
+inline constexpr std::uint32_t container_version = 5;
 inline constexpr std::uint32_t max_parallel_workers = 1'024;
 
 struct Policy {
@@ -54,6 +57,12 @@ bool is_container(std::span<const std::uint8_t> bytes);
 // caller's responsibility. The file overload reads only the footer and payload.
 Container read_container(std::span<const std::uint8_t> bytes);
 Container read_container(const std::filesystem::path& path);
+
+// The version an executable with these capabilities is written with.
+inline std::uint32_t policy_version(const nvm::Capabilities& capabilities) {
+    return capabilities.ebpf ? container_version
+        : capabilities.http_client_origins ? scoped_container_version : unscoped_container_version;
+}
 
 // A launcher must contain exactly one well-formed descriptor.
 std::optional<Descriptor> read_descriptor(std::span<const std::uint8_t> bytes);

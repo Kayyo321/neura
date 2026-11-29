@@ -288,6 +288,7 @@ set(neura_nvm_sources
     src/nvm/machine.cpp
     src/nvm/net_provider.cpp
     src/nvm/handoff_provider.cpp
+    src/nvm/ebpf_provider.cpp
     src/nvm/pending_requests.cpp
     src/nvm/placement.cpp
     src/nvm/providers.cpp
@@ -1952,6 +1953,7 @@ if(BUILD_TESTING AND NEURA_SDK)
         tests/backend/fixtures.cpp
     tests/backend/float_tests.cpp
         tests/backend/format_tests.cpp
+        tests/backend/container_tests.cpp
     tests/backend/generics_tests.cpp
         tests/backend/heap_executor_tests.cpp
         tests/backend/heap_tests.cpp
@@ -1979,7 +1981,7 @@ if(BUILD_TESTING AND NEURA_SDK)
         tests/ir-optimization/main.cpp
         tests/ir-optimization/support.cpp
     )
-    target_link_libraries(neura_backend_tests PRIVATE neura_compiler neura_nvm neura_decompiler)
+    target_link_libraries(neura_backend_tests PRIVATE neura_compiler neura_nvm neura_decompiler neura_runner)
     target_include_directories(neura_backend_tests PRIVATE tests)
     neura_target_defaults(neura_backend_tests)
     if(NEURA_ENABLE_SERVER_TLS)
@@ -2093,7 +2095,7 @@ if(BUILD_TESTING AND NEURA_SDK)
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/each.cmake"
     )
 
-    foreach(feature IN ITEMS raw mptcp udp-coalescing seqpacket)
+    foreach(feature IN ITEMS raw mptcp udp-coalescing seqpacket ebpf)
         set(socket_feature_arguments)
         if(feature STREQUAL "raw" AND NOT WIN32)
             list(APPEND socket_feature_arguments --backend-tests "$<TARGET_FILE:neura_backend_tests>")

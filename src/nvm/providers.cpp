@@ -1422,6 +1422,7 @@ StandardServices::StandardServices(ConsoleSink& output, ConsoleSink& error, Cons
     add_net_services(adder, overlap, *tables_, capabilities_);
     add_socket_services(adder, overlap, *tables_, capabilities_);
     add_handoff_services(adder, *tables_, capabilities_);
+    add_ebpf_services(adder, *tables_, capabilities_);
     // A service added as it is given, overlapping and cancellable at its own
     // version: the fetch and TLS services, and new services such as the
     // seqpacket ones, which never had a form without cancellation.
@@ -1470,6 +1471,8 @@ void StandardServices::register_all(HostRegistry& registry) {
 void StandardServices::end_run() {
     close_files(*tables_);
     close_tls(*tables_);
+    // Before the sockets: a map holds references to sockets, not their IDs.
+    close_ebpf(*tables_);
     close_sockets(*tables_);
     tables_->unadopted.clear();
     close_native(*tables_);

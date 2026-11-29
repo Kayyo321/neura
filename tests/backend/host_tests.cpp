@@ -217,6 +217,11 @@ NEURA_TEST(host, ungranted_groups_return_capability_denied) {
     denied("neura.net.local_port", {i64(1)});
     denied("neura.net.accept", {i64(1)});
     expect_error(host.call("neura.net.accept", {i64(1)}, 3), host_error::capability_denied, "neura.net.accept v3");
+    denied("neura.net.ebpf.prog_load", {i32(1), text("x"), text("GPL"), bytes(std::string(16, '\0'))});
+    denied("neura.net.ebpf.map_create", {i32(0), text("x"), i32(4), i32(1)});
+    denied("neura.net.ebpf.prog_attach", {i64(1), i32(1), text(""), i64(2)});
+    denied("neura.net.ebpf.map_update", {i64(1), bytes("abcd"), i64(1)});
+    denied("neura.net.ebpf.close", {i64(1)});
     denied("neura.net.unix.seqpacket.listen", {text("x")});
     denied("neura.net.unix.seqpacket.connect", {text("x")});
     denied("neura.net.unix.seqpacket.receive", {i64(1), i32(8), i64(0)});
@@ -1016,6 +1021,68 @@ NEURA_TEST(host, accept_version_3_reports_the_peer) {
     const auto [plain_listener, client, server] = connected(host);
     check(plain_listener > 0 && server > 0, "version 1 still answers the ID alone");
     expect_error(host.call("neura.net.accept", {i64(client)}, 3), host_error::invalid_input, "accept v3 on a stream");
+}
+
+// neura.net.ebpf.*: the ebpf group, which also needs net and which net does
+// not imply; Unsupported off Linux; on Linux without CAP_BPF loading answers
+// PermissionDenied. With the privilege (root in the Linux CI job), the pass
+// program `mov r0, 1; exit` loads, `exit` alone is rejected with its
+// verifier log, maps are created, and the run's end closes every handle.
+NEURA_TEST(host, ebpf_services_check_their_groups) {
+    const std::string pass("\xb7\x00\x00\x00\x01\x00\x00\x00\x95\x00\x00\x00\x00\x00\x00\x00", 16);
+    const std::vector<HostValue> load{i32(1), text("neura_msg"), text("GPL"), bytes(pass)};
+    Host net_only(everything());
+    expect_error(net_only.call("neura.net.ebpf.prog_load", load), host_error::capability_denied,
+                 "net does not imply ebpf");
+    nvm::Capabilities ebpf_alone;
+    ebpf_alone.ebpf = true;
+    Host without_net(ebpf_alone);
+    expect_error(without_net.call("neura.net.ebpf.prog_load", load), host_error::capability_denied,
+                 "ebpf needs net");
+    auto granted = everything();
+    granted.ebpf = true;
+    Host host(granted);
+    const auto loaded = host.call("neura.net.ebpf.prog_load", load);
+#ifndef __linux__
+    expect_error(loaded, host_error::unsupported, "eBPF off Linux");
+    expect_error(host.call("neura.net.ebpf.map_create", {i32(0), text("m"), i32(4), i32(8)}), host_error::unsupported,
+                 "maps off Linux");
+#else
+    if (!loaded.success) {
+        expect_error(loaded, host_error::permission_denied, "eBPF without CAP_BPF");
+        return;
+    }
+    check_equal(as_i32(loaded.value.elements.at(0)), 0, "the pass program loads");
+    check(as_i64(loaded.value.elements.at(1)) > 0, "a program ID");
+    const auto rejected = host.call("neura.net.ebpf.prog_load",
+                                    {i32(1), text("neura_bad"), text("GPL"), bytes(std::string("\x95\0\0\0\0\0\0\0", 8))});
+    expect_ok(rejected, "a rejection is an answer");
+    check_equal(as_i32(rejected.value.elements.at(0)), 1, "the verifier rejected it");
+    check(rejected.value.elements.at(2).bytes.find("R0") != std::string::npos,
+          "the log says why: " + rejected.value.elements.at(2).bytes);
+    check(rejected.value.elements.at(2).bytes.size() <= 64 * 1024, "the log is capped at 64 KiB");
+    const auto map = host.call("neura.net.ebpf.map_create", {i32(0), text("neura_map"), i32(4), i32(8)});
+    expect_ok(map, "a sockmap");
+    expect_error(host.call("neura.net.ebpf.map_create", {i32(0), text("bad"), i32(8), i32(8)}),
+                 host_error::invalid_input, "a sockmap key is 4 bytes");
+    expect_ok(host.call("neura.net.ebpf.prog_attach", {loaded.value.elements.at(1), i32(1), text(""), map.value}),
+              "attach SkMsg to the map");
+    expect_error(host.call("neura.net.ebpf.prog_attach", {loaded.value.elements.at(1), i32(0), text("/"), i64(0)}),
+                 host_error::invalid_input, "an SkMsg program attaches only to a map");
+    const auto [listener, client, server] = connected(host);
+    (void)listener;
+    (void)server;
+    expect_ok(host.call("neura.net.ebpf.map_update", {map.value, bytes(std::string(4, '\0')), i64(client)}),
+              "a connected socket in the map");
+    expect_error(host.call("neura.net.ebpf.map_update", {map.value, bytes("ab"), i64(client)}),
+                 host_error::invalid_input, "a key of the wrong size");
+    expect_ok(host.call("neura.net.ebpf.close", {loaded.value.elements.at(1)}), "close the program");
+    expect_error(host.call("neura.net.ebpf.close", {loaded.value.elements.at(1)}), host_error::invalid_input,
+                 "a closed ID is gone");
+    host.services.end_run();
+    expect_error(host.call("neura.net.ebpf.close", {map.value}), host_error::invalid_input,
+                 "the run's end closed the map");
+#endif
 }
 
 // neura.net.unix.seqpacket.*: Unix-domain SOCK_SEQPACKET sockets, Linux

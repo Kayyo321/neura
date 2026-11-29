@@ -1,12 +1,15 @@
 let datagrams = import:Std.Net.Socket.DatagramSocket;
 let duration = import:Std.Time.Duration;
+let ebpf = import:Std.Net.Mesh.Ebpf;
 let errors = import:Std.Core.Error;
 let ip = import:Std.Net.Core.IpAddr;
 let net_address = import:Std.Net.Core.NetAddress;
 let optional = import:Std.Core.Optional;
 let options = import:Std.Net.Socket.SocketOptions;
+let program = import:Std.Program;
 let raw = import:Std.Net.Socket.RawSocket;
 let socket_addr = import:Std.Net.Core.SocketAddr;
+let strings = import:Std.Text.Strings;
 let tcp = import:Std.Net.Socket.TcpSocket;
 let server = import:Std.Net.Socket.TcpServer;
 let test = import:Std.Test;
@@ -268,5 +271,87 @@ let OptionalSocketFeatures = module (
             == errors.IoErrorKind.Unsupported);
         test.assert(kind_of(test.assert_err<seq_socket.UnixSeqPacketSocket>(seq_socket.connect(name)))
             == errors.IoErrorKind.Unsupported);
+    };
+
+    // eBPF (feature ebpf). The two-instruction programs `mov r0, 1; exit` pass every socket and message, so
+    // attaching them changes no traffic.
+    let pass_code = func -> uint8[list] => new([183, 0, 0, 0, 1, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0]);
+
+    let io_kind = func(error: errors.Error) -> errors.IoErrorKind => match (error) {
+        errors.Error.Io { kind, message, path } => kind,
+        _ => errors.IoErrorKind.Other,
+    };
+
+    let io_message = func(error: errors.Error) -> string => match (error) {
+        errors.Error.Io { kind, message, path } => message,
+        _ => "",
+    };
+
+    // Run on Linux with CAP_BPF and cgroup v2; the driver makes a child cgroup and names it in
+    // NEURA_EBPF_CGROUP. Loads the three program types, sees a verifier rejection with its log, creates both map
+    // kinds, attaches each program, puts a connected loopback socket in the sockmap, checks the socket still
+    // carries data, and closes everything.
+    export let test_ebpf_loopback = func {
+        last cgroup = match (program.Environment.get("NEURA_EBPF_CGROUP")) {
+            program.Environment.Lookup.Found(value) => value,
+            _ => "",
+        };
+        test.assert(cgroup.byte_length > 0);
+        last ops = test.assert_ok<ebpf.LoadedProgram>(
+            ebpf.load(new ebpf.EbpfProgram("neura_ops", ebpf.AttachPoint.SockOps, "GPL", pass_code())));
+        last msg = test.assert_ok<ebpf.LoadedProgram>(
+            ebpf.load(new ebpf.EbpfProgram("neura_msg", ebpf.AttachPoint.SkMsg, "GPL", pass_code())));
+        last lookup = test.assert_ok<ebpf.LoadedProgram>(
+            ebpf.load(new ebpf.EbpfProgram("neura_lookup", ebpf.AttachPoint.SkLookup, "GPL", pass_code())));
+        // `exit` alone reads r0 before it is written: the verifier rejects it and says why.
+        last rejected = test.assert_err<ebpf.LoadedProgram>(ebpf.load(new ebpf.EbpfProgram("neura_bad",
+            ebpf.AttachPoint.SkMsg, "GPL", new([149, 0, 0, 0, 0, 0, 0, 0]))));
+        test.assert(io_kind(rejected) == errors.IoErrorKind.InvalidInput);
+        test.assert_with(strings.contains(io_message(rejected), "R0"), io_message(rejected));
+        last sockmap = test.assert_ok<ebpf.LoadedMap>(
+            ebpf.create_map(new ebpf.RedirectMap("neura_map", ebpf.MapKind.SockMap, 4, 8)));
+        last sockhash = test.assert_ok<ebpf.LoadedMap>(
+            ebpf.create_map(new ebpf.RedirectMap("neura_hash", ebpf.MapKind.SockHash, 12, 8)));
+        test.assert_ok<unit.Unit>(ebpf.attach_cgroup(ops, cgroup));
+        test.assert_ok<unit.Unit>(ebpf.attach_map(msg, sockmap));
+        test.assert_ok<unit.Unit>(ebpf.attach_netns(lookup, "/proc/self/ns/net"));
+        last plain = test.assert_ok<server.TcpServer>(server.bind(loopback()));
+        last client = test.assert_ok<tcp.TcpSocket>(tcp.connect(plain.address(), duration.of_seconds(2)));
+        last peer = test.assert_ok<tcp.TcpSocket>(plain.accept());
+        test.assert_ok<unit.Unit>(ebpf.map_update_socket(sockmap, new([0, 0, 0, 0]), client));
+        test.assert_ok<unit.Unit>(client.write(new([5, 6])));
+        peer.set_read_timeout(duration.of_seconds(2));
+        check_bytes(new([5, 6]), read_exact(peer, 2));
+        test.assert_ok<unit.Unit>(ebpf.detach(msg));
+        test.assert_ok<unit.Unit>(ebpf.detach(ops));
+        test.assert_ok<unit.Unit>(ebpf.detach(lookup));
+        test.assert_ok<unit.Unit>(ebpf.close_map(sockmap));
+        test.assert_ok<unit.Unit>(ebpf.close_map(sockhash));
+        // A closed handle is gone.
+        test.assert(io_kind(test.assert_err<unit.Unit>(ebpf.detach(msg))) == errors.IoErrorKind.InvalidInput);
+        test.assert_ok<unit.Unit>(client.close());
+        test.assert_ok<unit.Unit>(peer.close());
+        test.assert_ok<unit.Unit>(plain.close());
+    };
+
+    // Run on Linux without CAP_BPF: loading reports PermissionDenied.
+    export let test_ebpf_refused_without_privilege = func {
+        last refused = test.assert_err<ebpf.LoadedProgram>(
+            ebpf.load(new ebpf.EbpfProgram("neura_msg", ebpf.AttachPoint.SkMsg, "GPL", pass_code())));
+        test.assert_with(io_kind(refused) == errors.IoErrorKind.PermissionDenied, io_message(refused));
+    };
+
+    // Run off Linux: every host operation reports Unsupported.
+    export let test_ebpf_refused_as_unsupported = func {
+        test.assert(io_kind(test.assert_err<ebpf.LoadedProgram>(ebpf.load(new ebpf.EbpfProgram("neura_msg",
+            ebpf.AttachPoint.SkMsg, "GPL", pass_code())))) == errors.IoErrorKind.Unsupported);
+        test.assert(io_kind(test.assert_err<ebpf.LoadedMap>(ebpf.create_map(new ebpf.RedirectMap("neura_map",
+            ebpf.MapKind.SockMap, 4, 8)))) == errors.IoErrorKind.Unsupported);
+    };
+
+    // Run everywhere with --allow-ebpf and --deny-net: the ebpf group also needs the network group.
+    export let test_ebpf_needs_the_network_group = func {
+        test.assert(io_kind(test.assert_err<ebpf.LoadedProgram>(ebpf.load(new ebpf.EbpfProgram("neura_msg",
+            ebpf.AttachPoint.SkMsg, "GPL", pass_code())))) == errors.IoErrorKind.CapabilityDenied);
     };
 );

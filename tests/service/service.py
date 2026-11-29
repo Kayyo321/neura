@@ -929,7 +929,9 @@ def run_suite(work: Work) -> None:
     lists = work.root / "lists.txt"
     lists.write_text("a\n")
     trace = work.root / "hello.trace"
-    for label, options in (("--record", ["--record", str(trace)]), ("--each", ["--each", str(lists)])):
+    # An eBPF grant is direct only too: eBPF programs are privileged tools of one run (RULINGS-24 Q4).
+    for label, options in (("--record", ["--record", str(trace)]), ("--each", ["--each", str(lists)]),
+                           ("--allow-ebpf", ["--allow-ebpf"])):
         status, out, err = neura_run(["--runtime=required", *options, hello])
         check(status == 5 and out == b"" and err == f"neura: runtime: {label} is not supported by the service; run "
               f"without --runtime\n".encode(), f"case 58: {label} with required is status 5")
