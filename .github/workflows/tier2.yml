@@ -93,6 +93,56 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  # The eBPF provider needs CAP_BPF and cgroup v2, so its strict path runs as
+  # root here only (RULINGS-24 Q5); every other run takes the refusal path.
+  linux-ebpf:
+    name: eBPF with CAP_BPF (Linux x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CC: gcc-14
+      CXX: g++-14
+    steps:
+      - name: Check out the repository and its submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install the build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends gcc-14 g++-14 libffi-dev
+
+      - name: Describe the machine
+        run: |
+          uname -a
+          test -f /sys/fs/cgroup/cgroup.controllers && echo "cgroup v2"
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)" --target neura neura_backend_tests 2>&1 | tee build/build.log
+
+      - name: Test the eBPF provider as root
+        run: |
+          sudo ./build/neura_backend_tests host "$PWD" ebpf_services_check_their_groups
+          sudo python3 tests/stdlib/net-socket/loopback/optional.py --neura build/neura --feature ebpf \
+            | tee build/ebpf.log
+          grep -q "ebpf: strict path" build/ebpf.log
+
+      - name: Upload the build log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tier2-linux-ebpf
+          path: |
+            build/build.log
+            build/ebpf.log
+          if-no-files-found: warn
+          retention-days: 30
+
   macos:
     name: Build and test (macOS ${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
