@@ -1365,17 +1365,43 @@ NEURA_TEST(concurrency, slices_of_any_size_change_nothing_a_run_does) {
             if (slice != 0 && slice < reference->steps) check(run->yields > 0, label + ": the run yielded");
         }
     }
-    // Tier 3 with full frames and a finite allowance, where it runs.
+    // Tier 3 with full frames and a finite allowance, where it runs. A slice
+    // shorter than a native program's checkpoint segment ends before the
+    // program can run one (the Budget check compares the segment with the
+    // room left), so at slices 1 and 7 machine code may be entered and leave
+    // at once, or never be made; only the identity is required there. From
+    // 1,000 steps on, the programs run as machine code and stop at the slice's
+    // allowance. Every slice prints its counts, and the failures are reported
+    // together.
     if (machine_code_runs()) {
-        for (const std::uint64_t slice : {1ULL, 7ULL, 64ULL}) {
+        std::vector<std::string> failures;
+        for (const std::uint64_t slice : {1ULL, 7ULL, 64ULL, 1'000ULL, 4'096ULL, 65'536ULL}) {
             const auto label = "tier 3 in slices of " + std::to_string(slice) + " steps";
             const auto run = slice_compute(environment, 2, jit::Mode::Auto, slice);
-            check(run.has_value() && run->output == reference->output && run->steps == reference->steps, label);
-            if (run && thresholds_kept() && nvm::tier3::passes_enabled()) {
-                check(run->statistics.native_programs > 0 && run->statistics.native.steps > 0,
-                      label + ": function programs ran as machine code");
+            if (!run) {
+                failures.push_back(label + ": the run could not start");
+                continue;
+            }
+            const auto& native = run->statistics.native;
+            const auto counted = " (native programs " + std::to_string(run->statistics.native_programs) +
+                                 ", entered " + std::to_string(native.entered) + ", refused " +
+                                 std::to_string(native.refused) + ", native steps " + std::to_string(native.steps) +
+                                 ", budget exits " + std::to_string(native.budget) + ", yields " +
+                                 std::to_string(run->yields) + ")";
+            std::cout << label << ":" << counted << "\n";
+            if (run->output != reference->output || run->steps != reference->steps || !run->completed) {
+                failures.push_back(label + ": the output or the steps differ from tier 0" + counted);
+            }
+            if (!thresholds_kept() || !nvm::tier3::passes_enabled() || slice < 1'000) continue;
+            if (run->statistics.native_programs == 0) failures.push_back(label + ": no program was made native" + counted);
+            if (native.steps == 0) failures.push_back(label + ": machine code ran no steps" + counted);
+            if (slice < reference->steps && native.budget == 0) {
+                failures.push_back(label + ": machine code never stopped at the slice's allowance" + counted);
             }
         }
+        std::string report;
+        for (const auto& failure : failures) report += "\n  " + failure;
+        check(failures.empty(), "tier 3 slices:" + report);
     } else {
         std::cout << "tier 3 slices: skipped, no machine code for function programs here\n";
     }
