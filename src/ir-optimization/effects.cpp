@@ -2,6 +2,7 @@
 
 #include "neura-ir/integer.hpp"
 #include "neura-ir/kernel_signature.hpp"
+#include "neura-ir/pointer_safety.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -87,6 +88,22 @@ bool value_type(const IrType& type) {
     return type.kind == TypeKind::Bool || type.kind == TypeKind::Integer || type.kind == TypeKind::Float;
 }
 
+namespace {
+
+std::set<SymbolId> soft_cell_fields(const IrProgram& program) {
+    std::set<SymbolId> fields;
+    for (SymbolId id = 0; id < program.symbols.size(); ++id) {
+        const auto& field = program.symbols[id];
+        if (field.kind == SymbolKind::Field && field.owner < program.symbols.size() &&
+            soft_cell_class(program, field.owner)) {
+            fields.insert(id);
+        }
+    }
+    return fields;
+}
+
+} // namespace
+
 SymbolId EffectAnalysis::callee(const IrNode& node) const {
     if (node.op == IrOp::Call) return node.symbol;
     if (node.op == IrOp::VirtualCall) return dispatch_.target(node);
@@ -95,12 +112,13 @@ SymbolId EffectAnalysis::callee(const IrNode& node) const {
 
 EffectAnalysis::EffectAnalysis(const IrProgram& program)
     : program_(program), owned_(std::make_unique<PurityAnalysis>(program)), purity_(*owned_), dispatch_(program),
-      unknown_(unknown_effects()) {
+      unknown_(unknown_effects()), soft_fields_(soft_cell_fields(program)) {
     build();
 }
 
 EffectAnalysis::EffectAnalysis(const IrProgram& program, const PurityAnalysis& purity)
-    : program_(program), purity_(purity), dispatch_(program), unknown_(unknown_effects()) {
+    : program_(program), purity_(purity), dispatch_(program), unknown_(unknown_effects()),
+      soft_fields_(soft_cell_fields(program)) {
     build();
 }
 
@@ -369,6 +387,8 @@ void EffectAnalysis::add(const IrNode& node, Effects& effects) const {
     case IrOp::String:
     case IrOp::Allocate:
     case IrOp::RetainCellStorage:
+    case IrOp::RetainObjectStorage:
+    case IrOp::RegisterSoftCell:
     case IrOp::Collection:
     case IrOp::RepeatCollection:
     case IrOp::Tuple:
@@ -454,6 +474,7 @@ void EffectAnalysis::add(const IrNode& node, Effects& effects) const {
         break;
     }
     children(node);
+    if (effects.allocates) insert_all(effects.field_writes, soft_fields_);
 }
 
 } // namespace neura::optimization

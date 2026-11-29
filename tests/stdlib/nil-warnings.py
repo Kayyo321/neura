@@ -34,8 +34,6 @@ def main():
                 if not reported.is_absolute():
                     reported = source.parent / reported
                 reported = reported.resolve()
-                if any(reported.is_relative_to(directory) for directory in excluded):
-                    continue
                 warnings.append((reported, main_span["offset"], diagnostic["code"], diagnostic["rendered"]))
         return source, result, warnings
 

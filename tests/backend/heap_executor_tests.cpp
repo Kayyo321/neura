@@ -14,6 +14,8 @@
 #include <atomic>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -187,13 +189,21 @@ NEURA_TEST(heap, retained_cell_storage_executes_in_every_tier_and_round_trips) {
             nvm::RunLimits limits;
             limits.tier = tier;
             limits.jit = mode;
-            // The empty arguments array, the original Cell and one retained
-            // handle. Repeated retention must need neither handles nor cells.
-            limits.max_handles = 3;
+            // The empty arguments array, the original Cell and two retained
+            // handles: each retain of the Cell takes a fresh handle, and
+            // retaining a retained handle takes none. No retain adds cells.
+            limits.max_handles = 4;
             const auto run = finish(image, limits);
             check(run.event.kind == nvm::Event::Kind::Completed, describe(run, image));
             check_equal(run.event.status, 42, "the retained handle still reads the original storage");
             check_equal(run.peak, std::uint64_t{3}, "retention did not allocate another object");
+            // One handle fewer: the second retain of the Cell reaches the
+            // limit, whether or not an earlier storage handle was collected.
+            limits.max_handles = 3;
+            const auto limited = finish(image, limits);
+            check(limited.event.kind == nvm::Event::Kind::Trapped &&
+                      limited.event.trap.kind == nvm::TrapKind::HandleLimit,
+                  "the second retain of the Cell needs a handle of its own");
         }
     }
     auto older = bytes;
@@ -729,6 +739,199 @@ NEURA_TEST(heap, narrow_collections_through_state_operations) {
         // after the removal; the array of 3 then adds 4.
         check_equal(execution.peak_heap_cells(), std::uint64_t{element.values.size() + 44},
                     what + ": cells count one per element");
+    }
+}
+
+namespace {
+
+// One run of a source fixture with its console captured, and what the
+// collector did. With `watch`, the run is at tier 0 and every block checks
+// the collection point against the limit and the live size.
+struct Observed {
+    nvm::Event event;
+    std::string output;
+    std::uint64_t collections = 0;
+    std::uint64_t evictions = 0;
+    bool next_within_limit = true;
+    bool live_above_next = false;
+};
+
+Observed observe(const nvr::Image& image, nvm::RunLimits limits, const std::vector<std::string>& arguments,
+                 bool watch = false) {
+    CapturingConsole console;
+    Observed observed;
+    const nvm::Execution* current = nullptr;
+    if (watch) {
+        limits.tier = 0;
+        limits.jit = jit::Mode::Off;
+        const auto maximum = limits.max_heap_cells;
+        limits.block_observer = [&observed, &current, maximum](std::uint32_t, std::uint32_t) {
+            if (current == nullptr) return;
+            const auto next = current->next_collection();
+            if (next > maximum) observed.next_within_limit = false;
+            if (current->live_heap_cells() > next) observed.live_above_next = true;
+        };
+    }
+    nvm::Execution execution(image, arguments, limits);
+    current = &execution;
+    for (;;) {
+        auto event = execution.advance();
+        if (event.kind == nvm::Event::Kind::HostRequest) {
+            execution.complete(console.invoke(event.request));
+            continue;
+        }
+        if (event.kind == nvm::Event::Kind::Poll || event.kind == nvm::Event::Kind::Cancel) continue;
+        observed.event = event;
+        break;
+    }
+    observed.output = console.output();
+    observed.collections = execution.collections();
+    observed.evictions = execution.soft_evictions();
+    return observed;
+}
+
+bool completed(const Observed& run) {
+    return run.event.kind == nvm::Event::Kind::Completed && run.event.status == 0;
+}
+
+bool heap_trap(const Observed& run) {
+    return run.event.kind == nvm::Event::Kind::Trapped && run.event.trap.kind == nvm::TrapKind::HeapLimit;
+}
+
+// The tiers a backend test can choose: 0, 1 and 2 without native code, and 2
+// with it where this host supports it. Tier 3 is chosen per process
+// (NEURA_TIER3); tests/pointer/qualify.py runs it.
+std::vector<std::pair<std::string, nvm::RunLimits>> tier_limits() {
+    std::vector<std::pair<std::string, nvm::RunLimits>> tiers;
+    for (std::uint8_t tier = 0; tier <= 2; ++tier) {
+        nvm::RunLimits limits;
+        limits.tier = tier;
+        limits.jit = jit::Mode::Off;
+        tiers.emplace_back("tier " + std::to_string(tier), limits);
+    }
+    if (jit::native::supported()) {
+        nvm::RunLimits limits;
+        limits.tier = 2;
+        limits.jit = jit::Mode::On;
+        tiers.emplace_back("tier 2 native", limits);
+    }
+    return tiers;
+}
+
+// The smallest max_heap_cells at which the run completes, by bisection; a
+// run that completes in a heap completes in every larger one.
+std::uint64_t smallest_heap(const nvr::Image& image, nvm::RunLimits limits, const std::vector<std::string>& arguments) {
+    std::uint64_t low = 64;
+    std::uint64_t high = std::uint64_t{1} << 20;
+    limits.max_heap_cells = high;
+    check(completed(observe(image, limits, arguments)), "the run completes in a large heap");
+    while (high - low > 1) {
+        const auto middle = low + (high - low) / 2;
+        limits.max_heap_cells = middle;
+        if (completed(observe(image, limits, arguments))) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    return high;
+}
+
+} // namespace
+
+// RULINGS-02 of the pointer lane, with soft eviction (M4): a request traps
+// exactly when the cells reachable at it, once every soft-only target is
+// dropped, plus the request exceed the limit. So the smallest heap a run
+// completes in is the same in every tier, whatever garbage was collected
+// before, and one cell less traps with HeapLimit. Every path that adds cells
+// checks them first (ensure_heap_cells): the scheduler's scope, task,
+// channel, timer and guard records before the operation, and an append run
+// stops at the collection point. So at every block the live size is at most
+// the collection point, which is at most the limit, also while 200 tasks
+// and 40 nested scopes are open ("spawn", "scope").
+NEURA_TEST(heap, semantic_heap_limit_holds_with_soft_eviction) {
+    const auto image = build_program({environment.source_dir / "tests" / "pointer" / "heap-limit.nra"});
+    std::map<std::string, std::uint64_t> smallest;
+    for (const auto* mode : {"plain", "churn", "spawn", "mixed", "scope", "cache", "owned"}) {
+        const std::vector<std::string> arguments{mode};
+        std::optional<std::uint64_t> agreed;
+        std::optional<std::string> output;
+        for (auto [name, base] : tier_limits()) {
+            // Churn takes steps, so with a short quantum it would move where
+            // the spawning loop is switched out, and with it how many task
+            // records are live at once: a schedule difference, not a
+            // collection one. A quantum longer than the run keeps the
+            // schedule the same in every mode.
+            base.task_quantum = std::uint64_t{1} << 40;
+            const auto what = std::string(mode) + " at " + name;
+            const auto cells = smallest_heap(image, base, arguments);
+            if (agreed) check_equal(cells, *agreed, what + ": the smallest heap is the same in every tier");
+            agreed = cells;
+            auto limits = base;
+            limits.max_heap_cells = cells;
+            const auto run = observe(image, limits, arguments);
+            check(completed(run), what + " completes in its smallest heap");
+            check(run.collections > 0, what + ": a collection ran");
+            if (output) check_equal(run.output, *output, what + ": the output is the same in every tier");
+            output = run.output;
+            check_equal(run.evictions, std::uint64_t{std::string_view(mode) == "cache" ? 1U : 0U},
+                        what + ": only the soft-only target is evicted");
+            limits.max_heap_cells = cells - 1;
+            check(heap_trap(observe(image, limits, arguments)), what + ": one cell less traps with HeapLimit");
+        }
+        smallest[mode] = *agreed;
+        nvm::RunLimits limits;
+        limits.max_heap_cells = *agreed;
+        limits.task_quantum = std::uint64_t{1} << 40;
+        const auto watched = observe(image, limits, arguments, true);
+        check(completed(watched), std::string(mode) + " completes while watched");
+        check(watched.next_within_limit, std::string(mode) + ": the collection point never exceeds the limit");
+        check(!watched.live_above_next, std::string(mode) + ": no path adds cells past the collection point");
+    }
+    check_equal(smallest["churn"], smallest["plain"], "collected garbage does not change the smallest heap");
+    check_equal(smallest["mixed"], smallest["spawn"], "nor does it after the scheduler records");
+    check_equal(smallest["scope"], smallest["plain"], "closed scopes and finished tasks leave no cells");
+    // Eviction drops the soft-only target, so the soft run needs only the
+    // plain run's heap and the cleared cell; an owned target needs room.
+    check(smallest["cache"] >= smallest["plain"] && smallest["cache"] < smallest["plain"] + 16,
+          "the soft run fits where the plain run does, apart from the soft cell");
+    check(smallest["owned"] > smallest["plain"] + 400, "a target that an owner claim holds is not evicted");
+}
+
+// Neura0.3.1.md section 6.3, item 13: collections run between and inside
+// AtomicPointer swap, compare_exchange and store sequences, while their old
+// targets and claims become unreachable, in a heap only just large enough.
+// Every tier completes with the same output, repeated runs are identical,
+// and one cell less traps.
+NEURA_TEST(heap, atomic_pointer_sequences_survive_collections) {
+    const auto image = build_program({environment.source_dir / "tests" / "pointer" / "atomic-collections.nra"});
+    for (const auto& arguments : {std::vector<std::string>{}, std::vector<std::string>{"tasks"}}) {
+        const auto mode = arguments.empty() ? std::string("one task") : std::string("four tasks");
+        for (const auto quantum : {std::uint64_t{1}, std::uint64_t{1024}}) {
+            std::optional<std::uint64_t> agreed;
+            std::optional<std::string> output;
+            for (auto [name, limits] : tier_limits()) {
+                const auto what = mode + ", quantum " + std::to_string(quantum) + ", " + name;
+                limits.task_quantum = quantum;
+                const auto cells = smallest_heap(image, limits, arguments);
+                if (agreed) check_equal(cells, *agreed, what + ": the smallest heap is the same in every tier");
+                agreed = cells;
+                limits.max_heap_cells = cells;
+                const auto first = observe(image, limits, arguments);
+                const auto second = observe(image, limits, arguments);
+                check(completed(first), what + " completes");
+                // Each of the 1000 rounds per task allocates at least a new
+                // Version, its payload text, a SharedPointer and its group,
+                // far more than the heap holds, so collections ran.
+                check(first.collections > 10, what + ": collections ran during the sequences");
+                check_equal(second.output, first.output, what + ": a repeated run is identical");
+                check_equal(second.collections, first.collections, what + ": and collects at the same points");
+                if (output) check_equal(first.output, *output, what + ": the output is the same in every tier");
+                output = first.output;
+                limits.max_heap_cells = cells - 1;
+                check(heap_trap(observe(image, limits, arguments)), what + ": one cell less traps with HeapLimit");
+            }
+        }
     }
 }
 

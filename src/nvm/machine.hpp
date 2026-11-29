@@ -55,8 +55,17 @@ struct TierShadowHooks {
         HeapInitialized,
         // The first list, by handle: its version is one more.
         ListVersion,
+        // The first pointer storage handle (NVR 1.11), by handle: it is no
+        // longer marked as storage. It keeps its group, so nothing is
+        // released twice.
+        StorageHandle,
         // The live heap cells: one more.
         LiveCells,
+        // The registered soft cells (NVR 1.13): the latest one registered
+        // again.
+        SoftCells,
+        // The soft cells cleared at the heap limit: one more.
+        SoftEvictions,
         // The live stack cells (NVR 1.7): one more.
         StackCells,
         // The innermost open storage region of the running task (NVR 1.7):
@@ -554,6 +563,14 @@ public:
     // The largest live heap size reached so far, in the cells of
     // RunLimits::max_heap_cells.
     std::uint64_t peak_heap_cells() const;
+    // Test-only: the collections run so far, and the soft cells the heap
+    // limit cleared (NVM.md, soft pointers). Neither is part of the
+    // deterministic contract: when a collection runs is runtime policy.
+    std::uint64_t collections() const;
+    std::uint64_t soft_evictions() const;
+    // Test-only: the live size at which the next allocation collects. It
+    // never exceeds RunLimits::max_heap_cells.
+    std::uint64_t next_collection() const;
     // The live and the largest number of region cells (NVR 1.7); zero for a
     // run that never entered a region.
     std::uint64_t live_stack_cells() const;

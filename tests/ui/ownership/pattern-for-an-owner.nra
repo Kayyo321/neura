@@ -1,0 +1,19 @@
+// E0466: a type pattern for a UniquePointer type would bind an erased copy as
+// an owner.
+let.promote _ = import:Std.Core.Pointer;
+
+let Point = class (
+    export let x: int64 = 0;
+);
+
+let make = func -> UniquePointer<Point> {
+    let made: UniquePointer<Point> = new(new Point());
+    return made;
+};
+
+let run = func(value: class) -> int64 {
+    return match.is (value) {
+        owner: UniquePointer<Point> => 1,
+        _ => 0,
+    };
+};
