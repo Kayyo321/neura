@@ -332,7 +332,7 @@ The standard console service is `neura.console.write_line` version 1. It takes a
 | `neura.net.connect` | text host, int32 port, int64 timeout nanoseconds | int64 ID | TCP connect; 0 means no timeout. Overlaps in an image with tasks, except for name resolution; version 2 is cancellable and a cancelled connect leaves no socket |
 | `neura.net.listen` | text host, int32 port | int64 ID | Port 0 asks for a free port |
 | `neura.net.local_port` | int64 ID | int32 | The listener's bound port |
-| `neura.net.accept` | int64 ID | int64 ID | Overlaps in an image with tasks; version 2 is cancellable and a cancelled accept takes no connection |
+| `neura.net.accept` | int64 ID | int64 ID; version 3: [int64 ID, text address, int32 port] | Overlaps in an image with tasks; version 2 is cancellable and a cancelled accept takes no connection. Version 3 is cancellable the same way and also answers the peer that the accept itself reported: the numeric address and port, as `neura.net.local_address` formats them, or a Unix-domain peer's path (empty when it bound none) and port 0; a peer the host cannot format is empty text and port 0, and the connection is still accepted |
 | `neura.net.read` | int64 ID, int32 maximum, int64 timeout nanoseconds | uint8 list | Empty at end of stream. Overlaps in an image with tasks; version 2 is cancellable and a cancelled read consumed nothing |
 | `neura.net.write` | int64 ID, uint8 list | int32 | The count written. Overlaps in an image with tasks; version 2 is cancellable: it completes with the count when it stored some bytes, and a cancel with nothing stored answers 15 |
 | `neura.net.close` | int64 ID | void | Closes a stream or a listener |

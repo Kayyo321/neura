@@ -2097,6 +2097,26 @@ HostCompletion multicast_exchange(const std::string& bytes, std::int64_t window,
 
 } // namespace
 
+std::optional<std::pair<std::string, std::int32_t>> socket_address_text(const void* address, std::size_t length) {
+    const auto& storage = *static_cast<const sockaddr_storage*>(address);
+    if (storage.ss_family == AF_UNIX) {
+        const auto& local = *static_cast<const sockaddr_un*>(address);
+#ifdef _WIN32
+        (void)length;
+        return std::pair{std::string(local.sun_path, strnlen(local.sun_path, sizeof local.sun_path)), 0};
+#else
+        return std::pair{unix_path(local, static_cast<socklen_t>(length)), 0};
+#endif
+    }
+    char host[NI_MAXHOST] = {};
+    char port[NI_MAXSERV] = {};
+    if (::getnameinfo(static_cast<const sockaddr*>(address), static_cast<AddressLength>(length), host, sizeof host,
+                      port, sizeof port, NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+        return std::nullopt;
+    }
+    return std::pair{std::string(host), static_cast<std::int32_t>(std::atoi(port))};
+}
+
 void add_socket_services(const Adder& add, const OverlapAdder& overlap, StandardServices::Tables& tables,
                          const Capabilities& capabilities) {
     add_socket_transport_services(add, tables, capabilities);
@@ -2130,22 +2150,9 @@ void add_socket_services(const Adder& add, const OverlapAdder& overlap, Standard
         if (::getsockname(socket->descriptor, reinterpret_cast<sockaddr*>(&bound), &length) != 0) {
             return socket_failure();
         }
-        if (bound.ss_family == AF_UNIX) {
-            const auto& address = reinterpret_cast<const sockaddr_un&>(bound);
-#ifdef _WIN32
-            auto path = std::string(address.sun_path, strnlen(address.sun_path, sizeof address.sun_path));
-#else
-            auto path = unix_path(address, length);
-#endif
-            return HostCompletion::ok(tuple_value({bytes_value(std::move(path)), int32_value(0)}));
-        }
-        char address[NI_MAXHOST] = {};
-        char port[NI_MAXSERV] = {};
-        if (::getnameinfo(reinterpret_cast<sockaddr*>(&bound), length, address, sizeof address, port, sizeof port,
-                          NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
-            return fail(host_error::other);
-        }
-        return HostCompletion::ok(tuple_value({bytes_value(address), int32_value(std::atoi(port))}));
+        auto text = socket_address_text(&bound, static_cast<std::size_t>(length));
+        if (!text) return fail(host_error::other);
+        return HostCompletion::ok(tuple_value({bytes_value(std::move(text->first)), int32_value(text->second)}));
     };
     add(signature("neura.net.local_address", {int64()}, tuple({text(), int32()})),
         [=](const HostRequest& request) { return local_address(request, false); });

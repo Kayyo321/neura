@@ -10,6 +10,9 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
+#include <string>
+#include <utility>
 
 #ifdef _WIN32
 #include "platform/file.hpp"
@@ -202,6 +205,12 @@ struct SocketReference {
     std::shared_ptr<void> owner;
 };
 std::optional<SocketReference> hold_socket(NativeSocket descriptor);
+// The text of a socket address of `length` bytes (a sockaddr_storage): the
+// numeric address and port, or a Unix-domain path (`@` and the name for a
+// Linux abstract one, empty when unnamed) and port 0. Nothing when the
+// address cannot be formatted. neura.net.local_address and neura.net.accept
+// version 3 answer with it.
+std::optional<std::pair<std::string, std::int32_t>> socket_address_text(const void* address, std::size_t length);
 void add_socket_services(const Adder& add, const OverlapAdder& overlap, StandardServices::Tables& tables,
                          const Capabilities& capabilities);
 // TLS client and server streams (OpenSSL when built with NEURA_NVM_TLS).

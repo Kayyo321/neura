@@ -216,6 +216,7 @@ NEURA_TEST(host, ungranted_groups_return_capability_denied) {
     denied("neura.net.listen", {text("127.0.0.1"), i32(0)});
     denied("neura.net.local_port", {i64(1)});
     denied("neura.net.accept", {i64(1)});
+    expect_error(host.call("neura.net.accept", {i64(1)}, 3), host_error::capability_denied, "neura.net.accept v3");
     denied("neura.net.read", {i64(1), i32(4), i64(0)});
     denied("neura.net.write", {i64(1), bytes("x")});
     denied("neura.net.close", {i64(1)});
@@ -969,6 +970,50 @@ export let All = module:program.Entry (
     }
 }
 
+
+// neura.net.accept version 3 answers [ID, address, port]: the peer as
+// ::accept reported it, numeric, the same text neura.net.local_address
+// gives on the client's side; a Unix-domain peer is its path (empty when it
+// bound none) and port 0. Versions 1 and 2 still answer the ID alone.
+NEURA_TEST(host, accept_version_3_reports_the_peer) {
+    Host host(everything());
+    const auto peer_of = [&](const char* address) {
+        const auto listener = host.call("neura.net.listen", {text(address), i32(0)});
+        if (!listener.success) return false;
+        const auto port = host.call("neura.net.local_port", {listener.value});
+        const auto client = host.call("neura.net.connect", {text(address), port.value, i64(5'000'000'000)});
+        expect_ok(client, std::string("connect to ") + address);
+        const auto accepted = host.call("neura.net.accept", {listener.value}, 3);
+        expect_ok(accepted, std::string("accept v3 on ") + address);
+        check_equal(accepted.value.elements.size(), std::size_t{3}, "[ID, address, port]");
+        const auto local = host.call("neura.net.local_address", {client.value});
+        expect_ok(local, "the client's local address");
+        check_equal(accepted.value.elements.at(1).bytes, local.value.elements.at(0).bytes, "the peer address");
+        check_equal(as_i32(accepted.value.elements.at(2)), as_i32(local.value.elements.at(1)), "the peer port");
+        check_equal(as_i32(host.call("neura.net.write", {client.value, bytes("v3")}).value), 2, "write to the peer");
+        check_equal(host.call("neura.net.read", {accepted.value.elements.at(0), i32(8), i64(0)}).value.bytes,
+                    std::string("v3"), "the accepted ID is a stream");
+        return true;
+    };
+    check(peer_of("127.0.0.1"), "listen on 127.0.0.1");
+    // A host without IPv6 loopback skips this part.
+    peer_of("::1");
+
+    TemporaryDirectory directory("accept3");
+    const auto path = directory / "s.sock";
+    const auto listener = host.call("neura.net.unix.listen", {text(path)});
+    expect_ok(listener, "unix listen");
+    expect_ok(host.call("neura.net.unix.connect", {text(path)}), "unix connect");
+    const auto accepted = host.call("neura.net.accept", {listener.value}, 3);
+    expect_ok(accepted, "unix accept v3");
+    check_equal(accepted.value.elements.at(1).bytes, std::string(), "an unnamed Unix peer");
+    check_equal(as_i32(accepted.value.elements.at(2)), 0, "a Unix peer's port");
+
+    // connected() accepts with version 1, which answers the ID alone.
+    const auto [plain_listener, client, server] = connected(host);
+    check(plain_listener > 0 && server > 0, "version 1 still answers the ID alone");
+    expect_error(host.call("neura.net.accept", {i64(client)}, 3), host_error::invalid_input, "accept v3 on a stream");
+}
 
 // UDP, Unix-domain sockets, options, resolution and send_file
 // (src/nvm/socket_provider.cpp).

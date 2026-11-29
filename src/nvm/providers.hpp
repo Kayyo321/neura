@@ -302,6 +302,8 @@ private:
 //   neura.net.listen(string host, int32 port) -> int64 listener
 //   neura.net.local_port(int64 socket) -> int32 port
 //   neura.net.accept(int64 listener) -> int64 socket  (overlapping; version 2 cancellable)
+//   neura.net.accept(int64 listener) -> [int64 socket, string address, int32 port]
+//                                                     (version 3: overlapping, cancellable, with the peer)
 //   neura.net.read(int64 socket, int32 max, int64 timeout_nanos) -> uint8[list]
 //                                                     (overlapping; version 2 cancellable)
 //   neura.net.write(int64 socket, uint8[list] bytes) -> int32 count
