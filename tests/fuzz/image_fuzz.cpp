@@ -6,6 +6,13 @@
 //   neura_image_fuzz replay <file-or-directory>...
 //       Runs every .nvr once in this process, twice per tier, and fails on an
 //       internal error or a difference. The CTest entry image-fuzz-corpus.
+//   neura_image_fuzz clamps [--seed N] [--iterations N] <file-or-directory>...
+//       Mutates the seeds with the append-run focus, in this process, and
+//       checks that each loaded mutant ends the same at tier 1 with managed
+//       list runs batched and taken element by element (a block observer),
+//       under its limits and under step and heap limits swept through the run.
+//       Fails on a difference or when no mutant batched a run. The CTest entry
+//       image-fuzz-append-runs.
 //   neura_image_fuzz run --seeds <directory> --out <directory> [--seed N]
 //                        [--iterations N] [--hours H] [--focus NAME]
 //       Mutates the seeds, each input in a child process with a time limit.
@@ -690,12 +697,10 @@ Bytes read_file(const fs::path& path) {
     return bytes;
 }
 
-#ifndef _WIN32
 void write_file(const fs::path& path, const Bytes& bytes) {
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
 }
-#endif
 
 std::vector<fs::path> images_in(const std::vector<std::string>& places) {
     std::vector<fs::path> files;
@@ -730,6 +735,182 @@ int replay(const std::vector<std::string>& places) {
     }
     std::cout << files.size() << " images replayed, " << failures << " findings\n";
     return failures == 0 ? 0 : 1;
+}
+
+// --- Managed list runs ---------------------------------------------------------------------
+
+// A tier 1 run with stub services, its managed-list-run steps, and its peak
+// heap cells. `element_wise` sets a block observer, under which every
+// append-run takes the element-wise path (docs/runtime/NVM.md).
+struct ListRunOutcome {
+    Outcome outcome;
+    std::uint64_t batched = 0;
+    std::uint64_t peak_heap_cells = 0;
+
+    bool same_as(const ListRunOutcome& other) const {
+        return outcome.same_as(other.outcome) && outcome.detail == other.outcome.detail &&
+               peak_heap_cells == other.peak_heap_cells;
+    }
+    std::string describe() const {
+        return outcome.describe() + ", peak heap cells " + std::to_string(peak_heap_cells) + ", batched steps " +
+               std::to_string(batched);
+    }
+};
+
+ListRunOutcome run_list_runs(const nvr::Image& image, nvm::RunLimits limits, bool element_wise) {
+    std::vector<std::unique_ptr<Refusing>> services;
+    nvm::Bindings bindings;
+    for (const auto& import : image.imports) {
+        nvm::HostSignature signature;
+        signature.name = import.name;
+        signature.version = import.interface_version;
+        const bool void_result = import.success_type < image.types.size() &&
+                                 image.types[import.success_type].kind == nvr::TypeKind::Void &&
+                                 import.name.rfind("neura.process.", 0) != 0;
+        services.push_back(std::make_unique<Refusing>(std::move(signature), void_result));
+        bindings.services.push_back(services.back().get());
+    }
+    nvm::TierCache cache(image, {});
+    limits.tier = 1;
+    limits.tier_cache = &cache;
+    if (element_wise) limits.block_observer = [](std::uint32_t, std::uint32_t) {};
+    ListRunOutcome result;
+    const std::array<std::string, 2> arguments{"a", "7"};
+    try {
+        const auto run = nvm::run(image, bindings, arguments, limits);
+        result.outcome.steps = run.steps;
+        result.peak_heap_cells = run.peak_heap_cells;
+        if (run.completed) {
+            result.outcome.kind = Outcome::Kind::Completed;
+            result.outcome.status = run.status;
+        } else {
+            result.outcome.kind = Outcome::Kind::Trapped;
+            result.outcome.trap = run.trap.kind;
+            result.outcome.status = nvm::exit_status(run.trap);
+            result.outcome.detail = run.trap.detail;
+        }
+    } catch (const std::exception& error) {
+        result.outcome.kind = Outcome::Kind::Internal;
+        result.outcome.detail = error.what();
+    }
+    result.batched = cache.statistics().steps.list_run;
+    return result;
+}
+
+// Up to 200 values from 1 to `last`: all of them, or the first and last 50
+// and 100 spread between.
+std::vector<std::uint64_t> sweep_points(std::uint64_t last) {
+    std::vector<std::uint64_t> values;
+    if (last <= 200) {
+        for (std::uint64_t v = 1; v <= last; ++v) values.push_back(v);
+        return values;
+    }
+    for (std::uint64_t v = 1; v <= 50; ++v) values.push_back(v);
+    for (std::uint64_t i = 1; i <= 100; ++i) values.push_back(50 + (last - 100) * i / 101);
+    for (std::uint64_t v = last - 49; v <= last; ++v) values.push_back(v);
+    return values;
+}
+
+// The append-run exits of an image with where they are: a mutant whose list
+// shows the same as its seed's has the seed's runs, operands and result slots.
+std::vector<std::tuple<std::size_t, std::size_t, std::size_t, nvr::Exit>> list_runs(const nvr::Image& image) {
+    std::vector<std::tuple<std::size_t, std::size_t, std::size_t, nvr::Exit>> runs;
+    for (std::size_t f = 0; f < image.functions.size(); ++f) {
+        const auto& blocks = image.functions[f].blocks;
+        for (std::size_t b = 0; b < blocks.size(); ++b) {
+            for (std::size_t e = 0; e < blocks[b].exits.size(); ++e) {
+                const auto& exit = blocks[b].exits[e];
+                if (exit.kind == nvr::ExitKind::State && exit.operation == nvr::StateOp::AppendRun) runs.emplace_back(f, b, e, exit);
+            }
+        }
+    }
+    return runs;
+}
+
+int clamps(const std::vector<std::string>& places, std::uint64_t seed, std::uint64_t iterations) {
+    std::vector<Bytes> seeds;
+    for (const auto& path : images_in(places)) seeds.push_back(read_file(path));
+    if (seeds.empty()) {
+        std::cerr << "neura_image_fuzz: no seeds\n";
+        return 2;
+    }
+    Mutator mutator(seed, Focus::AppendRun);
+    mutator.find_focus_seeds(seeds);
+    std::uint64_t rejected = 0;
+    std::uint64_t compared = 0;
+    std::uint64_t batched_inputs = 0;
+    std::uint64_t landed = 0;
+    std::uint64_t differences = 0;
+    std::uint64_t changed = 0;
+    std::uint64_t changed_differences = 0;
+    // The seeds themselves first, then the mutants.
+    for (std::uint64_t i = 0; i < seeds.size() + iterations; ++i) {
+        const auto input = i < seeds.size() ? seeds[i] : mutator.mutate(seeds);
+        nvr::Image image;
+        try {
+            image = nvr::load(input);
+        } catch (const std::exception&) {
+            ++rejected;
+            continue;
+        }
+        // A mutant whose append-run exits are its seed's: the converter's
+        // loops around them are intact or were edited elsewhere, so the batch
+        // must stop where the loop stops. A mutant that changed an exit's
+        // operands (its end, say) describes a run the loop does not make, and
+        // the two paths then differ by design (MemorySafety031.md, gap 33):
+        // only a crash, an internal error, or a batch under the observer counts.
+        bool same_runs = true;
+        if (i >= seeds.size()) {
+            try {
+                same_runs = list_runs(image) == list_runs(nvr::load(seeds[mutator.last_seed]));
+            } catch (const std::exception&) {
+                same_runs = false;
+            }
+        }
+        if (!same_runs) ++changed;
+        const auto label = i < seeds.size() ? "seed " + std::to_string(i) : "mutant " + std::to_string(i - seeds.size());
+        bool batched_here = false;
+        bool reported = false;
+        const auto compare = [&](const nvm::RunLimits& limits, const std::string& where) {
+            const auto batched = run_list_runs(image, limits, false);
+            const auto single = run_list_runs(image, limits, true);
+            ++compared;
+            if (batched.batched != 0) batched_here = true;
+            const bool internal = batched.outcome.kind == Outcome::Kind::Internal || single.outcome.kind == Outcome::Kind::Internal;
+            if (!batched.same_as(single) && !same_runs) ++changed_differences;
+            if (single.batched != 0 || internal || (same_runs && !batched.same_as(single))) {
+                ++differences;
+                std::cout << label << " (seed " << seed << ")" << where << ": batched " << batched.describe()
+                          << "; element-wise " << single.describe() << "\n";
+                // The mutant, for a reproduction with `clamps` on it alone.
+                if (i >= seeds.size() && !reported) {
+                    write_file("clamps-" + std::to_string(seed) + "-" + std::to_string(i) + ".nvr", input);
+                    reported = true;
+                }
+            }
+            return batched;
+        };
+        const auto whole = compare(small_limits(), "");
+        for (const bool steps : {true, false}) {
+            const auto total = steps ? whole.outcome.steps : whole.peak_heap_cells;
+            for (const auto value : sweep_points(total + 2)) {
+                auto limits = small_limits();
+                (steps ? limits.max_steps : limits.max_heap_cells) = value;
+                const auto where = (steps ? " --max-steps " : " --max-heap-cells ") + std::to_string(value);
+                const auto batched = compare(limits, where);
+                const auto kind = steps ? nvm::TrapKind::StepLimit : nvm::TrapKind::HeapLimit;
+                if (batched.batched != 0 && batched.outcome.kind == Outcome::Kind::Trapped && batched.outcome.trap == kind) {
+                    ++landed;
+                }
+            }
+        }
+        if (batched_here) ++batched_inputs;
+    }
+    std::cout << "clamps: " << seeds.size() << " seeds, " << iterations << " mutants, " << rejected << " rejected, "
+              << batched_inputs << " inputs batched a run, " << compared << " comparisons, " << landed
+              << " limit traps after a batch, " << differences << " findings; " << changed
+              << " mutants changed an append-run exit, " << changed_differences << " of their comparisons differ\n";
+    return differences == 0 && batched_inputs > seeds.size() && landed != 0 ? 0 : 1;
 }
 
 #ifndef _WIN32
@@ -851,7 +1032,8 @@ int campaign(const fs::path& seeds_dir, const fs::path& out, std::uint64_t seed,
 int usage() {
     std::cerr << "usage: neura_image_fuzz replay <file-or-directory>...\n"
                  "       neura_image_fuzz run --seeds DIR --out DIR [--seed N] [--iterations N] [--hours H]"
-                 " [--focus none|append-run|results|kernels|hooks]\n";
+                 " [--focus none|append-run|results|kernels|hooks]\n"
+                 "       neura_image_fuzz clamps [--seed N] [--iterations N] <file-or-directory>...\n";
     return 2;
 }
 
@@ -865,6 +1047,21 @@ int main(int argc, char** argv) {
         std::vector<std::string> places;
         for (int i = 2; i < argc; ++i) places.emplace_back(argv[i]);
         return replay(places);
+    }
+    if (command == "clamps") {
+        std::uint64_t seed = 1;
+        std::uint64_t iterations = 200;
+        std::vector<std::string> places;
+        for (int i = 2; i < argc; ++i) {
+            const std::string option = argv[i];
+            if ((option == "--seed" || option == "--iterations") && i + 1 < argc) {
+                (option == "--seed" ? seed : iterations) = std::stoull(argv[++i]);
+            } else {
+                places.push_back(option);
+            }
+        }
+        if (places.empty()) return usage();
+        return clamps(places, seed, iterations);
     }
     if (command != "run") return usage();
 #ifdef _WIN32

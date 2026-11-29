@@ -19,7 +19,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Added
 
-- `neura_image_fuzz` (`tests/fuzz/`) mutates NVR images, structurally and byte by byte, and checks that the loader rejects or the runtime runs each one the same way at tier 0 and tier 2, under small limits and with every host service stubbed. The CTest entry `image-fuzz-corpus` replays its corpus of 37 mutated images; campaigns run by hand in a sanitized build.
+- `neura_image_fuzz` (`tests/fuzz/`) mutates NVR images, structurally and byte by byte, and checks that the loader rejects or the runtime runs each one the same way at tier 0 and tier 2, under small limits and with every host service stubbed. The CTest entry `image-fuzz-corpus` replays its corpus of 37 mutated images; campaigns run by hand in a sanitized build. `image-fuzz-append-runs` runs `neura_image_fuzz clamps`, which checks on mutants of the append-run seeds that a batched managed list run ends where the element-wise loop ends, under swept step and heap limits.
 - `Std.Core.Pointer` adds managed `Pointer<T>`, `ConstPointer<T>`, and checked `ListPointer<T>` views. Storage and views remain live through their holders. [Pointer contract](docs/lang/Neura0.3.1.md#stdcorepointer)
 - The `nil-access` and `nil-argument` warnings report dereferences and transfers that may encounter a nil reference. A guard can prove a binding non-nil, and function result summaries survive separate compilation. [Nil warnings](docs/lang/CoreLanguage.md#nil-access-and-nil-argument-warnings)
 - Numeric literals accept apostrophe digit separators and fixed-width integer and floating-point suffixes.
@@ -41,6 +41,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Changed
 
+- Running out of host memory ends every Neura tool, and every native executable, with `neura: fatal: out of host memory` on standard error and exit status 71, instead of an internal error, an `invalid task operation` trap in a parallel item, or undefined behaviour. It is not a trap: the heap limit (`--max-heap-cells`) remains the deterministic bound. [Host memory](docs/runtime/NVM.md#determinism-limits-and-observability)
 - Tier 3 ties each heap access to its own checks. A widening element store names its index check, and the heap's store checks the handle, the kind and the index again before it writes. The range pass removes an index check only when every access that names it is the access the check is about. Under `NEURA_TIER3_VERIFY=1`, rule V10 now checks that an element access's check compares its own index with the length of the entry it accesses, and the new rule V12 checks that every fixed-offset read or write of an entry is dominated by a kind check that admits only entries with those words.
 - `Std.Text.Strings.join` accepts parts and separators up to the maximum text length and reports when the accumulated byte count exceeds that limit.
 - In a `let` or `const` initializer, bare `law()` starts a law declaration and requires a claim. Parenthesize the callee as `(law)()` to call a zero-argument function named `law`.

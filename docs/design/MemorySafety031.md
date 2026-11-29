@@ -166,14 +166,26 @@ Tiers 0, 1 and 2 do every heap access through the reference `state()` (`machine.
 | Read and write a field (`machine.cpp:4169-4185`, R) | No run-time index check. The bound is static: `immediate < field_types(0).size()`, and a write fits (`loader.cpp:1469-1486`, R). The receiver passes `typed_entry` or `compatible` (R), and derived layouts keep the parent's fields as a prefix (S). An uninitialized field traps `UninitializedField` (R) | `backend-format` field-range rejections (S); `trap uninitialized-field` (O) | yes |
 | Text slice (`machine.cpp:4414`, S) | `start > end` or `end > size` traps `IndexOutOfBounds`; a UTF-8 boundary check traps `InvalidText` (S) | `trap text-slice-boundary` (O); `stdlib-strings` `traps/slice-*` (S) | yes |
 | Append (`machine.cpp:4014`, S) | `count == capacity` grows the list (`heap.hpp:332-341`, S). The appended handle is an explicit root across a collection (`machine.cpp:4031-4040`, S) | `backend-heap` `lists_grow_shrink_and_count_versions` (S) | cap |
-| Bulk append run (`machine.cpp:4043-4103`, S) | The count is clamped by steps, heap room, storage room and `source_length - start` (`4072-4087`, S) | **none found** (gap 13) | cap |
+| Bulk append run (`machine.cpp:4043-4103`, S) | The count is clamped by steps, heap room, storage room and `source_length - start` (`4072-4087`, S) | `backend-vm` `append_runs_stop_where_the_element_wise_loop_stops` and `image-fuzz-append-runs` (`neura_image_fuzz clamps` on mutants of the append-run seeds), each against the element-wise path under swept step and heap limits; removing the step or the heap clamp fails both (S). The storage clamp cannot bind first on a 64-bit host (gap 13). An exit whose operands disagree with its loop is gap 33 | cap |
 | `ListPointer` (`stdlib/std/core/pointer.nra:73-155`, same @2d54fe4b, S) | Ordinary Neura code. Every element access is `values[position]`, so `checked_index` applies whatever the view's own checks say. `check_live` compares the list's `version` and reports `IndexOutOfBounds` "stale ListPointer view" (`machine.cpp:3849`, S). Memory safety does not depend on the version check | `pointer-qualification` `test_bounds_and_nil`, `test_retained_fixed_array_and_live_list`; `backend-heap` `stale_list_pointer_recovers_bounds_trap_class` (S) | cap |
 | Storage-handle retain (`machine.cpp:4158-4167`, S) | `typed_entry`; rejects a region-owned cell (`InvalidRegion`) and a scheduler object (`InvalidTaskOperation`); checks `HandleLimit`; adds no cells (S) | `backend-heap` `retained_cell_storage_has_independent_reachability`, `retained_cell_storage_executes_in_every_tier_and_round_trips`, `retained_cell_storage_rejects_region_entries` and `collecting_an_unreachable_storage_alias_preserves_the_cell`; @2d54fe4b also `retaining_consumes_handles_independently_of_collection` and `a_storage_group_of_three_keeps_one_mark_per_handle`. **No test for the scheduler-object rejection** (gap 10) | yes |
 | `FreeObject` on a storage handle (`machine.cpp:4295-4298`, S) | `InvalidHandle` "retained cell storage is released by collection" | **none found** (gap 10) | yes |
 | Size arithmetic (Collections.md:93) | `add_elements`, `allocation_bytes` and `grow_capacity` throw past `PTRDIFF_MAX` (`src/nvm/addressable.hpp:12-29`, S). Lengths beyond `Heap::max_elements` trap `HeapLimit` (`machine.cpp:4269,4331,4343`, S). Concatenated text beyond `int32` traps `InvalidText` (`machine.cpp:4204-4210`, S) | **none found** for any of the three (gap 13) | yes |
 | Semantic heap limit | `ensure_heap_cells` traps `HeapLimit` and keeps `next_collection_ <= max_heap_cells` (`machine.cpp:1765-1784`, S). The paths that add cells without it each do their own arithmetic: the bulk append and Tier 3's inline allocation. A retain adds no cell (S) | `trap range-heap-limit` (O); `backend-vm` `resource_limits_trap` (S) | yes |
 
-**Allocation failure.** Natively, `std::bad_alloc` and `std::bad_array_new_length` are not turned into traps. Only the wasm runtime converts them (`machine.cpp:556,589`, S). Otherwise the exception reaches the command's `catch (std::exception)` (`src/cli/driver_core.cpp:33,43`, S, I) and the process stops. That is a fail-stop and accesses no memory, but it is not the deterministic trap a reader of Collections.md:93 would expect (gap 13).
+**Allocation failure.** RULINGS-01 answer 4 made host memory exhaustion one defined fatal outcome, not a trap. Item 5 implemented it (NVM.md, "Determinism, limits, and observability", **Host memory**).
+
+- **The handler.** `platform::end_process_when_host_memory_runs_out` (`src/platform/host_memory.cpp`, S) installs a new handler. It is called from `tool::start` (`src/cli/tool.cpp`, so every tool) and from `runner::run` (so a native executable's launcher, a request worker and the service worker). A failed `operator new`, and so a failed growth of any standard container, then writes `neura: fatal: out of host memory` with one `write(2)` and calls `_Exit(71)`. It allocates nothing and takes no lock, so it is safe on any thread and under native frames. No `catch` can swallow the failure, because nothing is thrown.
+- **Exceptions that are thrown without an allocation.** `std::bad_array_new_length` from `addressable.hpp` and `std::length_error` past a container's `max_size` are thrown, not allocated. They end the same way:
+  - in a parallel item, which used to turn any exception into an `InvalidTaskOperation` trap (`run_item`, `machine.cpp`, S);
+  - at the tool's top level (`core_options_main` and `core_protocol_main`, `src/cli/driver_core.cpp`, S).
+  - The launcher and `neura-server-host` mains are patches for lanes win and net (`win-launcher-host-memory.patch`, `net-server-host-host-memory.patch`).
+- **Exceptions to the rule, documented.**
+  - The wasm runtime converts a failed growth to a `HeapLimit` trap (`machine.cpp:556,589`, S).
+  - Under AddressSanitizer the sanitizer's allocator reports and exits by itself.
+  - Native buffers a host service allocates on the program's request report the failure as that request's error: `neura.ffi.alloc`, locked secret memory and zero-copy staging.
+  - The JIT's code mapping and the io_uring rings fall back.
+- **The audit of C allocation results.** Every `malloc`-family and `mmap` result in `src/` is checked except one. The service worker's `putenv(strdup(...))` (`src/service/worker.cpp`) passed a null to `putenv`; it now ends as above. `src/kernels` allocates nothing with `malloc` or `realloc`. SQLite, OpenSSL and Vulkan are outside the audit.
 
 ### 2.3 Slots, frames, constants and globals
 
@@ -496,7 +508,13 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
       An allocation failure stops the process instead of trapping (section 2.2).
     - *Owner:* mine.
     - *Fix:* backend tests with small `RunLimits`, and the existing `AllocationFault` hook (`tests/backend/allocation_fault.cpp`) on heap growth. Whether `bad_alloc` should become a trap is the lead's call, since it touches the trap contract.
-    - *Status:* **closed for the checks**, open for allocation failure (RULINGS-01 answer 4, phase 2 item 5).
+    - *Status:* **closed** (item 5 closed allocation failure and the bulk-append clamps).
+      - **Allocation failure** is one fatal outcome, status 71 and one line (section 2.2).
+        - `backend-vm` `a_failed_host_allocation_ends_the_process_with_one_diagnostic`: in a child process with the handler installed, the Nth allocation of a run fails through the `AllocationFault` hook, for every N up to 40 and 40 more spread to the end, at tier 0 and at the default tiers. The hook now calls the new handler as a conforming `operator new` does. Each child exits 71 with exactly the line.
+        - `a_request_past_host_memory_ends_the_process`: a real failure, a list of 2^46 eight-byte elements (`tests/backend/host-memory.nvra`) under a heap limit that admits it; skipped under AddressSanitizer.
+        - `backend-cli` runs the same image through `neura run`. A sanitized build's own report is accepted there.
+        - The POSIX cases are unverified on Windows, where they are compiled out.
+      - **The bulk-append clamps** are pinned by `append_runs_stop_where_the_element_wise_loop_stops` and `image-fuzz-append-runs` (section 2.2 table). The storage clamp is untested: `Heap::max_elements` cannot bind before the heap limit on a 64-bit host.
       - `backend-heap` `size_arithmetic_refuses_what_would_wrap` pins `allocation_bytes`, `add_elements` and `grow_capacity`. The element limit is the C++ library's vector limit, which can exceed what eight-byte elements address; such a size is refused by `allocation_bytes`, a fail-stop.
       - The runtime-check corpus pins the `max_elements` traps (`repeat-past-the-element-limit`, `repeat-the-largest-count`, `repeat-aggregates-past-the-word-limit`), the `int32` text limit (`concat-past-the-text-limit`) and a one-word removal past the end (`remove-past-the-end`).
       - The bulk append clamps have no test of their own. The `append-run` campaign of section 5.3 ran 35,081 mutated images under ASan and UBSan, swapping their bounds, lists, sources and kinds, with no finding.
@@ -620,12 +638,19 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* `TaskAnalysis::transferable_in` and `class_transferable` (`task_analysis.cpp:279-363` at the lane base, Pointer lane's file). The probe is `c01-class-cycle.nra` in lane lang's build tree.
     - *Owner:* the Pointer lane, applying lane lang's patch. This lane cites the commit when it lands.
 
+33. **A batched list run trusts its loop.**
+    - *Kind:* determinism, not memory safety.
+    - *Location:* `append_run` (`machine.cpp`, S); NVR.md, state operation 36.
+    - *What happens.* The loader checks an `append-run` exit's types, not that its index and end are the loop's own. An image whose exit names another end (`neura_image_fuzz clamps` found 75 such mutants in 300) batches appends the loop never makes. The run then differs between the batched path and the element-wise path. The element-wise path is taken under a block observer (the debugger, coverage), a scheduler, a fleet or a region.
+    - *Why it is safe.* Every batched element goes through the heap's checked appends, and the source range is clamped to its length. Under ASan and UBSan (macOS arm64) the 300 mutants of `clamps --seed 1` ran with no report; Tier 3 native code was not reached.
+    - *Owner:* the lead, since it is a choice of NVR semantics. Either the loader proves the exit's operands are the loop's (as the converter emits them), or the element-wise path also runs to the exit's end, so that the operation means one thing whatever the path.
+
 **Questions for the lead.**
 
 - **Q1:** which definition of "safe" (gap 12, section 1.2)?
 - **Q2:** may the image-level "authorized" of section 1.3 stand for 0.3.1 (gap 9)?
 - **Q3:** should a subset of the Tier 3 checks run always (gap 1)?
-- **Q4:** should `bad_alloc` become a trap (gap 13)?
+- **Q4:** should `bad_alloc` become a trap (gap 13)? Answered by RULINGS-01 answer 4: no, a defined fatal outcome (status 71).
 
 ## 5. What exists today
 
@@ -689,6 +714,8 @@ That is the case for the phase 2 fuzzer.
   - Tier 3 machine code, which exists only on Linux x86-64.
   - The real host providers, because every service is a stub. Lane net-a's QUIC session-ticket bytes, which reach OpenSSL's `d2i_SSL_SESSION`, would need a provider-level target.
   - `.nir` files and traces.
+
+**Managed list runs.** `neura_image_fuzz clamps` (CTest `image-fuzz-append-runs`) mutates the two append-run seeds with the `append-run` focus. It compares each mutant's tier 1 run with batched list runs against the element-wise run under a block observer, at its limits and under swept step and heap limits. A seed, or a mutant that kept its seed's `append-run` exits, must match. A mutant that changed an exit is gap 33. In 300 mutants, 105 inputs batched a run, 25,662 sweep points ended in a step or heap limit trap after a batch, and nothing kept-exit differed.
 
 **The corpus.** `tests/fuzz/corpus` holds 37 images (25,678 bytes), each the first input of a distinct run outcome mutated from a seed of at most 8 KiB. Its manifest lists each file's campaign, input and expected outcome. The CTest entry `image-fuzz-corpus` replays the corpus in a fraction of a second and fails if an image no longer loads, if the runtime reports an internal error, or if two runs differ. Its sanitizer coverage comes from the Tier 2 shards.
 

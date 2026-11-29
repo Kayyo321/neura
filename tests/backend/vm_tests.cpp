@@ -2,15 +2,25 @@
 // imports and their continuations, resource limits, and determinism.
 
 #include "fixtures.hpp"
+#include "allocation_fault.hpp"
 #include "decompiler/assembly.hpp"
 #include "nvm/tier1.hpp"
 #include "nvm/trace.hpp"
+#include "platform/host_memory.hpp"
 
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <utility>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace neura::testing {
 namespace {
@@ -940,6 +950,197 @@ NEURA_TEST(vm, hand_built_images_are_refused_where_the_loader_or_the_runtime_che
     }
     check(traps >= 15 && rejections >= 15, "the corpus has its run-time and load-time cases");
 }
+
+// Managed list runs (docs/runtime/NVM.md; docs/design/MemorySafety031.md,
+// gap 13): a batch is clamped by the remaining steps, the heap room below the
+// collection threshold and the storage limit, and must stop where the
+// element-wise loop stops. A block observer makes every append-run take the
+// element-wise path, so the run of tests/fuzz/seeds/append-run-clamps.nra is
+// compared with the same run under one, at tier 1, with a step limit and then
+// a heap limit at every value up to the run's total (sampled past 1,500
+// values): outcome, detail, steps, peak heap cells and output must be equal,
+// and each limit must land after a batch at least once. image-fuzz-append-runs
+// does the same for mutants of the fuzzer's append-run seeds. The storage
+// clamp (Heap::max_elements) cannot bind before the heap limit on a 64-bit
+// host and is not tested.
+NEURA_TEST(vm, append_runs_stop_where_the_element_wise_loop_stops) {
+    const auto image =
+        build_program({backend_dir(environment).parent_path() / "fuzz" / "seeds" / "append-run-clamps.nra"});
+    struct Outcome {
+        Captured run;
+        std::uint64_t batched = 0;
+    };
+    const auto run = [&](nvm::RunLimits limits, bool element_wise) {
+        nvm::TierCache cache(image, {});
+        limits.tier = 1;
+        limits.tier_cache = &cache;
+        if (element_wise) limits.block_observer = [](std::uint32_t, std::uint32_t) {};
+        Outcome outcome{run_captured(image, limits), 0};
+        outcome.batched = cache.statistics().steps.list_run;
+        return outcome;
+    };
+    const auto compare = [&](const nvm::RunLimits& limits, const std::string& where) {
+        const auto batched = run(limits, false);
+        const auto single = run(limits, true);
+        check(single.batched == 0, where + ": a block observer takes the element-wise path");
+        const auto& a = batched.run.result;
+        const auto& b = single.run.result;
+        const bool same = a.completed == b.completed && a.status == b.status && a.trap.kind == b.trap.kind &&
+                          a.trap.detail == b.trap.detail && a.steps == b.steps &&
+                          a.peak_heap_cells == b.peak_heap_cells && batched.run.output == single.run.output;
+        check(same, where + ": batched " + describe_trap(a, image) + ", " + std::to_string(a.steps) + " steps, peak " +
+                        std::to_string(a.peak_heap_cells) + "; element-wise " + describe_trap(b, image) + ", " +
+                        std::to_string(b.steps) + " steps, peak " + std::to_string(b.peak_heap_cells));
+        return batched;
+    };
+    const auto points = [](std::uint64_t last) {
+        std::vector<std::uint64_t> values;
+        if (last <= 1500) {
+            for (std::uint64_t v = 1; v <= last; ++v) values.push_back(v);
+            return values;
+        }
+        for (std::uint64_t v = 1; v <= 500; ++v) values.push_back(v);
+        for (std::uint64_t i = 1; i < 500; ++i) values.push_back(500 + (last - 1000) * i / 500);
+        for (std::uint64_t v = last - 499; v <= last; ++v) values.push_back(v);
+        return values;
+    };
+    const auto whole = compare({}, "no limit");
+    check(whole.run.result.completed && whole.batched != 0, "the program completes with batched runs");
+    for (const bool steps : {true, false}) {
+        const auto total = steps ? whole.run.result.steps : whole.run.result.peak_heap_cells;
+        std::size_t landed = 0;
+        for (const auto value : points(total + 2)) {
+            nvm::RunLimits limits;
+            (steps ? limits.max_steps : limits.max_heap_cells) = value;
+            const auto batched = compare(limits, (steps ? "--max-steps " : "--max-heap-cells ") + std::to_string(value));
+            const auto kind = steps ? TrapKind::StepLimit : TrapKind::HeapLimit;
+            if (!batched.run.result.completed && batched.run.result.trap.kind == kind && batched.batched != 0) ++landed;
+        }
+        check(landed != 0, std::string(steps ? "a step" : "a heap") + " limit lands after a batch");
+    }
+}
+
+#ifndef _WIN32
+// How a child process ended, and what it wrote to standard error.
+struct Ended {
+    bool exited = false;
+    int status = -1;
+    std::string error;
+};
+
+// Runs `body` in a child process with its standard error on a pipe. A body
+// that returns ends the child with status 0, and one that throws with 2.
+template <class Body>
+Ended in_child(Body body) {
+    int fds[2];
+    check(::pipe(fds) == 0, "a pipe for the child's standard error");
+    std::fflush(nullptr);
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::dup2(fds[1], 2);
+        ::close(fds[0]);
+        ::close(fds[1]);
+        try {
+            body();
+        } catch (...) {
+            std::_Exit(2);
+        }
+        std::_Exit(0);
+    }
+    ::close(fds[1]);
+    Ended ended;
+    char buffer[4096];
+    for (;;) {
+        const auto count = ::read(fds[0], buffer, sizeof buffer);
+        if (count > 0) ended.error.append(buffer, static_cast<std::size_t>(count));
+        else if (count < 0 && errno == EINTR) continue;
+        else break;
+    }
+    ::close(fds[0]);
+    int status = 0;
+    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    ended.exited = WIFEXITED(status);
+    ended.status = ended.exited ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+    return ended;
+}
+
+// Host memory (docs/runtime/NVM.md; docs/design/MemorySafety031.md, gap 13).
+// A child installs the handler every Neura tool installs and runs a program
+// whose Nth allocation fails, for N over the whole run (every N up to 40,
+// then 40 spread to the last), at tier 0 and at the default tiers: each child
+// ends with status 71 and exactly the one-line diagnostic on standard error,
+// never a trap, an exception or a completed run.
+NEURA_TEST(vm, a_failed_host_allocation_ends_the_process_with_one_diagnostic) {
+    const auto image = build_program({program_path(environment, "collections")});
+    const std::string diagnostic(platform::host_memory_diagnostic);
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{3}}) {
+        nvm::RunLimits limits;
+        limits.tier = tier;
+        // The second count, after anything a first run caches for the
+        // process, is what a child forked from here allocates.
+        std::size_t total = 0;
+        for (int i = 0; i < 2; ++i) {
+            AllocationFault count;
+            const auto run = run_captured(image, limits);
+            check(run.result.completed, "collections completes");
+            total = count.allocations();
+        }
+        check(total > 100, "the run allocates");
+        std::vector<std::size_t> nths;
+        for (std::size_t n = 1; n <= 40; ++n) nths.push_back(n);
+        for (std::size_t i = 1; i <= 40; ++i) nths.push_back(40 + (total - 40) * i / 40);
+        for (const auto nth : nths) {
+            const auto ended = in_child([&] {
+                platform::end_process_when_host_memory_runs_out();
+                AllocationFault fault(nth);
+                run_captured(image, limits);
+                std::_Exit(fault.fired() ? 3 : 4);
+            });
+            const auto where = "tier " + std::to_string(tier) + ", allocation " + std::to_string(nth) + " of " +
+                               std::to_string(total);
+            check(ended.exited && ended.status == platform::host_memory_exit_status,
+                  where + ": exit status " + std::to_string(ended.status) + "\n" + ended.error);
+            check_equal(ended.error, diagnostic, where + ": standard error");
+        }
+    }
+}
+
+// A real failure: tests/backend/host-memory.nvra asks for a list of 2^46
+// eight-byte elements, past the address space of every supported host, under
+// a heap limit that admits it. Under AddressSanitizer the sanitizer's
+// allocator reports the request and ends the process itself (no new handler
+// runs), so the case is skipped there; backend-cli runs it through neura.
+NEURA_TEST(vm, a_request_past_host_memory_ends_the_process) {
+#if defined(__SANITIZE_ADDRESS__)
+    return;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    return;
+#endif
+#endif
+    std::ifstream file(backend_dir(environment) / "host-memory.nvra");
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const auto image = nvr::load(nvr::encode(decompiler::assemble(text)));
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{3}}) {
+        nvm::RunLimits limits;
+        limits.tier = tier;
+        limits.max_heap_cells = std::uint64_t{1} << 62;
+        const auto ended = in_child([&] {
+            platform::end_process_when_host_memory_runs_out();
+            run_captured(image, limits);
+        });
+        const auto where = "tier " + std::to_string(tier);
+        check(ended.exited && ended.status == platform::host_memory_exit_status,
+              where + ": exit status " + std::to_string(ended.status) + "\n" + ended.error);
+        // The C library may write its own lines first (macOS: malloc's
+        // "can't allocate region"); the process's own line is the last.
+        const std::string diagnostic(platform::host_memory_diagnostic);
+        check(ended.error.size() >= diagnostic.size() &&
+                  ended.error.compare(ended.error.size() - diagnostic.size(), diagnostic.size(), diagnostic) == 0,
+              where + ": standard error ends with the diagnostic\n" + ended.error);
+    }
+}
+#endif
 
 } // namespace
 } // namespace neura::testing

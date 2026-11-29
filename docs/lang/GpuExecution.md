@@ -525,6 +525,8 @@ Running out of host memory outside the Vulkan layer is contained in the same way
 
 The reference evaluator computes every declined job, so none of these changes a result.
 
+In a Neura tool these cases see only the size refusals (`std::bad_array_new_length`, `std::length_error`). A failed `operator new` runs the new handler that every tool installs, and the handler ends the process with status 71 before any of these catches is reached ([NVM](../runtime/NVM.md#determinism-limits-and-observability), "Host memory"). The tests inject `std::bad_alloc` with no handler installed, so they still cover the containment, which an embedder that installs no handler gets.
+
 ## 10. Batched running
 
 ### 10.1 Purpose

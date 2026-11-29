@@ -22,6 +22,9 @@
 #include "nvr/names.hpp"
 
 #include "kernel_binding.hpp"
+#ifndef NEURA_WASM_RUNTIME
+#include "platform/host_memory.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -2736,6 +2739,14 @@ private:
         } catch (const Fault& failure) {
             item.trapped = true;
             item.trap = failure.trap;
+#ifndef NEURA_WASM_RUNTIME
+        } catch (const std::bad_alloc&) {
+            // Not an item's trap: the process ends (docs/runtime/NVM.md,
+            // "Host memory").
+            platform::exit_out_of_host_memory();
+        } catch (const std::length_error&) {
+            platform::exit_out_of_host_memory();
+#endif
         } catch (const std::exception& error) {
             refuse(std::string("a parallel item could not run: ") + error.what());
         }

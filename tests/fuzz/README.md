@@ -76,6 +76,16 @@ A campaign writes these to its `--out` directory:
 
 Each input runs in a child process. Everything is a function of `--seed` and the iteration number. Only the campaign's total hours are printed, never the product's speed.
 
+## Managed list runs
+
+`neura_image_fuzz clamps [--seed N] [--iterations N] <seeds>...` checks the clamps of a batched managed list run (docs/runtime/NVM.md, "Managed list runs"): a batch must stop where the element-wise loop stops, whatever limit ends the run. It mutates the seeds with the `append-run` focus, in this process, and runs the seeds and each mutant that loads at tier 1 twice: once as it is, and once with a block observer, under which every `append-run` takes the element-wise path. It compares the two runs under the fuzzer's limits, then under `--max-steps` and `--max-heap-cells` at up to 200 values from 1 to the run's total plus 2. The outcome, the trap detail, the steps and the peak heap cells must be equal.
+
+- **Strict comparisons.** A seed, or a mutant whose `append-run` exits are its seed's, must match.
+- **Changed exits.** A mutant that changed an exit's operands describes a batch the loop does not make: an end the loop does not test, for example. The two paths then differ by design (gap 33 of the safety case). For such a mutant the command checks only that the runtime raised no internal error and that the observer took the element-wise path. It reports how many comparisons differed.
+- **Failures.** It fails on a finding, when fewer mutants than seeds batched a run, or when no step or heap limit trap followed a batch.
+
+`image-fuzz-append-runs` (`append-runs.cmake`) builds `seeds/append-runs.nra` and `seeds/append-run-clamps.nra` and runs 150 mutants. Removing the step clamp or the heap clamp from `append_run` (`src/nvm/machine.cpp`) makes it fail. The storage clamp (`Heap::max_elements`) cannot bind before the heap limit on a 64-bit host and is not reached.
+
 ## The corpus
 
 `corpus/` holds minimized images, at most 2 MiB in all, that the CTest entry `image-fuzz-corpus` replays: `neura_image_fuzz replay tests/fuzz/corpus`. Each image is loaded, then run at tier 0 and twice at tier 2. The entry fails if an image no longer loads, on an internal error, or on a difference. Its sanitizer coverage comes from the Tier 2 sanitizer shards.

@@ -18,6 +18,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 PROGRAMS = [
     "tests/fuzz/seeds/append-runs.nra",
+    "tests/fuzz/seeds/append-run-clamps.nra",
     "tests/backend/tier3/heap.nra",
     "tests/backend/tier3/remove-while-indexing.nra",
     "tests/backend/hooks/references.nra",

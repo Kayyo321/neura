@@ -1925,6 +1925,14 @@ if(BUILD_TESTING AND NEURA_SDK)
     target_include_directories(neura_image_fuzz PRIVATE tests)
     neura_target_defaults(neura_image_fuzz)
     add_test(NAME image-fuzz-corpus COMMAND neura_image_fuzz replay "${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/corpus")
+    # Managed list runs batched and element by element, on mutants of the
+    # append-run seeds (tests/fuzz/README.md).
+    add_test(NAME image-fuzz-append-runs COMMAND ${CMAKE_COMMAND}
+        "-DNEURA=$<TARGET_FILE:neura>"
+        "-DFUZZ=$<TARGET_FILE:neura_image_fuzz>"
+        "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/image-fuzz-append-runs"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz/append-runs.cmake")
 
     add_executable(neura_backend_tests
         tests/backend/allocation_fault.cpp

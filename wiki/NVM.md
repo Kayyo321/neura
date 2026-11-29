@@ -545,6 +545,21 @@ NVR 1.5 adds scheduler exits, a poll bit on continue and call exits, and a `TRNS
 
 The loader applies size and count limits before allocating image structures. The runner enforces declared bounds on frame depth, live heap storage, live region cells (NVR 1.7, `--max-stack-cells`), execution steps, and, for an image with tasks, live tasks, values buffered in channels, and overlapping host requests in flight. The task quantum is a scheduling setting rather than a work limit. In a task image, each live frame of every task counts toward the heap-cell limit as one cell plus one per slot, and so do the scheduler's records: 20 cells for a task, 1 for an open scope, 16 for a channel and one more for each buffered message, 8 for a timer, 8 for a guard, and 8 plus the cells of its argument for a parallel-map item. Images without a `TRNS` table keep the previous accounting. Exhaustion traps at the operation that exceeds the configured limit. Limit checks occur before the affected allocation or state mutation. A trap stops further program execution and leaves any completed external effects visible.
 
+**Host memory.** Running out of host memory is not a limit trap. The limits above belong to a run's deterministic outcome, and the memory a host can supply depends on the machine, so its exhaustion has no place in that outcome. Every Neura tool installs a new handler when it starts (`tool::start`, and `runner::run` for a native executable's launcher). When an allocation fails, the process writes `neura: fatal: out of host memory` and a newline to standard error with one system call, then exits with status 71 at once, from whichever thread failed. This covers `operator new`, and with it the growth of every standard container.
+
+- **Size refusals.** Some sizes are refused before anything is allocated: `std::bad_array_new_length` from the heap's size arithmetic, and `std::length_error` past a container's `max_size`. These end the same way where they reach a parallel item or a tool's top level.
+- **What is skipped.** Nothing else runs after the line. Destructors and `atexit` handlers do not run, buffered standard output is not flushed, and a `--record` trace is not written. Locked secret buffers are not wiped; the system frees their pages. The run has no outcome to report.
+- **Native allocations that are checked instead.** The runtime's other native allocations check their results and do not end the process:
+  - `neura.ffi.alloc` reports the error `other`;
+  - locked secret memory (`neura.memory.lock.*`) reports `too_large`;
+  - a zero-copy socket send that cannot map its staging copy reports a socket error;
+  - a JIT code mapping that fails leaves the block to a lower tier;
+  - io_uring rings that cannot be mapped leave the driver without io_uring.
+- **Two builds behave differently.**
+  - The browser's wasm runtime reports a failed growth as a `HeapLimit` trap ("the wasm memory allocator could not grow"), since a page cannot end its process.
+  - In a build with AddressSanitizer, the sanitizer's own allocator reports the request and ends the process, and no new handler runs.
+- **Graph devices.** The GPU layer's containment of host allocation failure ([GpuExecution](GpuExecution), section 9.5) now sees only the size refusals. A failed `operator new` ends the process before the layer can catch it.
+
 Diagnostics identify the runtime fault and, when execution has begun, the function and block. Optional source maps add source locations. A trace can expose block entries, graph exits, and requests and responses. Inspection and decompilation use the executable graph and continuation tables, with source maps as supplemental information.
 
 ### The scheduler
