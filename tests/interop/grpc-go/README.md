@@ -9,7 +9,7 @@ The cases are `empty_unary`, `large_unary`, `client_streaming`, `server_streamin
 
 **It never downloads.** The Go programs build only from the module cache, with `GOPROXY=off`, `GOFLAGS=-mod=readonly` and `GOTOOLCHAIN=local`. `run.py` uses the first Go toolchain at least as new as [`go.mod`](go.mod) asks for. It looks at `--go`, then `go` on the path, then a toolchain the module cache already holds. Without one, or without the modules in the cache, it exits with 77, which CTest reports as skipped.
 
-**CI has no Go,** so the CTest entry `stdlib-net-rpc-grpc-go-interop` is always skipped there. It is local evidence. Run it with:
+**CI has no Go,** and Tier 1 fails on a skipped test, so the CTest entry `stdlib-net-rpc-grpc-go-interop` exists only when you configure with `-DNEURA_TEST_GRPC_GO=ON`. It is local evidence. Run it through CTest that way, or directly with:
 
 ```sh
 python3 tests/interop/grpc-go/run.py --neura build/neura --work build/grpc-go-interop
