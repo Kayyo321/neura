@@ -128,11 +128,12 @@ jobs:
             minimum: 174
             exclude: "^(server-sql-postgres|stdlib-crypto-(advanced|asymmetric|pqc)(-.*)?)$"
             timeout-scale: 12
-          # Windows runs the interpreter. Tests for the deferred server
-          # transports and PostgreSQL are not registered; the PE launcher's
-          # native-pe-* tests are. The crypto suites are left out here and
-          # run in the crypto-windows jobs. The historical floor is 321, the
-          # original 327 Windows tests less six.
+          # Windows runs the interpreter. Tests for PostgreSQL (a Windows
+          # limit of 0.3.1) are not registered; the PE launcher's native-pe-*
+          # tests are, and with TLS and HTTP/2 (B7) so are their tests. The
+          # crypto suites are left out here and run in the crypto-windows
+          # jobs. The historical floor is 321, the original 327 Windows
+          # tests less six.
           - triple: x86_64-windows-msvc
             runner: windows-2022
             minimum: 321
@@ -191,11 +192,29 @@ jobs:
       # lock's SHA-256 before it builds, so a restored cache cannot change
       # what is linked.
       - name: Restore the server component sources
-        if: ${{ runner.os != 'Windows' }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: server-downloads
           key: server-sources-${{ hashFiles('packaging/server-components.lock.toml') }}
+
+      # Windows (B7): OpenSSL and nghttp2 from the same lock, by the
+      # PowerShell twin of the script. Its fetch step is the only one that
+      # downloads; it checks each archive's SHA-256 and signature, and the
+      # build checks them again. A tag always builds the components; no
+      # built components are restored for Windows. PostgreSQL is a Windows
+      # limit of 0.3.1.
+      - name: Fetch and verify the server component sources (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: ./packaging/build-server-components.ps1 -Fetch -Downloads server-downloads
+
+      - name: Build the server components (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          ./packaging/build-server-components.ps1 -Downloads server-downloads -Jobs $env:JOBS "$env:RUNNER_TEMP\server-components" *>&1 |
+            Tee-Object -FilePath server-components.log
+          "NEURA_SERVER_COMPONENTS=$env:RUNNER_TEMP\server-components" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       # A trial started by hand may reuse the components an earlier trial
       # built on the same runner image from the same lock and script. A tag
@@ -265,6 +284,26 @@ jobs:
           "-DNEURA_VERSION_PRERELEASE=$env:PRERELEASE"
           "-DNEURA_BUILD_COMMIT=$env:GITHUB_SHA"
           "-DNEURA_TEST_TIMEOUT_SCALE=$env:TIMEOUT_SCALE"
+
+      # As on POSIX: the archive links the pinned libraries, never vcpkg's or
+      # another OpenSSL on the runner.
+      - name: Require the pinned server components (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $status = 0
+          foreach ($entry in 'OPENSSL_SSL_LIBRARY', 'OPENSSL_CRYPTO_LIBRARY', 'OPENSSL_INCLUDE_DIR', 'NEURA_NGHTTP2_LIBRARY') {
+            $line = Select-String -LiteralPath build/CMakeCache.txt -Pattern "^${entry}:[A-Z]*=(.*)$"
+            $value = if ($line) { $line.Matches[0].Groups[1].Value } else { '' }
+            "${entry}: $value"
+            if (-not $value.Replace('\', '/').StartsWith($env:NEURA_SERVER_COMPONENTS.Replace('\', '/'))) {
+              "::error::$entry is $value, not under $env:NEURA_SERVER_COMPONENTS"
+              $status = 1
+            }
+          }
+          & "$env:NEURA_SERVER_COMPONENTS\openssl\bin\openssl.exe" version
+          Get-Content -LiteralPath "$env:NEURA_SERVER_COMPONENTS\components.txt"
+          exit $status
 
       # The build must compile against and link the pinned libraries, never a
       # system or Homebrew OpenSSL: FindOpenSSL may take the headers from the
@@ -647,6 +686,21 @@ jobs:
           submodules: recursive
       - name: Select the Windows build environment
         uses: ./.github/actions/windows
+      # The same pinned server components as the Windows build job, since
+      # windows-release links them.
+      - name: Restore the server component sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: server-downloads
+          key: server-sources-${{ hashFiles('packaging/server-components.lock.toml') }}
+      - name: Fetch and verify the server component sources
+        shell: pwsh
+        run: ./packaging/build-server-components.ps1 -Fetch -Downloads server-downloads
+      - name: Build the server components
+        shell: pwsh
+        run: |
+          ./packaging/build-server-components.ps1 -Downloads server-downloads -Jobs $env:JOBS "$env:RUNNER_TEMP\server-components"
+          "NEURA_SERVER_COMPONENTS=$env:RUNNER_TEMP\server-components" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Configure
         shell: pwsh
         run: >
