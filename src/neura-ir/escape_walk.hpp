@@ -69,7 +69,13 @@ public:
     // Retained and CapturedRetained.
     using Report = std::function<void(Escape, const Span&, const std::string& callee)>;
 
-    EscapeWalker(const IrProgram& program, const PurityAnalysis& purity, Report report, EscapePolicy policy = {});
+    // Called, on the walk that reports, for each function value made in the
+    // region that captures the value or a value holding it, with the
+    // function value's `$invoke` (no_symbol when it has none).
+    using Captured = std::function<void(const IrNode& literal, SymbolId invoke)>;
+
+    EscapeWalker(const IrProgram& program, const PurityAnalysis& purity, Report report, EscapePolicy policy = {},
+                 Captured captured = {});
 
     // Walks `region` from `first` with `scoped` the bindings that hold the
     // value; they belong to the region, as do the locals it declares. The
@@ -88,6 +94,7 @@ private:
     bool holds(const IrType& type) const;
     bool result_unknown(const IrNode& call, bool dispatched) const;
     bool kept_by_closure(SymbolId cls) const;
+    void capture(const IrNode& literal, SymbolId cls) const;
     void escape(Escape kind, const Span& at, const std::string& callee = {}) const;
     void statements(const std::vector<IrNode>& region);
     void statement(const IrNode& node);
@@ -101,6 +108,7 @@ private:
     DispatchTargets dispatch_;
     Report report_to_;
     EscapePolicy policy_;
+    Captured captured_;
     // Each closure layout's `$invoke`.
     std::map<SymbolId, SymbolId> invokes_;
     // The bindings that may hold the value or a value retaining it, the

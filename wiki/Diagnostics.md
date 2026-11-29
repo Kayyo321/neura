@@ -175,6 +175,7 @@ Errors about types, values, calls, and statements.
 | [E0464](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0464.md) | a UniquePointer callback not written at the call |
 | [E0465](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0465.md) | pointer constructed from a value that may be referred to elsewhere |
 | [E0466](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0466.md) | a UniquePointer where it could be copied |
+| [E0467](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0467.md) | a with_read callback that changes its target |
 | [E0470](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0470.md) | return in a startup block |
 | [E0471](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0471.md) | deferred call with a result |
 | [E0472](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0472.md) | defer or using outside a function |

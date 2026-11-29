@@ -5,8 +5,10 @@
 
 namespace neura {
 
-EscapeWalker::EscapeWalker(const IrProgram& program, const PurityAnalysis& purity, Report report, EscapePolicy policy)
-    : program_(program), purity_(purity), dispatch_(program), report_to_(std::move(report)), policy_(policy) {
+EscapeWalker::EscapeWalker(const IrProgram& program, const PurityAnalysis& purity, Report report, EscapePolicy policy,
+                           Captured captured)
+    : program_(program), purity_(purity), dispatch_(program), report_to_(std::move(report)), policy_(policy),
+      captured_(std::move(captured)) {
     for (SymbolId id = 0; id < program.symbols.size(); ++id)
         if (program.symbols[id].kind == SymbolKind::Function && program.symbols[id].name == "$invoke")
             invokes_.emplace(program.symbols[id].owner, id);
@@ -70,6 +72,12 @@ bool EscapeWalker::kept_by_closure(SymbolId cls) const {
     call.symbol = invoke->second;
     const auto kind = retention(call, 0, false);
     return kind == Retention::Elsewhere || kind == Retention::Unknown;
+}
+
+void EscapeWalker::capture(const IrNode& literal, SymbolId cls) const {
+    if (!report_ || !captured_) return;
+    const auto invoke = invokes_.find(cls);
+    captured_(literal, invoke == invokes_.end() ? no_symbol : invoke->second);
 }
 
 void EscapeWalker::escape(Escape kind, const Span& at, const std::string& callee) const {
@@ -198,6 +206,11 @@ bool EscapeWalker::call(const IrNode& node, std::size_t first_slot, bool dispatc
         const auto& callee = node.symbol < program_.symbols.size() ? symbol(node.symbol).name : std::string("?");
         if (callee == "send" || callee == "try_send") escape(Escape::Sent, operand.span);
         if (operand.op == IrOp::MakeClosure) escape(Escape::CapturedRetained, operand.span, callee);
+        // After specialization a call of a function value is a call of its
+        // signature's `$invoke`.
+        if (dispatched && i > 0 && callee == "$invoke" && symbol(node.symbol).owner < program_.symbols.size() &&
+            symbol(symbol(node.symbol).owner).name.starts_with("$signature"))
+            escape(Escape::FunctionValue, operand.span);
         escape(Escape::Retained, operand.span, callee);
     }
     if (given && policy_.unknown_results_hold && node.op != IrOp::Allocate && result_unknown(node, dispatched))
@@ -221,9 +234,10 @@ bool EscapeWalker::expression(const IrNode& node) {
         // closure class, whose constructor takes the captures.
         if (held && node.symbol < program_.symbols.size()) {
             const auto cls = symbol(node.symbol).owner;
-            if (cls < program_.symbols.size() && symbol(cls).name.starts_with("$closure") &&
-                kept_by_closure(cls))
-                escape(Escape::KeptByClosure, node.span);
+            if (cls < program_.symbols.size() && symbol(cls).name.starts_with("$closure")) {
+                if (kept_by_closure(cls)) escape(Escape::KeptByClosure, node.span);
+                capture(node, cls);
+            }
         }
         return held;
     }
@@ -297,6 +311,7 @@ bool EscapeWalker::expression(const IrNode& node) {
         for (const auto& operand : node.operands) held = expression(operand) || held;
         if (!held || node.symbol >= program_.symbols.size()) return held;
         if (kept_by_closure(program_.symbols[node.symbol].owner)) escape(Escape::KeptByClosure, node.span);
+        capture(node, program_.symbols[node.symbol].owner);
         return held;
     }
     case IrOp::EnumConstruct:

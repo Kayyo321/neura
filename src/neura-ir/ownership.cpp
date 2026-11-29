@@ -222,7 +222,15 @@ private:
         const EscapeWalker::Report report = [&](Escape kind, const Span& at, const std::string& callee) {
             lent(kind, at, callee, *current, target);
         };
-        EscapeWalker walker(program_, purity, report, policy);
+        // E0467: a function value made in a with_read callback that captures
+        // the target may not write what it captured.
+        const EscapeWalker::Captured captured = [&](const IrNode& literal, SymbolId invoke) {
+            if (!reading(*current)) return;
+            const auto* summary = invoke == no_symbol ? nullptr : purity.summary(invoke);
+            if (!summary || summary->writes.contains(0))
+                changed(literal.span, "captured here by a function value that may change it", *current, target);
+        };
+        EscapeWalker walker(program_, purity, report, policy, captured);
         for (const auto& borrow : borrows_) {
             if (!borrow.literal) continue;
             const auto invoke = invoke_of(*borrow.literal);
@@ -230,8 +238,57 @@ private:
             if (invoke == no_symbol || body == bodies.end() || program_.symbols[invoke].parameters.empty()) continue;
             current = &borrow;
             target = program_.symbols[invoke].parameters.front();
+            if (reading(borrow)) read_only(purity, invoke, borrow, target);
             walker.walk(body->second->instructions, 0, {target});
         }
+    }
+
+    static bool reading(const BorrowCall& borrow) { return borrow.method->name != "with_mut"; }
+
+    // E0467 (spec 2.4 rule 5): a with_read callback does not write its
+    // target, or an object reached from it, by its summary's write facts
+    // (purity.hpp), which follow aliases and calls. A callback with no
+    // summary counts as writing. A target handed to code the summary cannot
+    // see is not written there but leaked, which E0462 rejects.
+    void read_only(const PurityAnalysis& purity, SymbolId invoke, const BorrowCall& borrow, SymbolId target) const {
+        const auto* summary = purity.summary(invoke);
+        if (!summary) changed(borrow.literal->span, "the compiler cannot see what this callback does", borrow, target);
+        const auto write = summary->writes.find(1);
+        if (write == summary->writes.end()) return;
+        // The write itself, at the end of the chain of calls that reaches it.
+        auto reason = write->second;
+        std::vector<std::string> through;
+        for (std::set<SymbolId> seen; reason.callee != no_symbol && reason.slot && seen.insert(reason.callee).second;) {
+            const auto* callee = purity.summary(reason.callee);
+            if (!callee) break;
+            const auto next = callee->writes.find(*reason.slot);
+            if (next == callee->writes.end()) break;
+            through.push_back(program_.symbols[reason.callee].name);
+            reason = next->second;
+        }
+        auto first = write->second.span;
+        // A named function's closure calls it at the name, which the
+        // callback's own span already shows.
+        if (through.empty() || first.offset != borrow.literal->span.offset) {
+            changed(first, through.empty() ? std::string("changed here")
+                                           : "changed by the call of '" + through.front() + "' here",
+                    borrow, target, through.empty() ? std::optional<Span>{} : std::optional<Span>{reason.span});
+        }
+        changed(reason.span, "changed here, by '" + through.front() + "'", borrow, target);
+    }
+
+    [[noreturn]] void changed(const Span& at, const std::string& what, const BorrowCall& borrow, SymbolId target,
+                              std::optional<Span> write = {}) const {
+        const auto& item = program_.symbols[target].name;
+        auto error = Diagnostic(at, "'" + item + "' is lent to this with_read callback, which cannot change it")
+            .with_code("E0467")
+            .label(what);
+        if (write) error.label(*write, "this write changes it");
+        error.label(borrow.call->operands.front().span, "this owner lends its target for reading");
+        error.note("with_read lends the target for reading only, and other with_read calls of the same owner may "
+                   "read it at the same time")
+            .help("use with_mut to change the target");
+        throw error;
     }
 
     [[noreturn]] void lent(Escape kind, const Span& at, const std::string& callee, const BorrowCall& borrow,
