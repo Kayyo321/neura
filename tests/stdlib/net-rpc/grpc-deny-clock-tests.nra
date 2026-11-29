@@ -10,6 +10,9 @@ let listeners = import:Std.Net.TcpListener;
 let meta = import:Std.Net.Rpc.Metadata;
 let optional = import:Std.Core.Optional;
 let result = import:Std.Core.Result;
+let servers = import:Std.Net.Socket.TcpServer;
+let socket_addr = import:Std.Net.Core.SocketAddr;
+let socket_options = import:Std.Net.Socket.SocketOptions;
 let statuses = import:Std.Net.Rpc.Status;
 let streams = import:Std.Net.TcpStream;
 let strings = import:Std.Text.Strings;
@@ -138,10 +141,19 @@ let GrpcDenyClockTests = module (
     // Without the clock a closing client cannot time its drain, so it reads at most 64 times (RULINGS-20 item 3):
     // a server that keeps sending an octet at a time does not hold the close. Returns how many octets the server
     // sent before its writes failed, at most 400.
-    let babbler = func(listener: listeners.TcpListener) -> int {
+    //
+    // The octets go out with TCP_NODELAY, one segment each, 10 ms apart, so each of the client's reads takes one:
+    // the count of writes then measures the client's reads. With Nagle's algorithm on, a host whose delayed ACK
+    // waits longer than 10 ms (Linux's is 40 ms) holds the octets back and delivers several per segment, so 64
+    // reads let several hundred writes through, as PR 61's Linux run showed.
+    let babbler = func(listener: servers.TcpServer) -> int {
         match (listener.accept()) {
             result.Result.Ok(stream) => {
-                stream.read_timeout = duration.of_millis(10);
+                last no_delay = socket_options.builder();
+                no_delay.set_no_delay(true);
+                test.assert_ok<unit.Unit>(stream.set_options(
+                    test.assert_ok<socket_options.SocketOptions>(no_delay.build(socket_options.SocketKind.TcpStream))));
+                stream.set_read_timeout(duration.of_millis(10));
                 let sent = 0;
                 while (sent < 400) {
                     if (is_err_unit(stream.write(new([0])))) {
@@ -175,10 +187,11 @@ let GrpcDenyClockTests = module (
     };
 
     export let test_drain_read_cap_without_the_clock = func() -> void {
-        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        last listener = test.assert_ok<servers.TcpServer>(servers.bind(
+            test.assert_ok<socket_addr.SocketAddr>(socket_addr.parse("127.0.0.1:0"))));
         let sent = 0;
         scope {
-            last client = spawn close_at_once(listener.local_port);
+            last client = spawn close_at_once(listener.local_port());
             sent = babbler(listener);
             test.assert_equal_string("closed", client.join());
         }
