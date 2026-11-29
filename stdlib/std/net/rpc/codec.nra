@@ -1,4 +1,5 @@
 let errors = import:Std.Core.Error;
+let flat = import:Std.Net.Rpc.FlatBuffersWire;
 let.promote json = import:Std.Encoding.Json;
 let proto = import:Std.Net.Rpc.ProtoWire;
 let.promote _ = import:Std.Core.Result;
@@ -10,8 +11,8 @@ let strings = import:Std.Text.Strings;
 /// `application/grpc+`. `RawCodec` passes bytes through; `JsonCodec` writes `Std.Encoding.Json` values;
 /// `MappedJsonCodec<T>` maps a type through `to_json`/`from_json` functions (the derived
 /// `Std.Encoding.Json.Codec<T>` of docs/design/Records030.md is not available in this release); `ProtoCodec<T>`
-/// maps a type through functions over `Std.Net.Rpc.ProtoWire`. FlatBuffers and Cap'n Proto codecs are stubs:
-/// this release has no schema compiler or runtime for them.
+/// maps a type through functions over `Std.Net.Rpc.ProtoWire`, and `FlatBuffersCodec<T>` through functions over
+/// `Std.Net.Rpc.FlatBuffersWire`. The Cap'n Proto codec is a stub: this release has no Cap'n Proto runtime.
 /// @see [Std.Net.Rpc.Codec](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Rpc-Codec)
 .Since("0.3.0")
 export let Codec = module (
@@ -143,28 +144,34 @@ export let Codec = module (
         export let.override to_string = func -> string => "ProtoCodec";
     );
 
-    /// @brief A FlatBuffers codec for the table type named `table` (subtype `flatbuffers`).
+    /// @brief A type mapped to a FlatBuffers table through a builder function and a reader function, subtype
+    /// `flatbuffers`. The builder function writes the value's strings, vectors and tables and returns the root
+    /// table's offset; the reader function reads the value from the root table.
     .Final
     export let FlatBuffersCodec = class<T> implements RpcCodec<T> (
-        /// @brief The fully qualified table type.
+        /// @brief The fully qualified table type, as the schema names it; informational.
         export last table: string;
+        /// @brief Writes a value and returns its root table.
+        last writer: func(T, flat.FlatBuilder) -> int;
+        /// @brief Reads a value from its root table.
+        last reader: func(flat.FlatTable) -> Result<T>;
 
-        /// @brief A codec for `table_name`.
-        export let init = func(table_name: string) {
+        /// @brief A codec for `table_name` from the two functions.
+        export let init = func(table_name: string, write: func(T, flat.FlatBuilder) -> int,
+            read: func(flat.FlatTable) -> Result<T>) {
             table = table_name;
+            writer = write;
+            reader = read;
         };
 
-        /// @brief The FlatBuffers bytes of the value.
-        /// @stub no FlatBuffers schema compiler or runtime in this release
+        /// @brief The FlatBuffers buffer of the value.
         export let encode = func(value: T) -> uint8[list] {
-            trap_with_message("unsupported: Std.Net.Rpc.Codec.FlatBuffersCodec.encode is not implemented in Neura 0.3.0 (no FlatBuffers schema compiler or runtime in this release)");
+            last builder = new flat.FlatBuilder();
+            return builder.finish(writer(value, builder));
         };
 
-        /// @brief The value of FlatBuffers bytes.
-        /// @stub no FlatBuffers schema compiler or runtime in this release
-        export let decode = func(bytes: uint8[list]) -> Result<T> {
-            trap_with_message("unsupported: Std.Net.Rpc.Codec.FlatBuffersCodec.decode is not implemented in Neura 0.3.0 (no FlatBuffers schema compiler or runtime in this release)");
-        };
+        /// @brief Reads the value from a FlatBuffers buffer; a malformed buffer is a Parse error.
+        export let decode = func(bytes: uint8[list]) -> Result<T> => reader(flat.root(bytes)?);
 
         /// @brief `flatbuffers`.
         export let subtype = func -> string => "flatbuffers";

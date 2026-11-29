@@ -363,6 +363,7 @@ The networking contracts, TCP streams and listeners, and the packages added in 0
 | [`Std.Net.Rpc.Call`](Stdlib-Net-Rpc-Call) | [Contracts](Stdlib-Net-Rpc-Call#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Call#exported-declarations) |
 | [`Std.Net.Rpc.Codec`](Stdlib-Net-Rpc-Codec) | [Contracts](Stdlib-Net-Rpc-Codec#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Codec#exported-declarations) |
 | [`Std.Net.Rpc.Deadline`](Stdlib-Net-Rpc-Deadline) | [Contracts](Stdlib-Net-Rpc-Deadline#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Deadline#exported-declarations) |
+| [`Std.Net.Rpc.FlatBuffersWire`](Stdlib-Net-Rpc-FlatBuffersWire) | [Contracts](Stdlib-Net-Rpc-FlatBuffersWire#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-FlatBuffersWire#exported-declarations) |
 | [`Std.Net.Rpc.Framing`](Stdlib-Net-Rpc-Framing) | [Contracts](Stdlib-Net-Rpc-Framing#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Framing#exported-declarations) |
 | [`Std.Net.Rpc.Grpc`](Stdlib-Net-Rpc-Grpc) | [Contracts](Stdlib-Net-Rpc-Grpc#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Grpc#exported-declarations) |
 | [`Std.Net.Rpc.GrpcServer`](Stdlib-Net-Rpc-GrpcServer) | [Contracts](Stdlib-Net-Rpc-GrpcServer#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-GrpcServer#exported-declarations) |

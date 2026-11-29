@@ -8,6 +8,7 @@ let fixed_clock = import:Std.Time.FixedClock;
 let framing = import:Std.Net.Rpc.Framing;
 let grpc = import:Std.Net.Rpc.Grpc;
 let health = import:Std.Net.Rpc.Health;
+let flat = import:Std.Net.Rpc.FlatBuffersWire;
 let hex = import:Std.Encoding.Hex;
 let instant = import:Std.Time.Instant;
 let json = import:Std.Encoding.Json;
@@ -109,7 +110,16 @@ let EngineTests = module (
         });
         test.assert_equal_string("0a03737663", hex.encode(names.encode("svc")));
         test.assert_equal_string("svc", test.assert_ok<string>(names.decode(names.encode("svc"))));
-        test.assert_equal_string("flatbuffers", new codecs.FlatBuffersCodec<string>("t.T").subtype());
+        last flat_names = new codecs.FlatBuffersCodec<string>("t.T", new func(v: string, b: flat.FlatBuilder) -> int {
+            last name = b.create_string(v);
+            b.start_table(1);
+            b.add_offset(0, name);
+            return b.end_table();
+        }, new func(t: flat.FlatTable) -> result.Result<string> {
+            return result.Result<string>.Ok(optional.value_or<string>(t.string_at(0)?, ""));
+        });
+        test.assert_equal_string("flatbuffers", flat_names.subtype());
+        test.assert_equal_string("svc", test.assert_ok<string>(flat_names.decode(flat_names.encode("svc"))));
         test.assert_equal_string("capnp", new codecs.CapnProtoCodec<string>("t.T").subtype());
     };
 
