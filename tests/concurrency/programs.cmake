@@ -601,7 +601,11 @@ endforeach()
 # armed timers fill a small heap and trap with HeapLimit at the same step in
 # every tier.
 must("dropped-timers" build "${SOURCE_DIR}/tests/concurrency/dropped-timers.nra" -o dropped-timers.nvr)
-set(timer_tiers "--tier=0" "--tier=1" "--tier=2|--jit=off" "--tier=2|--jit=on")
+set(timer_tiers "--tier=0" "--tier=1" "--tier=2|--jit=off")
+# Windows has no JIT (`--jit=on` is refused there), so it runs the other three.
+if(NOT WIN32)
+    list(APPEND timer_tiers "--tier=2|--jit=on")
+endif()
 set(timer_reference "")
 foreach(tier IN LISTS timer_tiers)
     string(REPLACE "|" ";" tier_options "${tier}")
