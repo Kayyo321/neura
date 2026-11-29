@@ -1869,7 +1869,12 @@ if(BUILD_TESTING AND NEURA_SDK)
     add_test(NAME pointer-qualification COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/pointer/qualify.py" "$<TARGET_FILE:neura>"
         ${NEURA_POINTER_NATIVE_TEST})
-    set_tests_properties(pointer-qualification PROPERTIES TIMEOUT 300)
+    # The sanitizer jobs raise it: the suite takes about 145 s in a Linux x86-64 Release build (PR 58,
+    # Tier 1 run 46278084669) and passed its scaled 1,800 s under the sanitizers only before UniquePointer
+    # added its cases (Tier 2 runs 46275845565 and 46302333378).
+    set(NEURA_POINTER_QUALIFICATION_TEST_TIMEOUT 300 CACHE STRING
+        "Time limit in seconds of the pointer-qualification test, before NEURA_TEST_TIMEOUT_SCALE")
+    set_tests_properties(pointer-qualification PROPERTIES TIMEOUT "${NEURA_POINTER_QUALIFICATION_TEST_TIMEOUT}")
     add_test(NAME pointer-unused-import COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/pointer/unused-import.py" "$<TARGET_FILE:neura>")
     # Shared pointer state is changed only before a method's first poll
@@ -2141,6 +2146,11 @@ if(BUILD_TESTING AND NEURA_SDK)
         add_test(NAME backend-${suite}
             COMMAND neura_backend_tests ${suite} "${CMAKE_CURRENT_SOURCE_DIR}")
     endforeach()
+    # The sanitizer jobs raise it: backend-tier3 took 5,419 s of its 9,000 there (Tier 2 run 46275845565)
+    # and reached the limit when it shared a shard with pointer-qualification (run 46302333378).
+    set(NEURA_BACKEND_TIER3_TEST_TIMEOUT 1500 CACHE STRING
+        "Time limit in seconds of the backend-tier3 test, before NEURA_TEST_TIMEOUT_SCALE")
+    set_tests_properties(backend-tier3 PROPERTIES TIMEOUT "${NEURA_BACKEND_TIER3_TEST_TIMEOUT}")
     # backend-tier compares tier 2 with tier 0 with the default native code
     # (docs/runtime/NVM.md, "Native compilation"); this runs it again with
     # every region on the region interpreter.

@@ -255,7 +255,10 @@ jobs:
       # 2.6), and program-fuzz 2 hours
       # (it took 1), expressions-equivalence 1 hour (it reached its former
       # 30 minutes), and each lifecycle-* suite 3 hours (lifecycle-update took
-      # 59 minutes and then reached its former 90). Keep the previous
+      # 59 minutes and then reached its former 90), backend-tier3 4 hours (it
+      # took 1.5 and reached its former 2.5 in a shard with
+      # pointer-qualification), and pointer-qualification 1.5 hours (it
+      # reached its former 30 minutes after UniquePointer). Keep the previous
       # lifetime suite limit of 5 hours for
       # each independent fixture until the split entries have sanitizer data.
       # With NEURA_TEST_SANITIZERS they decompile only where a check needs the names.
@@ -271,6 +274,8 @@ jobs:
           -DNEURA_LIFETIME_PROGRAMS_TEST_TIMEOUT=3000
           -DNEURA_EXPRESSIONS_EQUIVALENCE_TEST_TIMEOUT=600
           -DNEURA_LIFECYCLE_TEST_TIMEOUT=1800
+          -DNEURA_BACKEND_TIER3_TEST_TIMEOUT=2400
+          -DNEURA_POINTER_QUALIFICATION_TEST_TIMEOUT=900
           "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
           "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
           "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
