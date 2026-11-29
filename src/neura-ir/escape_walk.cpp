@@ -479,6 +479,22 @@ bool EscapeWalker::expression(const IrNode& node) {
         for (const auto& operand : node.operands) held = expression(operand) || held;
         return held && holds(node.type);
     }
+    // A reference to a place holds what contains the place: the local's
+    // value, or the object whose field or element it is, whatever the
+    // place's own type.
+    case IrOp::ReferencePlace: {
+        bool held = false;
+        for (const auto& operand : node.operands) held = expression(operand) || held;
+        const IrNode* place = node.operands.empty() ? nullptr : &node.operands.front();
+        while (place && place->op == IrOp::ScopedValue && !place->body.empty()) place = &place->body.back();
+        if (!place) return held;
+        if (place->op == IrOp::Load) return held || (local(place->symbol) && scoped_.contains(place->symbol));
+        if ((place->op == IrOp::Field || place->op == IrOp::Index) && !place->operands.empty())
+            return expression(place->operands.front()) || held;
+        // Any other place: default-deny.
+        if (held) escape(Escape::Unlisted, node.span, std::string(ir_op_spelling(node.op)));
+        return false;
+    }
     // Drops the value of its operand.
     case IrOp::Discard:
     // Leave the region's current iteration, which keeps nothing.

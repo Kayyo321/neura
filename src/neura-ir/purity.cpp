@@ -1031,14 +1031,32 @@ public:
             impure(Reason{"destroys an object", node.span});
             return {};
         }
-        case IrOp::ReferencePlace:
-            // The local escapes as a mutable reference.
+        case IrOp::ReferencePlace: {
             children(node);
-            if (a_.valid(node.symbol)) {
-                leak(locals_[node.symbol], "takes a reference to the local that holds it", node.span);
-                assign(node.symbol, unknown());
+            const IrNode* place = node.operands.empty() ? nullptr : &node.operands.front();
+            while (place && place->op == IrOp::ScopedValue && !place->body.empty()) place = &place->body.back();
+            const bool local = place && place->op == IrOp::Load && a_.valid(place->symbol) &&
+                               (a_.symbol(place->symbol).kind == SymbolKind::Local ||
+                                a_.symbol(place->symbol).kind == SymbolKind::Parameter);
+            if (local) {
+                // The local escapes as a mutable reference.
+                leak(locals_[place->symbol], "takes a reference to the local that holds it", node.span);
+                assign(place->symbol, unknown());
+                return unknown();
             }
+            // A reference to a place inside an object holds that object, and a
+            // write through the reference writes it: a field or an element.
+            if (place && (place->op == IrOp::Field || place->op == IrOp::Index) && !place->operands.empty()) {
+                const auto object = eval(place->operands.front());
+                write(object, Reason{"takes a reference into an object, which a write through it changes", node.span});
+                Roots result = unknown();
+                result.join(object);
+                return result;
+            }
+            // Any other place, such as a global: default-deny.
+            impure(Reason{"takes a reference to a place the analysis does not model", node.span});
             return unknown();
+        }
         case IrOp::ScopedValue: {
             Roots value;
             for (std::size_t i = 0; i < node.body.size(); ++i) {
