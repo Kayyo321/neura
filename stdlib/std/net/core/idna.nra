@@ -17,8 +17,9 @@ let strings = import:Std.Text.Strings;
 /// data: the label is in NFC; CheckHyphens (no `-` first or last, no `--` in the third and fourth positions of
 /// the U-label); no `.`; no leading combining mark; every scalar valid or deviation, and no ASCII control;
 /// CheckJoiners (U+200C and U+200D as RFC 5892 appendix A allows); and CheckBidi (in a name with a label holding
-/// R, AL or AN, every label meets RFC 5893 section 2). Unicode's IdnaTestV2.txt 17.0.0 passes for to_ascii_strict
-/// after map_uts46, except two rows with surrogates, which no Neura string holds.
+/// R, AL or AN, every label meets RFC 5893 section 2). Unicode's IdnaTestV2.txt 17.0.0 is a test of
+/// to_ascii_strict after map_uts46. Its two rows with surrogates, which no Neura string holds, are skipped, and
+/// its 68 rows whose only error is A4_2 for a final root dot differ because the root label is kept.
 ///
 /// Call map_uts46 to map and normalize a name before to_ascii.
 /// @see [Std.Net.Core.Idna](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Core-Idna)
