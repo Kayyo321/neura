@@ -169,6 +169,20 @@ let IdnaTests = module (
         test.assert_err<string>(idna.to_ascii("a%.\u{5D0}"));
     };
 
+    // One label checked as a name of its own.
+    export let test_is_valid_label = func {
+        test.assert(idna.is_valid_label("b\u{FC}cher"));
+        test.assert(idna.is_valid_label("xn--bcher-kva"));
+        test.assert(idna.is_valid_label("\u{5D0}\u{5D1}"));
+        test.assert(not idna.is_valid_label("\u{5D0}0\u{660}"));
+        test.assert(not idna.is_valid_label("a\u{200D}b"));
+        test.assert(not idna.is_valid_label("\u{301}a"));
+        test.assert(not idna.is_valid_label("a.b"));
+        test.assert(not idna.is_valid_label("a\u{3002}"));
+        test.assert(not idna.is_valid_label(""));
+        test.assert(not idna.is_valid_label("B\u{DC}CHER"));
+    };
+
     export let test_std3_rules = func {
         test.assert_err<string>(idna.to_ascii_strict("ex_ample.com"));
         test.assert_equal_string("xn--bcher-kva.example", test.assert_ok<string>(idna.to_ascii_strict("bücher.example")));

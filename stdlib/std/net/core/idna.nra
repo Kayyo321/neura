@@ -105,6 +105,22 @@ export let Idna = module (
     .[NoDiscard, Pure, ThreadSafe]
     export let map_uts46 = func(domain: string) -> string => mapping.map_name(domain);
 
+    /// @brief Tests whether one UTS 46-mapped label passes to_ascii's checks as a name of its own: a label with
+    /// no dot, valid by the UTS 46 validity criteria (CheckBidi applies when the label itself holds R, AL or
+    /// AN), and 1 to 63 bytes in its ASCII form. An `xn--` label is decoded and checked.
+    .[NoDiscard, Pure, ThreadSafe]
+    export let is_valid_label = func(label: string) -> bool {
+        for (let scalar in strings.scalars(label)) {
+            if (is_dot(scalar)) {
+                return false;
+            }
+        }
+        return label.byte_length > 0 && match (to_ascii(label)) {
+            Result.Ok(value) => true,
+            Result.Err(e) => false,
+        };
+    };
+
     /// @brief Tests whether a scalar is `.` or one of the IDNA dot variants U+3002, U+FF0E, U+FF61.
     .[Pure, ThreadSafe]
     export let is_dot = func(scalar: uint32) -> bool => scalar == 46 or 12290 or 65294 or 65377;

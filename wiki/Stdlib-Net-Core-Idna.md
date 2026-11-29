@@ -30,7 +30,9 @@ The following public declarations are taken from the module source; each links t
   The Unicode (U-label) form of a domain name: ASCII letters lowercased, each `xn--` label Punycode-decoded, dot variants replaced by `.`, a final root dot kept. Errors (Parse, offset of the failing label): Empty as in to_ascii; Syntax for an `xn--` label that does not decode. Tagged `#NoDiscard`, `#Pure`, `#ThreadSafe`.
 - **Idna** · [`export let map_uts46 = func(domain: string) -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/core/idna.nra#L106)
   Maps a name with the Unicode 17.0.0 UTS 46 nontransitional profile and normalizes it to NFC. Retains deviation and disallowed scalars for subsequent label validation. This call does not decode A-labels or validate the mapped name. Tagged `#NoDiscard`, `#Pure`, `#ThreadSafe`.
-- **Idna** · [`export let is_dot = func(scalar: uint32) -> bool`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/core/idna.nra#L110)
+- **Idna** · [`export let is_valid_label = func(label: string) -> bool`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/core/idna.nra#L112)
+  Tests whether one UTS 46-mapped label passes to_ascii's checks as a name of its own: a label with no dot, valid by the UTS 46 validity criteria (CheckBidi applies when the label itself holds R, AL or AN), and 1 to 63 bytes in its ASCII form. An `xn--` label is decoded and checked. Tagged `#NoDiscard`, `#Pure`, `#ThreadSafe`.
+- **Idna** · [`export let is_dot = func(scalar: uint32) -> bool`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/core/idna.nra#L126)
   Tests whether a scalar is `.` or one of the IDNA dot variants U+3002, U+FF0E, U+FF61. Tagged `#Pure`, `#ThreadSafe`.
 <!-- END SOURCE API -->
 
