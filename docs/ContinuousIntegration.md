@@ -27,6 +27,28 @@ A pull request that adds, renames or removes CTest entries updates the [inventor
 
 Standalone SDK test builds in Tier 1 and Tier 2 enable `NEURA_TEST_FRAME_HOOKS`, and the native Tier 3 frame recovery test in optimized Linux x86-64 builds exercises `NEURA_TIER3_TEST_FRAME_SEED`, `NEURA_TIER3_TEST_FULL_FRAMES` and the frame liveness audit. The release job keeps the option off, so its CTest suite omits the hook test and the binaries it tests and packages have no frame test hooks.
 
+### Windows TLS, crypto coverage and the eBPF job
+
+**Build and test (Windows x86-64, TLS and HTTP/2)** is a temporary Tier 1 job, not yet in `tier1.needs`. It builds OpenSSL 4.1 and nghttp2 with [`packaging/build-server-components.ps1`](../packaging/build-server-components.ps1) from the sources that `packaging/server-components.lock.toml` pins: a fetch step downloads and verifies them, and the build step never downloads. The job caches the result by the lock, the script, the compiler and whether NASM was available, and configures the `windows-msvc-tls` preset. It requires CMake to have found the pinned libraries, and runs the TLS and HTTP/2 entries and the Windows secret-memory host test. Once the Winsock TLS code passes it, the job is folded into the Windows shards and removed. `release.yml` builds the same components for its Windows build job and its `crypto-windows` jobs, because `windows-release` now links TLS and HTTP/2. PostgreSQL stays a Windows limit of 0.3.1.
+
+Every Windows crypto entry runs in a Tier 1 job, with no skip allowed (`ran` refuses one):
+
+| Coverage | Entries | Where on Windows |
+| --- | --- | --- |
+| Core and memory | `stdlib-crypto-core`, `-core-lock`, `-core-generic-lock`, `-contracts`, `-random` | shards 1 and 2 |
+| Hashes, MACs, KDFs, symmetric | `stdlib-crypto-hash`, `-mac`, `-kdf`, `-symmetric`, `-hybrid` | shards 1 and 2 |
+| Asymmetric | `stdlib-crypto-asymmetric` and its `-rsa`, `-ecdsa`, `-hpke-p`, `-hpke-x` parts | shards 3 and 4 |
+| PQC | `stdlib-crypto-pqc` and its `-slh-dsa-sign-*` parts | shards 3 and 4 |
+| PKI, tokens, enclave | `stdlib-crypto-pki`, `-token`, `-enclave` | shards 1 and 2 |
+| Advanced | `stdlib-crypto-advanced` and its `-oprf-suites`, `-bulletproofs-wide`, `-bulletproofs-aggregate` parts | shards 3 and 4 |
+| Winsock TLS | `stdlib-net-tls`, `-tls-loopback`, `-dtls-loopback`, `tls-material`, `server-http-tls` | the TLS and HTTP/2 job |
+
+The checkout keeps LF line endings (`core.autocrlf false`), so PEM and JWK fixtures are read as the repository holds them. Tier 2's Windows jobs and the release's `crypto-windows` jobs run the asymmetric, PQC and advanced rows in shards of their own as well.
+
+**eBPF with CAP_BPF (Linux x86-64)** is a Tier 2 job that runs the eBPF provider's strict path as root, which needs `CAP_BPF` and cgroup v2. Every other job takes the refusal path.
+
+**New entries and the inventories.** A change that adds CTest entries adds their names to the inventory of each configuration that registers them, in the same change. The `registered` check fails until it does. Lanes net-b and safety add `stdlib-net-socket-seqpacket`, `stdlib-net-socket-ebpf`, `stdlib-net-http-h2-interop`, `stdlib-net-rpc-grpc-go-interop`, `backend-encoding-deflate-internal`, `backend-http-hpack-internal`, `host-windows-secret-memory`, `image-fuzz-corpus` and `image-fuzz-append-runs`.
+
 ### What Tier 1 does not cover
 
 Tier 1 builds Linux x86-64 with GCC 14 and Windows x86-64 with MSVC. [Tier 2](#tier-2-platform-and-sanitizer-runs) covers macOS, Linux arm64, clang-cl on Windows, and sanitizers when a maintainer starts it. [Tier 3](#tier-3-release-qualification) builds and qualifies release archives.
