@@ -384,11 +384,14 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
     };
     // An accepted stream and its peer, as neura.net.accept version 3 answers.
     // A peer that cannot be formatted is empty text and port 0: the
-    // connection is kept.
+    // connection is kept. Every accept site passes its address through here.
     const auto remember_peer = [sockets](NativeSocket socket, const sockaddr_storage& peer, int length) {
         const auto id = sockets->next_socket++;
         sockets->sockets[id] = {socket, false};
-        auto text = socket_address_text(&peer, static_cast<std::size_t>(length))
+        // accept may report a length larger than the buffer it filled when
+        // the address was truncated; format only what the buffer holds.
+        const auto filled = std::min(static_cast<std::size_t>(length), sizeof peer);
+        auto text = socket_address_text(&peer, filled)
                         .value_or(std::pair<std::string, std::int32_t>{});
         return HostCompletion::ok(
             tuple_value({int64_value(id), bytes_value(std::move(text.first)), int32_value(text.second)}));
@@ -1096,11 +1099,14 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
     };
     // An accepted stream and its peer, as neura.net.accept version 3 answers.
     // A peer that cannot be formatted is empty text and port 0: the
-    // connection is kept.
+    // connection is kept. Every accept site passes its address through here.
     const auto remember_peer = [sockets](int descriptor, const sockaddr_storage& peer, socklen_t length) {
         const auto id = sockets->next_socket++;
         sockets->sockets[id] = {descriptor, false};
-        auto text = socket_address_text(&peer, static_cast<std::size_t>(length))
+        // accept may report a length larger than the buffer it filled when
+        // the address was truncated; format only what the buffer holds.
+        const auto filled = std::min(static_cast<std::size_t>(length), sizeof peer);
+        auto text = socket_address_text(&peer, filled)
                         .value_or(std::pair<std::string, std::int32_t>{});
         return HostCompletion::ok(
             tuple_value({int64_value(id), bytes_value(std::move(text.first)), int32_value(text.second)}));
