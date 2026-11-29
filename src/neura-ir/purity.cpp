@@ -1081,6 +1081,15 @@ public:
         case IrOp::TrapMessage:
             children(node);
             return {};
+        // A pointer's storage: the result is its operand's storage, which the
+        // pointer keeps (Std.Core.Pointer).
+        case IrOp::RetainCellStorage:
+        case IrOp::RetainObjectStorage:
+        case IrOp::RegisterSoftCell: {
+            Roots value;
+            for (const auto& child : node.operands) value.join(eval(child));
+            return typed(node.type, value);
+        }
         // Listed as safe: each computes a value from its operands and writes
         // nothing; a result that is an object is one of its operands.
         case IrOp::Unary:
