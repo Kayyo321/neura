@@ -1,0 +1,266 @@
+#include "escape_walk.hpp"
+
+#include <algorithm>
+#include <utility>
+
+namespace neura {
+
+EscapeWalker::EscapeWalker(const IrProgram& program, const PurityAnalysis& purity, Report report)
+    : program_(program), purity_(purity), dispatch_(program), report_to_(std::move(report)) {
+    for (SymbolId id = 0; id < program.symbols.size(); ++id)
+        if (program.symbols[id].kind == SymbolKind::Function && program.symbols[id].name == "$invoke")
+            invokes_.emplace(program.symbols[id].owner, id);
+}
+
+void EscapeWalker::walk(const std::vector<IrNode>& region, std::size_t first, const std::set<SymbolId>& scoped) {
+    scoped_ = scoped;
+    inner_ = scoped;
+    task_scopes_ = 0;
+    report_ = false;
+    for (std::size_t before = 0; before != scoped_.size();) {
+        before = scoped_.size();
+        for (auto i = first; i < region.size(); ++i) statement(region[i]);
+    }
+    report_ = true;
+    for (auto i = first; i < region.size(); ++i) statement(region[i]);
+}
+
+bool EscapeWalker::local(SymbolId id) const {
+    return id < program_.symbols.size() &&
+           (symbol(id).kind == SymbolKind::Local || symbol(id).kind == SymbolKind::Parameter);
+}
+
+// Whether a value of `type` can hold a reference to the value.
+bool EscapeWalker::can_hold(const IrType& type) {
+    switch (type.kind) {
+    case TypeKind::Void:
+    case TypeKind::Bool:
+    case TypeKind::Integer:
+    case TypeKind::Float:
+    case TypeKind::String:
+    case TypeKind::Module:
+        return false;
+    default:
+        return true;
+    }
+}
+
+void EscapeWalker::escape(Escape kind, const Span& at, const std::string& callee) const {
+    if (!report_) return;
+    report_to_(kind, at, callee);
+}
+
+void EscapeWalker::statements(const std::vector<IrNode>& region) {
+    for (const auto& item : region) statement(item);
+}
+
+void EscapeWalker::statement(const IrNode& node) {
+    switch (node.op) {
+    case IrOp::Initialize: {
+        if (node.operands.empty()) {
+            inner_.insert(node.symbol);
+            return;
+        }
+        const bool held = expression(node.operands.front());
+        if (!local(node.symbol)) {
+            if (held) escape(Escape::StoredOutside, node.operands.front().span);
+            return;
+        }
+        inner_.insert(node.symbol);
+        if (held) scoped_.insert(node.symbol);
+        return;
+    }
+    case IrOp::Store: {
+        const auto& destination = node.operands.front();
+        for (const auto& part : destination.operands) expression(part);
+        const bool held = expression(node.operands.back());
+        if (!held) return;
+        if (destination.op == IrOp::Pending) {
+            escape(Escape::Returned, node.operands.back().span);
+            return;
+        }
+        if (destination.op == IrOp::Load && local(destination.symbol)) {
+            if (!inner_.contains(destination.symbol)) escape(Escape::OuterBinding, node.operands.back().span);
+            scoped_.insert(destination.symbol);
+            return;
+        }
+        escape(destination.op == IrOp::Field   ? Escape::Field
+               : destination.op == IrOp::Index ? Escape::Element
+                                               : Escape::Global,
+               node.operands.back().span);
+        return;
+    }
+    case IrOp::Return:
+        if (!node.operands.empty() && expression(node.operands.front()))
+            escape(Escape::Returned, node.operands.front().span);
+        return;
+    case IrOp::TaskScope:
+        if (node.symbol != no_symbol) inner_.insert(node.symbol);
+        ++task_scopes_;
+        statements(node.body);
+        --task_scopes_;
+        return;
+    case IrOp::Block:
+    case IrOp::Branch:
+    case IrOp::Loop:
+    case IrOp::Cleanup:
+        for (const auto& operand : node.operands) expression(operand);
+        statements(node.body);
+        statements(node.alternative);
+        return;
+    default:
+        for (const auto& operand : node.operands) expression(operand);
+        return;
+    }
+}
+
+// The worst retention of `slot` over the functions the call may run. A
+// declaration without code (an interface's or abstract method) runs nothing
+// itself; a call with no code to run at all is unknown.
+EscapeWalker::Retention EscapeWalker::retention(const IrNode& call, std::size_t slot, bool dispatched) const {
+    const auto callee = call.symbol;
+    auto worst = Retention::NotRetained;
+    bool code = false;
+    for (const auto target : dispatched ? dispatch_.of(call) : std::vector<SymbolId>{callee}) {
+        if (target >= program_.symbols.size()) return Retention::Unknown;
+        const auto& item = symbol(target);
+        if (dispatched && !item.has_body && !item.external) continue;
+        code = true;
+        const auto* summary = purity_.summary(target);
+        if (!summary || slot >= summary->retention.size()) return Retention::Unknown;
+        worst = std::max(worst, summary->retention[slot]);
+    }
+    return code ? worst : Retention::Unknown;
+}
+
+// At an allocation, the constructor's receiver (slot 0) is the new object,
+// which is the result: a parameter that only becomes reachable from it is
+// retained by the result.
+EscapeWalker::Retention EscapeWalker::constructed(SymbolId init, std::size_t slot) const {
+    IrNode call;
+    call.symbol = init;
+    const auto kind = retention(call, slot, false);
+    if (kind != Retention::Elsewhere) return kind;
+    const auto* summary = purity_.summary(init);
+    const auto has = [&](const PurityAnalysis::Roots& roots) {
+        return roots.fresh || roots.unknown || roots.slots.contains(slot) || roots.inside.contains(slot);
+    };
+    if (has(summary->escapes) || has(summary->leaks)) return kind;
+    for (const auto& [from, linked] : summary->links)
+        if (from != 0 && has(linked)) return kind;
+    return Retention::ByResult;
+}
+
+// A call: each argument that may hold the value is checked against its
+// slot's retention. The result holds it when a slot is retained by the
+// result.
+bool EscapeWalker::call(const IrNode& node, std::size_t first_slot, bool dispatched) {
+    bool result = false;
+    for (std::size_t i = 0; i < node.operands.size(); ++i) {
+        const auto& operand = node.operands[i];
+        if (!expression(operand)) continue;
+        const auto kind = node.op == IrOp::Allocate ? constructed(node.symbol, first_slot + i)
+                                                    : retention(node, first_slot + i, dispatched);
+        if (kind == Retention::NotRetained) continue;
+        if (kind == Retention::ByResult) {
+            result = true;
+            continue;
+        }
+        const auto& callee = node.symbol < program_.symbols.size() ? symbol(node.symbol).name : std::string("?");
+        if (callee == "send" || callee == "try_send") escape(Escape::Sent, operand.span);
+        if (operand.op == IrOp::MakeClosure) escape(Escape::CapturedRetained, operand.span, callee);
+        escape(Escape::Retained, operand.span, callee);
+    }
+    return result;
+}
+
+// Whether the value of `node` may be the value or hold it.
+bool EscapeWalker::expression(const IrNode& node) {
+    switch (node.op) {
+    case IrOp::Load:
+        for (const auto& qualifier : node.operands) expression(qualifier);
+        return local(node.symbol) && scoped_.contains(node.symbol);
+    case IrOp::Call:
+    case IrOp::ExternalCall:
+    case IrOp::Allocate:
+        return call(node, 1, false);
+    case IrOp::VirtualCall:
+        return call(node, 0, true);
+    case IrOp::CallClosure: {
+        for (std::size_t i = 1; i < node.operands.size(); ++i)
+            if (expression(node.operands[i])) escape(Escape::FunctionValue, node.operands[i].span);
+        // A function value that captured the value may return it.
+        const bool held = !node.operands.empty() && expression(node.operands.front());
+        return held && can_hold(node.type);
+    }
+    // A part of a value that holds the value may be the value.
+    case IrOp::Field:
+    case IrOp::Index:
+    case IrOp::Project:
+    case IrOp::EnumProject:
+    case IrOp::AnyUnpack: {
+        bool held = false;
+        for (const auto& operand : node.operands) held = expression(operand) || held;
+        return held && can_hold(node.type);
+    }
+    case IrOp::Spawn: {
+        const bool held = !node.operands.empty() && expression(node.operands.front());
+        if (held && task_scopes_ == 0) escape(Escape::Task, node.span);
+        return false;
+    }
+    case IrOp::Append: {
+        bool held = false;
+        for (std::size_t i = 0; i < node.operands.size(); ++i) {
+            const bool value = expression(node.operands[i]);
+            if (i > 0) held = held || value;
+        }
+        if (held) escape(Escape::List, node.operands.back().span);
+        return false;
+    }
+    case IrOp::ScopedValue:
+    case IrOp::SelectValue: {
+        for (const auto& operand : node.operands) expression(operand);
+        bool held = false;
+        for (const auto* region : {&node.body, &node.alternative}) {
+            for (std::size_t i = 0; i < region->size(); ++i) {
+                if (i + 1 == region->size() && (*region)[i].type.kind != TypeKind::Void) {
+                    held = expression((*region)[i]) || held;
+                } else {
+                    statement((*region)[i]);
+                }
+            }
+        }
+        return held;
+    }
+    case IrOp::MakeClosure: {
+        // A function value that captured the value holds it, and its body
+        // must not keep it: its receiver is what it captured.
+        bool held = false;
+        for (const auto& operand : node.operands) held = expression(operand) || held;
+        if (!held || node.symbol >= program_.symbols.size()) return held;
+        const auto invoke = invokes_.find(program_.symbols[node.symbol].owner);
+        if (invoke == invokes_.end()) return held;
+        IrNode call;
+        call.symbol = invoke->second;
+        const auto kind = retention(call, 0, false);
+        if (kind == Retention::Elsewhere || kind == Retention::Unknown) escape(Escape::KeptByClosure, node.span);
+        return held;
+    }
+    case IrOp::EnumConstruct:
+    case IrOp::Tuple:
+    case IrOp::Collection:
+    case IrOp::RepeatCollection:
+    case IrOp::AnyPack:
+    case IrOp::ClassCast: {
+        bool held = false;
+        for (const auto& operand : node.operands) held = expression(operand) || held;
+        return held;
+    }
+    default:
+        for (const auto& operand : node.operands) expression(operand);
+        for (const auto& item : node.body) expression(item);
+        return false;
+    }
+}
+
+} // namespace neura
