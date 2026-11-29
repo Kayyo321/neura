@@ -1791,7 +1791,12 @@ if(BUILD_TESTING AND NEURA_SDK)
     add_test(NAME expressions-equivalence COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/parameters/equivalence.py" "$<TARGET_FILE:neura>"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/equivalence")
-    set_tests_properties(expressions-equivalence PROPERTIES TIMEOUT 300)
+    # The sanitizer jobs raise it: under them the suite took 1,488 s of its
+    # 1,800 on main (Tier 2 run 45059023902) and reached the limit once its
+    # corpus had grown (run 46190293612).
+    set(NEURA_EXPRESSIONS_EQUIVALENCE_TEST_TIMEOUT 300 CACHE STRING
+        "Time limit in seconds of the expressions-equivalence test, before NEURA_TEST_TIMEOUT_SCALE")
+    set_tests_properties(expressions-equivalence PROPERTIES TIMEOUT "${NEURA_EXPRESSIONS_EQUIVALENCE_TEST_TIMEOUT}")
     add_test(NAME expressions-nil-narrowing COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/nil-narrowing.py" "$<TARGET_FILE:neura>"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/nil-narrowing.nra")

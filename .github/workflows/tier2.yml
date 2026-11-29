@@ -236,7 +236,8 @@ jobs:
       # suite's 5.5-hour limit (it ran for more than 3),
       # each decompiler behavior case inherits 3 hours (the former suite took
       # 2.6), and program-fuzz 2 hours
-      # (it took 1). Keep the previous lifetime suite limit of 5 hours for
+      # (it took 1), and expressions-equivalence 1 hour (it reached its former
+      # 30 minutes). Keep the previous lifetime suite limit of 5 hours for
       # each independent fixture until the split entries have sanitizer data.
       # With NEURA_TEST_SANITIZERS they decompile only where a check needs the names.
       - name: Configure
@@ -249,6 +250,7 @@ jobs:
           -DNEURA_DECOMPILER_BEHAVIOR_TEST_TIMEOUT=1800
           -DNEURA_PROGRAM_FUZZ_TEST_TIMEOUT=1200
           -DNEURA_LIFETIME_PROGRAMS_TEST_TIMEOUT=3000
+          -DNEURA_EXPRESSIONS_EQUIVALENCE_TEST_TIMEOUT=600
           "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
           "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
           "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
