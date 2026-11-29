@@ -1,18 +1,23 @@
-// E0462 in a program with class hooks: reads of the hooked target are
-// hook events, and the target still may not leave its callback.
+// E0462 in a program with class hooks: a read of a hooked part of the target
+// is a hook event, and that part still may not leave the callback.
 let.promote _ = import:Std.Core.Pointer;
 
-let Point = class (
+let Tag = class (
     | get: instance;
 
-    export let x: int64 = 0;
+    export let name: string = "";
 );
 
-let kept: Point = nil;
+let Point = class (
+    export let x: int64 = 0;
+    export let tag: Tag = new Tag();
+);
+
+let kept: Tag = nil;
 
 let run = func(owner: UniquePointer<Point>) {
     owner.with_mut(func(point: Point) {
-        let alias = point;
+        let alias = point.tag;
         kept = alias;
     });
 };

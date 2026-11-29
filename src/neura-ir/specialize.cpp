@@ -360,6 +360,18 @@ private:
             if (pointer != PointerKind::Atomic) error.help("hold a value in a LockedPointer, or in a Pointer to a Cell");
             throw error;
         }
+        // A get or set clause of the target's class, or of a class
+        // assignable to it, runs with the instance on every read or store
+        // and can keep it, which no ownership check sees.
+        if (pointer == PointerKind::Unique && has_class_hooks(program_) && HookIndex(program_, true).carrying(target)) {
+            auto error = Diagnostic(where, "a UniquePointer cannot own an instance of a class with a get or set clause")
+                .with_code("E0466").label("'" + type_text(target) + "' or a class assignable to it has a class hook");
+            label(error);
+            error.note("a get or set clause runs with the instance whenever it is read or stored, and can keep it, "
+                       "so the owner would not be the only reference to its target");
+            error.help("own an instance of a class without a get or set clause, or share it with a SharedPointer");
+            throw error;
+        }
         if (pointer == PointerKind::Atomic) {
             if (const auto problem = mutable_part(program_, target)) {
                 auto error = Diagnostic(where, "an AtomicPointer can hold only a deeply immutable value")
