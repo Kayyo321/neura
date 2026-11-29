@@ -148,6 +148,8 @@ void EscapeWalker::statement(const IrNode& node) {
         statements(node.body);
         --task_scopes_;
         return;
+    // Control flow: its condition is only tested, and its regions are
+    // statements of the region.
     case IrOp::Block:
     case IrOp::Branch:
     case IrOp::Loop:
@@ -156,8 +158,10 @@ void EscapeWalker::statement(const IrNode& node) {
         statements(node.body);
         statements(node.alternative);
         return;
+    // Anything else is an expression whose value the statement drops, which
+    // the expression walk checks, an unlisted operation included.
     default:
-        for (const auto& operand : node.operands) expression(operand);
+        expression(node);
         return;
     }
 }
@@ -345,10 +349,66 @@ bool EscapeWalker::expression(const IrNode& node) {
         for (const auto& operand : node.operands) held = expression(operand) || held;
         return held;
     }
-    default:
+    // Listed as safe: each reads a number, a tag, a type or an identity from
+    // its operands, or builds a string, and keeps none of them.
+    case IrOp::Length:
+    case IrOp::CollectionVersion:
+    case IrOp::TextLength:
+    case IrOp::TextByteAt:
+    case IrOp::TextEqual:
+    case IrOp::EnumTag:
+    case IrOp::AnyTag:
+    case IrOp::ClassIs:
+    case IrOp::TypeOf:
+    case IrOp::ClassHash:
+    case IrOp::ClassText:
+    case IrOp::TextSlice:
+    case IrOp::TextFromUtf8:
+    case IrOp::ConcatText:
+    // Listed as safe: each ends the run with its message.
+    case IrOp::Fail:
+    case IrOp::TrapMessage:
+    // Listed as safe: each tests its operands and yields a bool.
+    case IrOp::ShortCircuit:
+    case IrOp::ComparisonChain:
         for (const auto& operand : node.operands) expression(operand);
         for (const auto& item : node.body) expression(item);
         return false;
+    // Listed as safe: each computes a value from its operands and keeps
+    // none of them; a result that is an object is one of its operands.
+    case IrOp::Unary:
+    case IrOp::Binary:
+    case IrOp::Convert:
+    case IrOp::ReinterpretFloat: {
+        bool held = false;
+        for (const auto& operand : node.operands) held = expression(operand) || held;
+        return held && holds(node.type);
+    }
+    // Drops the value of its operand.
+    case IrOp::Discard:
+    // Leave the region's current iteration, which keeps nothing.
+    case IrOp::Break:
+    case IrOp::Continue:
+    // Constants, and the receiver, which the walk does not track.
+    case IrOp::Integer:
+    case IrOp::Float:
+    case IrOp::String:
+    case IrOp::Boolean:
+    case IrOp::Nil:
+    case IrOp::Reference:
+    case IrOp::Receiver:
+        for (const auto& operand : node.operands) expression(operand);
+        return false;
+    default: {
+        // Default-deny: an operation the walk does not list may keep its
+        // operands.
+        bool held = false;
+        for (const auto& operand : node.operands) held = expression(operand) || held;
+        for (const auto& item : node.body) held = expression(item) || held;
+        for (const auto& item : node.alternative) held = expression(item) || held;
+        if (held) escape(Escape::Unlisted, node.span, std::string(ir_op_spelling(node.op)));
+        return false;
+    }
     }
 }
 

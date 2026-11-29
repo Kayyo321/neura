@@ -38,6 +38,9 @@ enum class Escape : std::uint8_t {
     // Captured by a function value that returns it, given to a callee that
     // may keep what the function value returns.
     ReturnedToCallee,
+    // An operand of an operation the walk does not list as safe; `callee`
+    // is the operation's spelling.
+    Unlisted,
 };
 
 // How a walk treats what may leave, where its users differ. The defaults are
@@ -70,6 +73,10 @@ struct EscapePolicy {
 // body keeps it, a task, or a call whose retention summary (purity.hpp) for
 // the argument is "retained elsewhere" or unknown. A value that a call's
 // summary says the result retains is followed in the same way.
+//
+// The walk is default-deny: the value reaching an operand of an operation
+// it does not list is an escape (Unlisted). Each listed operation says why
+// it is safe.
 class EscapeWalker {
 public:
     // Called at each escape, on the walk that reports. It must throw: the

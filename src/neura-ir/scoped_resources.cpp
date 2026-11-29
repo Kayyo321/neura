@@ -38,6 +38,7 @@ std::string how(Escape kind, const std::string& callee) {
     case Escape::Task:
         return "captured by a task that is not joined inside the block: put the 'scope' inside the 'using' block";
     case Escape::ReturnedToCallee: return "captured by a function value that returns it to '" + callee + "'";
+    case Escape::Unlisted: return "given to an operation the check does not follow ('" + callee + "')";
     }
     return "used outside it";
 }

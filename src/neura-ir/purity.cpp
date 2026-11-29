@@ -1,5 +1,6 @@
 #include "purity.hpp"
 #include "class_hooks.hpp"
+#include "pointer_safety.hpp"
 #include "frozen.hpp"
 
 #include "host_binding.hpp"
@@ -363,6 +364,12 @@ private:
                         SymbolId callee = no_symbol, std::size_t first = 0) {
         for (std::size_t i = first; i < slots.size(); ++i) leak(slots[i], what, at, callee);
     }
+    // Code the analysis cannot see may write every object reachable from
+    // what it is given (default-deny).
+    void write_arguments(const std::vector<Roots>& slots, const std::string& what, const Span& at,
+                         SymbolId callee = no_symbol, std::size_t first = 0) {
+        for (std::size_t i = first; i < slots.size(); ++i) write(graph(slots[i]), Reason{what, at, callee, std::nullopt});
+    }
 
     Roots receiver(const IrNode& node) const {
         if (node.type.kind == TypeKind::Module) return unknown();
@@ -390,6 +397,13 @@ private:
             const auto* summary = a_.summary(target);
             if (!summary) {
                 leak_arguments(slots, "passes it to '" + name(target) + "', which has no body or contract", span, target);
+                // Code whose summary is not built here (an opaque body) may
+                // write what it is given. A class or a declaration without a
+                // body runs nothing.
+                const auto& callee = a_.symbol(target);
+                if (callee.kind == SymbolKind::Function && (callee.has_body || callee.external))
+                    write_arguments(slots, "passes it to '" + name(target) + "', whose body the analysis cannot see",
+                                    span);
                 // A function without a body runs nothing, unless it is bound
                 // to something outside the program.
                 if (a_.symbol(target).external) {
@@ -696,6 +710,41 @@ private:
         }
     }
 
+    // What a call of a function value (slot 0) may return: anything, and
+    // whatever its arguments or its captures reach. Its body cannot name the
+    // function value itself, only what it captured.
+    Roots function_value_result(const std::vector<Roots>& slots) const {
+        Roots result = unknown();
+        for (std::size_t k = 0; k < slots.size(); ++k) result.join(k == 0 ? graph(step(slots[k])) : graph(slots[k]));
+        return result;
+    }
+
+    // Listed: UniquePointer's with_read and with_mut (Std.Core.Pointer) call
+    // their callback once, with the target, keep neither, and write only the
+    // owner's borrow count. Given a closure literal, such a call is that
+    // closure's body run on the target, so its own summary applies, not the
+    // one a function-value call would give. `values` are the operands' roots.
+    bool unique_borrow(const IrNode& node, SymbolId target, const std::vector<Roots>& values, Roots& result) {
+        if (!a_.valid(target) || node.operands.size() != 2 || values.size() != 2) return false;
+        const auto& method = a_.symbol(target);
+        if (!(method.name == "with_mut" || method.name.starts_with("with_read")) ||
+            pointer_class(a_.program_, method.owner) != PointerKind::Unique ||
+            !trusted_pointer_declaration(a_.program_, target))
+            return false;
+        const auto& literal = node.operands.back();
+        if (literal.op != IrOp::Allocate || !a_.valid(literal.symbol)) return false;
+        const auto cls = a_.symbol(literal.symbol).owner;
+        if (!a_.valid(cls) || !a_.symbol(cls).name.starts_with("$closure")) return false;
+        SymbolId invoke = no_symbol;
+        for (const auto member : a_.dispatch_.declared(cls, "$invoke")) invoke = member;
+        if (invoke == no_symbol || !a_.summary(invoke)) return false;
+        write(values.front(), Reason{"counts a borrow of the owner", node.span, target, std::nullopt});
+        result = apply({invoke}, {values.back(), step(values.front())}, node.span);
+        merge_facts(target, node.span);
+        merge_facts(invoke, node.span);
+        return true;
+    }
+
 public:
     Roots eval(const IrNode& node) {
         effects(node);
@@ -801,6 +850,10 @@ public:
         }
         case IrOp::Call: {
             const auto slots = operands(node, 1);
+            if (Roots borrowed; unique_borrow(node, node.symbol, {slots.begin() + 1, slots.end()}, borrowed)) {
+                merge_optimizer(node.symbol);
+                return typed(node.type, borrowed);
+            }
             const auto result = typed(node.type, apply({node.symbol}, slots, node.span));
             merge_facts(node.symbol, node.span);
             merge_optimizer(node.symbol);
@@ -809,23 +862,33 @@ public:
         case IrOp::VirtualCall: {
             const auto slots = operands(node, 0);
             if (a_.function_value_call(node)) {
+                // A function value whose body is unknown here may write
+                // everything its arguments and its captures reach, and may
+                // return any of it.
                 precise_unknown("calls a function value", node.span);
                 leak_arguments(slots, "passes it to a function value", node.span, no_symbol, 1);
+                write_arguments(slots, "passes it to a function value, which may change it", node.span);
                 impure(Reason{"calls a function value", node.span});
-                return typed(node.type, unknown());
+                return typed(node.type, function_value_result(slots));
             }
             if (!node.operands.empty() && node.operands.front().type.kind == TypeKind::TypeParameter) {
                 // Known only in a specialization, where it is checked.
                 precise_unknown("calls through a type parameter", node.span);
                 leak_arguments(slots, "passes it through a type parameter", node.span);
+                write_arguments(slots, "passes it through a type parameter", node.span);
                 Roots result = fresh();
                 for (const auto& value : slots) result.join(graph(value));
                 return typed(node.type, result);
             }
             const auto targets = a_.targets(node);
+            if (Roots borrowed; targets.size() == 1 && unique_borrow(node, targets.front(), slots, borrowed)) {
+                may(out_.traps, "calls a method, which may reach the frame-depth limit", node.span);
+                return typed(node.type, borrowed);
+            }
             if (targets.empty()) {
                 precise_unknown("calls a method with no known target", node.span);
                 leak_arguments(slots, "passes it to a call with no known target", node.span);
+                write_arguments(slots, "passes it to a call with no known target", node.span);
             } else {
                 may(out_.traps, "calls a method, which may reach the frame-depth limit", node.span);
             }
@@ -848,6 +911,7 @@ public:
                 } else {
                     precise_unknown("makes a host request that has no contract", node.span);
                     leak_arguments(slots, "passes it to a host request that has no contract", node.span);
+                    write_arguments(slots, "passes it to a host request that has no contract", node.span);
                 }
             }
             may(out_.host, "makes a host request", node.span);
@@ -896,8 +960,11 @@ public:
         }
         case IrOp::Spawn:
         case IrOp::TaskScope: {
-            // A task keeps the function value it starts.
-            leak_arguments(operands(node, 0), "starts a task with it", node.span);
+            // A task keeps the function value it starts, and may write what it
+            // captured.
+            const auto started = operands(node, 0);
+            leak_arguments(started, "starts a task with it", node.span);
+            write_arguments(started, "starts a task with it, which may change it", node.span);
             for (const auto& child : node.body) eval(child);
             for (const auto& child : node.alternative) eval(child);
             impure(Reason{"starts or scopes tasks", node.span});
@@ -911,24 +978,31 @@ public:
             impure(Reason{"uses the scheduler operation '" + node.text + "'", node.span});
             return typed(node.type, unknown());
         }
-        case IrOp::CallClosure:
-            leak_arguments(operands(node, 0), "passes it to a function value", node.span, no_symbol, 1);
+        case IrOp::CallClosure: {
+            // As a call of a function value after specialization.
+            const auto slots = operands(node, 0);
+            leak_arguments(slots, "passes it to a function value", node.span, no_symbol, 1);
+            write_arguments(slots, "passes it to a function value, which may change it", node.span);
             for (const auto& child : node.body) eval(child);
             for (const auto& child : node.alternative) eval(child);
             impure(Reason{"calls a function value", node.span});
-            return typed(node.type, unknown());
+            return typed(node.type, function_value_result(slots));
+        }
         case IrOp::ClassHash:
         case IrOp::ClassText:
             children(node);
             impure(Reason{"uses an object's identity", node.span}, true);
             return {};
-        case IrOp::Destroy:
-            // A destructor may keep its receiver.
-            leak_arguments(operands(node, 0), "runs a destructor on it", node.span);
+        case IrOp::Destroy: {
+            // A destructor may keep and change its receiver.
+            const auto destroyed = operands(node, 0);
+            leak_arguments(destroyed, "runs a destructor on it", node.span);
+            write_arguments(destroyed, "runs a destructor on it, which may change it", node.span);
             for (const auto& child : node.body) eval(child);
             for (const auto& child : node.alternative) eval(child);
             impure(Reason{"destroys an object", node.span});
             return {};
+        }
         case IrOp::ReferencePlace:
             // The local escapes as a mutable reference.
             children(node);
@@ -970,9 +1044,68 @@ public:
         case IrOp::Pending:
             // What a return carries; the Return that set it retained it.
             return typed(node.type, out_.result);
-        default:
+        // Control flow: it runs its parts, whose own operations are
+        // evaluated, and keeps nothing itself.
+        case IrOp::Block:
+        case IrOp::Branch:
+        case IrOp::Loop:
+        case IrOp::Break:
+        case IrOp::Continue:
+        case IrOp::Discard:
+        case IrOp::ShortCircuit:
+        case IrOp::ComparisonChain:
+        // Constants.
+        case IrOp::Integer:
+        case IrOp::Float:
+        case IrOp::String:
+        case IrOp::Boolean:
             children(node);
             return typed(node.type, unknown());
+        // Listed as safe: each reads a number, a tag or a type from its
+        // operands, writes nothing and keeps nothing.
+        case IrOp::Length:
+        case IrOp::CollectionVersion:
+        case IrOp::TextLength:
+        case IrOp::TextByteAt:
+        case IrOp::TextEqual:
+        case IrOp::EnumTag:
+        case IrOp::AnyTag:
+        case IrOp::ClassIs:
+        case IrOp::TypeOf:
+        // Listed as safe: each builds a string, which refers to no object.
+        case IrOp::TextSlice:
+        case IrOp::TextFromUtf8:
+        case IrOp::ConcatText:
+        // Listed as safe: each ends the run with its message.
+        case IrOp::Fail:
+        case IrOp::TrapMessage:
+            children(node);
+            return {};
+        // Listed as safe: each computes a value from its operands and writes
+        // nothing; a result that is an object is one of its operands.
+        case IrOp::Unary:
+        case IrOp::Binary:
+        case IrOp::Convert:
+        case IrOp::ReinterpretFloat: {
+            Roots value;
+            for (const auto& child : node.operands) value.join(eval(child));
+            return typed(node.type, value);
+        }
+        default: {
+            // Default-deny: an operation the analysis does not model may
+            // write and keep everything its operands reach.
+            std::vector<Roots> values;
+            for (const auto& child : node.operands) values.push_back(eval(child));
+            for (const auto& child : node.body) eval(child);
+            for (const auto& child : node.alternative) eval(child);
+            const auto what = "gives it to the operation '" + std::string(ir_op_spelling(node.op)) +
+                              "', which the analysis does not model";
+            leak_arguments(values, what, node.span);
+            write_arguments(values, what, node.span);
+            Roots result = unknown();
+            for (const auto& value : values) result.join(graph(value));
+            return typed(node.type, result);
+        }
         }
     }
 };
@@ -1026,6 +1159,14 @@ PurityAnalysis::PurityAnalysis(const IrProgram& program, std::function<bool(Symb
                 roots.inside.insert(k);
             }
         };
+        // Default-deny: code outside the program may write what each
+        // argument reaches.
+        const auto host_writes = [&](const IrSymbol& function, Summary& into) {
+            for (std::size_t k = 1; k <= function.parameters.size(); ++k) {
+                into.writes.emplace(k, Reason{"is code outside the program, which may change it", function.span});
+                into.deep.insert(k);
+            }
+        };
         if (kernel_bound(item)) {
             // Nothing in a call but its own work: it reads its arguments,
             // allocates its result and may trap, and it calls nothing back
@@ -1054,11 +1195,15 @@ PurityAnalysis::PurityAnalysis(const IrProgram& program, std::function<bool(Symb
                 if (contract->traps) summary.traps = request;
                 if (contract->scheduler) summary.scheduler = request;
                 if (contract->retains) all_slots(summary.escapes);
+                // The contract has no writes flag yet, so a host binding
+                // writes what its arguments reach.
+                host_writes(item, summary);
             } else {
                 summary.allocation_unknown = true;
                 for (auto* fact : {&summary.allocates, &summary.traps, &summary.scheduler, &summary.class_init})
                     *fact = Cause{"has no #HostEffects contract", item.span, no_symbol};
                 all_slots(summary.leaks);
+                host_writes(item, summary);
             }
         } else {
             summary.reason = Reason{"is an external function", item.span};
@@ -1067,6 +1212,7 @@ PurityAnalysis::PurityAnalysis(const IrProgram& program, std::function<bool(Symb
                 *fact = Cause{"is an external function with no contract", item.span, no_symbol};
             summary.optimizer = {true, true, true, true};
             all_slots(summary.leaks);
+            host_writes(item, summary);
         }
         summaries_.emplace(id, std::move(summary));
     }
@@ -1242,6 +1388,20 @@ bool PurityAnalysis::immutable(const IrType& type) const {
     const bool result = immutable_type(program_, type);
     immutable_.emplace(key, result);
     return result;
+}
+
+bool PurityAnalysis::keeps_object(SymbolId function, std::size_t slot) const {
+    const auto* found = summary(function);
+    if (!found) return true;
+    const auto direct = [&](const Roots& roots) { return roots.slots.contains(slot); };
+    bool fresh = found->escapes.fresh || found->leaks.fresh || found->result.fresh;
+    if (direct(found->escapes) || direct(found->leaks) || direct(found->result)) return true;
+    for (const auto& [from, linked] : found->links) {
+        if (from != slot && direct(linked)) return true;
+        fresh = fresh || linked.fresh;
+    }
+    // A new object that refers to it, and is itself kept.
+    return fresh && (direct(found->fresh_graph) || direct(found->shared_graph));
 }
 
 bool PurityAnalysis::pure(SymbolId function) const {

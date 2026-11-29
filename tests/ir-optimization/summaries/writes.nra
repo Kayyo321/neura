@@ -1,7 +1,7 @@
 // Functions that each show one shape of the write facts of a summary: a
 // write of a slot's own object, of an object reached from it, the same
 // through an alias and through a call, no write, and a slot handed to a
-// function value, which records no write but leaks the slot.
+// function value, which writes what the slot reaches and leaks it.
 let program = import:Std.Program;
 
 let Node = class (

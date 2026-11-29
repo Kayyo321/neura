@@ -513,6 +513,11 @@ private:
             const auto* summary = known(id) ? purity_.summary(id) : nullptr;
             if (!known(id)) return false; // allocation using the implicit constructor
             if (!summary || slot >= summary->retention.size()) return !symbol(id).has_body;
+            // A closure is kept only when the callee keeps the closure object
+            // itself: a call of it may keep or return what it captured
+            // (purity.hpp, keeps_object), which is not the closure.
+            if (closure && summary->retention[slot] != PurityAnalysis::Retention::NotRetained)
+                return purity_.keeps_object(id, slot);
             switch (summary->retention[slot]) {
             case PurityAnalysis::Retention::Elsewhere: return true;
             case PurityAnalysis::Retention::Unknown: return closure || !symbol(id).has_body;

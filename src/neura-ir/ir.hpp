@@ -440,5 +440,7 @@ IrProgram lower(const std::vector<ParsedFile>& files, LinkedImports linked,
 IrProgram builtin_class_ir();
 IrProgram builtin_reference_ir(const std::string& name, const Span& span);
 void print_ir(std::ostream& output, const IrProgram& program);
+// The text form of an operation in the IR listing.
+std::string_view ir_op_spelling(IrOp op);
 
 } // namespace neura

@@ -241,8 +241,8 @@ private:
             if (invoke == no_symbol || body == bodies.end() || program_.symbols[invoke].parameters.empty()) continue;
             current = &borrow;
             target = program_.symbols[invoke].parameters.front();
-            if (reading(borrow)) read_only(purity, invoke, borrow, target);
             walker.walk(body->second->instructions, 0, {target});
+            if (reading(borrow)) read_only(purity, invoke, borrow, target);
         }
     }
 
@@ -273,8 +273,9 @@ private:
         // A named function's closure calls it at the name, which the
         // callback's own span already shows.
         if (through.empty() || first.offset != borrow.literal->span.offset) {
-            changed(first, through.empty() ? std::string("changed here")
-                                           : "changed by the call of '" + through.front() + "' here",
+            changed(first, through.empty()             ? std::string("changed here")
+                           : through.front() == "$invoke" ? std::string("changed by the callback this call runs")
+                                                          : "changed by the call of '" + through.front() + "' here",
                     borrow, target, through.empty() ? std::optional<Span>{} : std::optional<Span>{reason.span});
         }
         changed(reason.span, "changed here, by '" + through.front() + "'", borrow, target);
@@ -313,6 +314,7 @@ private:
         case Escape::KeptByClosure: how = "captured by a function value whose body keeps it"; break;
         case Escape::Task: how = "captured by a task"; break;
         case Escape::ReturnedToCallee: how = "captured by a function value that returns it to '" + callee + "'"; break;
+        case Escape::Unlisted: how = "given to an operation the check does not follow ('" + callee + "')"; break;
         }
         const auto& item = program_.symbols[target].name;
         throw Diagnostic(at, "'" + item + "' is lent to this " + name + " callback and cannot be " + how)

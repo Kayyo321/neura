@@ -345,6 +345,8 @@ void print_nodes(std::ostream& output, const std::vector<IrNode>& nodes, std::si
 
 } // namespace
 
+std::string_view ir_op_spelling(IrOp op) { return spelling(op); }
+
 void print_ir(std::ostream& output, const IrProgram& program) {
     output << "neura.ir\nsymbols {\n";
     for (SymbolId id = 0; id < program.symbols.size(); ++id) {
