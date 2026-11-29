@@ -1,4 +1,5 @@
 #include "class_hooks.hpp"
+#include "scoped_resources.hpp"
 #include "hook_arguments.hpp"
 
 #include "attributes.hpp"
@@ -553,6 +554,10 @@ void elaborate_class_hooks(IrProgram& program) {
     check_pure_tags(program, {}, true);
     check_task_safety(program);
     check_ownership(program);
+    // A `using` resource's escape (E0475) is checked in lowering, before
+    // events exist; a get or set clause that the resource's reads and
+    // stores run can keep it, so the walk runs again over the events.
+    check_scoped_resources(program, {});
 }
 
 } // namespace neura

@@ -1,0 +1,11 @@
+error[E0475]: 'source' is closed at the end of its 'using' block and cannot be retained by 'the get clause of Resource'
+  --> $DIR/using-kept-by-a-get-clause.nra:22:9
+   |
+21 |     using (source = new Resource()) {
+   |     ----- 'source' is bound here, and closed when this block is left
+22 |         source.flush();
+   |         ^^^^^^
+   |
+   = help: use the resource inside the block, or keep what it produced instead of the resource
+
+For more information about this error, try `neura explain E0475`.
