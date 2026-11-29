@@ -359,6 +359,30 @@ bool EscapeWalker::expression(const IrNode& node) {
         }
         return held && holds(node.type);
     }
+    // A value member runs the members of the objects inside the value, such
+    // as a class's own to_string or equals, which may keep what they reach.
+    case IrOp::ValueEquals:
+    case IrOp::ValueHash:
+    case IrOp::ValueText: {
+        bool held = false;
+        for (const auto& operand : node.operands) held = expression(operand) || held;
+        if (!held || node.operands.empty()) return false;
+        bool deferred = false;
+        const auto members = dispatch_.value_members(node.operands.front().type, node.op, deferred);
+        if (deferred) escape(Escape::Unlisted, node.span, std::string(ir_op_spelling(node.op)));
+        for (const auto member : members) {
+            IrNode call;
+            call.symbol = member;
+            const auto slots = member < program_.symbols.size() ? symbol(member).parameters.size() + 1 : 1;
+            for (std::size_t slot = 0; slot < slots; ++slot) {
+                const auto kind = retention(call, slot, false);
+                if (kind != Retention::NotRetained && kind != Retention::ByResult)
+                    escape(Escape::Retained, node.span, member < program_.symbols.size() ? symbol(member).name : "?");
+            }
+        }
+        // A string, a bool or a hash.
+        return false;
+    }
     // Listed as safe: each reads a number, a tag, a type or an identity from
     // its operands, or builds a string, and keeps none of them.
     case IrOp::Length:
