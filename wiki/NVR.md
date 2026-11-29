@@ -427,6 +427,8 @@ The optional `NAME` section gives tools the source names of image entities. It i
 
 Names are qualified source names, such as `Objects.Counter.bump`, or descriptions of generated functions, such as `Counter.init` and `string +`.
 
+Every record must name an entity of the image: `index` is below the image's count of functions, layouts or globals, a field's `sub` is below its layout's field count, a slot's `sub` is below its function's frame size, and `sub` is zero for the other kinds. A section with a record that does not, or that is truncated, has trailing bytes or an unknown kind, is unreadable as a whole, and tools show no names. The loader does not check the section, so the image loads and runs the same either way.
+
 ### Lift hints
 
 The optional `LIFT` section records, for blocks whose graphs have neurons, the typed operations the converter built each graph from ([Execution tiers](NVM#execution-tiers)). It is a hint, never evidence. The loader keeps it as raw bytes without interpreting it, the section raises no format version, and a loader that does not know it skips it. A runtime that uses it proves every hinted form exactly as it proves a form it found itself: regenerating the block from the form must reproduce the block and its graph, and an overflow analysis of the graph must show that reference evaluation cannot overflow and that every output lane is 0 or 1. A wrong, stale, or malicious hint can only leave its block on the reference evaluator. Execution never depends on the section, the decompiler does not read it, and `neura build --no-lift-hints` omits it; so does `neura build --native --no-lift-hints` of an image already built.

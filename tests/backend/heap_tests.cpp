@@ -3,6 +3,7 @@
 // sweeping, and the cell accounting of each kind.
 
 #include "ir-optimization/support.hpp"
+#include "nvm/addressable.hpp"
 #include "nvm/heap.hpp"
 
 #include <algorithm>
@@ -1100,6 +1101,44 @@ NEURA_TEST(heap, a_heap_over_several_chunks_checks_consistent) {
         if (i % 500 == 499) check(heap.check().empty(), "consistent after " + std::to_string(i) + ": " + heap.check());
     }
     check(heap.check().empty(), "consistent at the end: " + heap.check());
+}
+
+// The size arithmetic every heap allocation goes through
+// (docs/lang/Collections.md "Indexing and safety"; docs/design/MemorySafety031.md,
+// gap 13): a count, a width and a prefix whose bytes would pass PTRDIFF_MAX,
+// a sum past its limit, and growth past its limit throw instead of wrapping.
+NEURA_TEST(heap, size_arithmetic_refuses_what_would_wrap) {
+    namespace d = nvm::detail;
+    const auto max = d::addressable_bytes;
+    const auto throws = [](auto f) {
+        try {
+            f();
+        } catch (const std::bad_array_new_length&) {
+            return true;
+        }
+        return false;
+    };
+    check_equal(d::allocation_bytes(3, 8, 16), std::size_t{40}, "an ordinary size");
+    check_equal(d::allocation_bytes(max / 8, 8), max / 8 * 8, "the largest whole count of words");
+    check(throws([&] { d::allocation_bytes(max / 8 + 1, 8); }), "one word more");
+    check(throws([&] { d::allocation_bytes(max / 8, 8, 8); }), "the largest count plus a prefix");
+    check(throws([&] { d::allocation_bytes(std::numeric_limits<std::size_t>::max(), 1); }), "a count past every size");
+    check(throws([&] { d::allocation_bytes(0, 8, max + 1); }), "a prefix past PTRDIFF_MAX");
+    check_equal(d::allocation_bytes(std::numeric_limits<std::size_t>::max(), 0), std::size_t{0}, "a width of zero");
+    check_equal(d::add_elements(5, 6, 11), std::size_t{11}, "a sum at its limit");
+    check(throws([&] { d::add_elements(5, 7, 11); }), "a sum past its limit");
+    check(throws([&] { d::add_elements(12, 0, 11); }), "a start past its limit");
+    check(throws([&] { d::add_elements(1, std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()); }),
+          "a sum that would wrap");
+    check_equal(d::grow_capacity(4, 5, 4, 100), std::size_t{8}, "growth doubles");
+    check_equal(d::grow_capacity(60, 61, 4, 100), std::size_t{100}, "growth stops at its limit");
+    check(throws([&] { d::grow_capacity(60, 101, 4, 100); }), "a request past the limit");
+    // The element limit is the C++ library's vector limit, which can exceed
+    // what eight-byte elements can address: such a size is refused by the
+    // arithmetic above (a fail-stop), never wrapped.
+    const auto at_limit = nvm::Heap::max_elements();
+    check(at_limit <= (max - 64) / 8 || throws([&] { d::allocation_bytes(at_limit, 8, 64); }),
+          "an eight-byte collection at the element limit is addressable or refused");
 }
 
 } // namespace neura::testing

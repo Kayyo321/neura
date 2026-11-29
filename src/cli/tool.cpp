@@ -1,5 +1,7 @@
 #include "tool.hpp"
 
+#include "platform/host_memory.hpp"
+
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -141,6 +143,9 @@ fs::path executable_path(const fs::path& launch) {
 }
 
 Start start(const Tool& tool, int argc, char** argv) {
+    // Before anything allocates: running out of host memory ends the tool
+    // with one diagnostic and status (docs/runtime/NVM.md, "Host memory").
+    platform::end_process_when_host_memory_runs_out();
     Start result;
 #ifdef _WIN32
     set_up_windows_process();
