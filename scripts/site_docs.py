@@ -62,9 +62,18 @@ NEURA_KEYWORDS = {
 NEURA_TOKEN = re.compile(
     r'(?P<c>//[^\n]*|/\*.*?\*/)|(?P<s>"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')'
     r"|(?P<t>#(?:\[\s*)?[A-Za-z_][A-Za-z0-9_]*)"
-    r"|(?P<n>\b\d[\d_]*(?:\.\d+)?\b)|(?P<w>\b[A-Za-z_][A-Za-z0-9_]*\b)",
+    r"|(?P<n>\b\d[\d_]*(?:\.\d+)?\b)|(?P<w>\b[A-Za-z_][A-Za-z0-9_]*\b)"
+    r"|(?P<o>->|=>|[=!<>]=|&&|\|\||[-+*/%=<>!&|^~?])",
     re.DOTALL,
 )
+# How the highlighter sorts keywords, as an editor theme does (the grammar in neura-vscode): control flow and the
+# word operators apart from declarations, and the constant values apart from both.
+CONTROL_KEYWORDS = {"if", "else", "while", "do", "for", "in", "break", "continue", "return", "match",
+                    "and", "or", "not", "as", "is", "typeof"}
+CONSTANT_KEYWORDS = {"true", "false", "nil"}
+PRIMITIVE_TYPE = re.compile(r"u?int(?:8|16|32|64)?|byte|float(?:16|32|64)?|bfloat16|bool|string|void")
+# A name that is called, or bound to a function: `name(` or `name = func`.
+CALLED = re.compile(r"\s*(?:\(|=\s*func\b)")
 # The word of an accessor clause (Types.md, Accessors), followed by its colon.
 ACCESSOR_CLAUSE = re.compile(r"(?:get|set)\s*:")
 # References that a page or stylesheet loads, which `fingerprint` versions.
@@ -81,7 +90,7 @@ Report = Callable[[str, int, str], None]
 
 
 def highlight(language: str, source: str) -> str | None:
-    """Neura source as HTML with comments, strings, numbers, and keywords marked."""
+    """Neura source as HTML with comments, strings, numbers, keywords, types, calls, tags, and operators marked."""
     if language not in ("neura", "nra"):
         return None
     out, position = [], 0
@@ -97,10 +106,19 @@ def highlight(language: str, source: str) -> str | None:
         if (kind == "w" and text in ("get", "set") and ACCESSOR_CLAUSE.match(source, match.start())
                 and re.search(r"\|\s*$", source[:match.start()])):
             keyword = True
-        if kind == "w" and not keyword:
-            out.append(html.escape(text, quote=False))
-        else:
-            out.append(f'<span class="{"k" if kind in ("w", "t") else kind}">{html.escape(text, quote=False)}</span>')
+        shown = html.escape(text, quote=False)
+        if kind == "w" and keyword:
+            kind = "b" if text in CONSTANT_KEYWORDS else "kc" if text in CONTROL_KEYWORDS else "k"
+        elif kind == "w":
+            if PRIMITIVE_TYPE.fullmatch(text) or text[0].isupper():
+                kind = "ty"
+            elif CALLED.match(source, match.end()):
+                kind = "f"
+            else:
+                out.append(shown)
+                position = match.end()
+                continue
+        out.append(f'<span class="{kind}">{shown}</span>')
         position = match.end()
     out.append(html.escape(source[position:], quote=False))
     return "".join(out)
