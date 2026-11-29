@@ -183,6 +183,70 @@ def handoff_server(neura, openssl, certificate, key, root):
             server.kill()
 
 
+def h2_timeouts_server(neura, certificate, key, root):
+    """The HTTP/2 server's preface and idle timeouts over TLS (loopback/h2-timeouts.nra): a client that sends no
+    preface is closed after the 300 ms preface timeout, and one that sends its preface and SETTINGS, acknowledges
+    the server's and then stays silent is closed after the 600 ms idle timeout with a GOAWAY."""
+    image = root / "h2-timeouts.nvr"
+    run([str(neura), "build", str(pathlib.Path(__file__).with_name("loopback") / "h2-timeouts.nra"), "-o", str(image)])
+    server = subprocess.Popen([str(neura), "run", str(image), "--", str(certificate), str(key)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        address = server.stdout.readline().strip()
+        if not address.startswith("127.0.0.1:"):
+            server.kill()
+            raise AssertionError(f"invalid Neura server address: {address!r}\n{server.stderr.read()}")
+        host, port = address.split(":")
+        context = ssl.create_default_context(cafile=str(certificate))
+        context.set_alpn_protocols(["h2"])
+
+        def open_tls():
+            connection = context.wrap_socket(socket.create_connection((host, int(port)), timeout=5),
+                                             server_hostname="localhost")
+            assert connection.selected_alpn_protocol() == "h2", connection.selected_alpn_protocol()
+            return connection
+
+        def read_to_end(connection, data=b""):
+            # The server must end the connection within the socket timeout; a timeout here is a failure.
+            while True:
+                try:
+                    chunk = connection.recv(4096)
+                except (ConnectionResetError, ssl.SSLEOFError, ssl.SSLZeroReturnError):
+                    return data
+                if not chunk:
+                    return data
+                data += chunk
+
+        def frame_types(data):
+            types, at = [], 0
+            while at + 9 <= len(data):
+                size = int.from_bytes(data[at:at + 3], "big")
+                types.append((data[at + 3], data[at + 4]))
+                at += 9 + size
+            return types
+
+        with open_tls() as silent:
+            read_to_end(silent)
+        print("PASS h2 timeouts: a TLS client without a preface is closed after the preface timeout")
+
+        with open_tls() as idle:
+            idle.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + bytes(9)[:3] + b"\x04" + bytes(5))
+            data = b""
+            while (4, 0) not in frame_types(data):
+                chunk = idle.recv(4096)
+                assert chunk, ("the server ended before its SETTINGS", data)
+                data += chunk
+            idle.sendall(b"\x00\x00\x00\x04\x01\x00\x00\x00\x00")
+            types = frame_types(read_to_end(idle, data))
+        assert (7, 0) in types, ("no GOAWAY before the idle close", types)
+        print("PASS h2 timeouts: an idle TLS connection gets a GOAWAY and is closed after the idle timeout")
+        output, error = server.communicate(timeout=20)
+        assert server.returncode == 0 and output.splitlines()[-1:] == ["done"], (output, error)
+    finally:
+        if server.poll() is None:
+            server.kill()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--neura", type=pathlib.Path, required=True)
@@ -211,6 +275,7 @@ def main():
         runner = [str(args.neura), "run", str(image)]
         buffered_server(runner, args.openssl, certificate, key, client_certificate, client_key)
         handoff_server(args.neura, args.openssl, certificate, key, root)
+        h2_timeouts_server(args.neura, certificate, key, root)
         trace = root / "tls.trace"
         cases = {"round-trip": "pong", "orderly-close": "end", "untrusted": "PermissionDenied",
                  "wrong-name": "PermissionDenied", "handshake-timeout": "TimedOut", "truncated-record": "ConnectionReset",

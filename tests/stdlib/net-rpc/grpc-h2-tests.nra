@@ -586,4 +586,98 @@ let GrpcH2Tests = module (
             _ => false,
         });
     };
+
+    // A server that refuses the first stream: it answers the client's preface with an empty SETTINGS and an ACK,
+    // reads until the client's HEADERS, then sends RST_STREAM REFUSED_STREAM (7) on that stream and waits for the
+    // client to close.
+    let refuser = func(listener: listeners.TcpListener) -> string {
+        match (listener.accept()) {
+            result.Result.Ok(stream) => {
+                stream.read_timeout = duration.of_seconds(5);
+                let seen: uint8[list] = new;
+                let headers_stream = -1;
+                while (headers_stream < 0) {
+                    match (stream.read(4096)) {
+                        result.Result.Ok(chunk) => {
+                            if (chunk.length == 0) {
+                                return "the client closed first";
+                            }
+                            for (let b in chunk) {
+                                seen.append(b);
+                            }
+                        },
+                        result.Result.Err(problem) => {
+                            return "read failed " + problem.to_string();
+                        },
+                    }
+                    // Frames follow the 24-octet client preface.
+                    let at = 24;
+                    while (headers_stream < 0 && at + 9 <= seen.length) {
+                        last size = ((seen[at] as int) << 16) | ((seen[at + 1] as int) << 8) | (seen[at + 2] as int);
+                        if (seen[at + 3] == 1) {
+                            headers_stream = (((seen[at + 5] as int) & 127) << 24) | ((seen[at + 6] as int) << 16)
+                                | ((seen[at + 7] as int) << 8) | (seen[at + 8] as int);
+                        }
+                        at = at + 9 + size;
+                    }
+                }
+                last reply = frame(4, 0, 0, new);
+                for (let b in frame(4, 1, 0, new)) {
+                    reply.append(b);
+                }
+                for (let b in frame(3, 0, headers_stream, new([0, 0, 0, 7]))) {
+                    reply.append(b);
+                }
+                let _ = stream.write(reply);
+                let open = true;
+                while (open) {
+                    match (stream.read(4096)) {
+                        result.Result.Ok(chunk) => {
+                            open = chunk.length > 0;
+                        },
+                        result.Result.Err(_) => {
+                            open = false;
+                        },
+                    }
+                }
+                let _ = stream.close();
+                return "refused stream " + headers_stream.to_string();
+            },
+            result.Result.Err(problem) => {
+                return "accept failed " + problem.to_string();
+            },
+        }
+    };
+
+    let call_refused = func(port: int) -> string {
+        match (grpc.connect("127.0.0.1:" + port.to_string(), grpc.Protocol.Http2, false, "proto")) {
+            result.Result.Ok(channel) => {
+                last outcome = match (channel.unary(echo_path(), strings.to_bytes("x"), meta.empty(), no_timeout())) {
+                    result.Result.Ok(_) => "answered",
+                    result.Result.Err(problem) => statuses.number(statuses.of_error(problem).code).to_string(),
+                };
+                let _ = channel.close();
+                return outcome;
+            },
+            result.Result.Err(problem) => {
+                return "connect failed " + problem.to_string();
+            },
+        }
+    };
+
+    // RST_STREAM REFUSED_STREAM keeps its code through PeerReset: the call fails with UNAVAILABLE (14), which a
+    // client may retry, not INTERNAL (13) as an unknown reset would.
+    export let test_refused_stream_is_unavailable = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let served = "";
+        let outcome = "";
+        scope {
+            last client = spawn call_refused(listener.local_port);
+            served = refuser(listener);
+            outcome = client.join();
+        }
+        let _ = listener.close();
+        test.assert_equal_string("refused stream 1", served);
+        test.assert_equal_string("14", outcome);
+    };
 );
