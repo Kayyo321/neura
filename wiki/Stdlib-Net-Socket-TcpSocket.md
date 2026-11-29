@@ -37,7 +37,7 @@ The following public declarations are taken from the module source; each links t
 - **TcpSocket.TcpSocket** · [`export let set_read_timeout = func(timeout: Duration)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/tcp-socket.nra#L89)
   Sets the read timeout. A negative timeout traps with "invalid argument: negative timeout".
 - **TcpSocket.TcpSocket** · [`export let peer_address = func -> Optional<SocketAddr>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/tcp-socket.nra#L94)
-  The peer this socket dialed, or `None` for an accepted socket (not reported by the host).
+  The peer this socket dialed or was accepted from, or `None` when the host reported none.
 - **TcpSocket.TcpSocket** · [`export let local_port = func -> Result<int>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/tcp-socket.nra#L98)
   The local port, from the host. Works today. Tagged `#NoDiscard`.
 - **TcpSocket.TcpSocket** · [`export let local_address = func -> Result<SocketAddr>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/tcp-socket.nra#L109)
@@ -54,11 +54,11 @@ The following public declarations are taken from the module source; each links t
   Sends all bytes with the platform's copy-avoidance mechanism when available. The host copies the Neura value at the boundary. Partial sends share one 30-second deadline. On failure the typed I/O error includes the number of bytes already accepted. Tagged `#NoDiscard`.
 - **TcpSocket.TcpSocket** · [`export let close = func -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/tcp-socket.nra#L237)
   Releases the connection, as `TcpStream.close`. Closing again returns Ok.
-- **TcpSocket.TcpSocket** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/tcp-socket.nra#L243)
-  Text such as "TcpSocket(to 127.0.0.1:8080)" or "TcpSocket(accepted on 127.0.0.1:9000)".
-- **TcpSocket** · [`export let connect = func(address: SocketAddr, timeout: Duration) -> Result<TcpSocket>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/tcp-socket.nra#L252)
+- **TcpSocket.TcpSocket** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/tcp-socket.nra#L244)
+  Text such as "TcpSocket(to 127.0.0.1:8080)", naming the peer, dialed or accepted, or "TcpSocket(accepted on 127.0.0.1:9000)" for an accepted socket whose peer the host did not report.
+- **TcpSocket** · [`export let connect = func(address: SocketAddr, timeout: Duration) -> Result<TcpSocket>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/tcp-socket.nra#L253)
   Connects to `address`, waiting at most `timeout` (zero waits without limit). A negative timeout traps with "invalid argument: negative timeout". Tagged `#NoDiscard`.
-- **TcpSocket** · [`export let connect_with = func(address: SocketAddr, timeout: Duration, options: SocketOptions) -> Result<TcpSocket>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/tcp-socket.nra#L260)
+- **TcpSocket** · [`export let connect_with = func(address: SocketAddr, timeout: Duration, options: SocketOptions) -> Result<TcpSocket>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/tcp-socket.nra#L261)
   Connects to `address` with an option set built for `SocketKind.TcpStream` (another kind traps). With multipath the socket is created with Multipath TCP when the host supports it. The other options are applied after the connection is made; if that fails the socket is closed and the error returned. Tagged `#NoDiscard`.
 <!-- END SOURCE API -->
 

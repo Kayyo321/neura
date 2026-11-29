@@ -49,7 +49,8 @@ export let AcceptedConnection = module (
         export last kind: ConnectionKind;
         /// @brief The host's connection ID, never reused within a run.
         export last id: int64;
-        /// @brief The address text used in error messages.
+        /// @brief The peer the accept reported, `address:port` with an IPv6 address in brackets, or "" when the
+        /// host reported none. The adopted stream's text and error messages use it.
         export last label: string;
         /// @brief For TLS, the certificate file of the acceptor's `TlsConfig`; empty for TCP. The TLS fields fix
         /// the server handshake that `TlsStream.adopt` runs.

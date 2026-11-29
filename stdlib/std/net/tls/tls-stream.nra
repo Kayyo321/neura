@@ -9,6 +9,7 @@ let.promote _ = import:Std.Core.Optional;
 let.promote _ = import:Std.Core.Result;
 let socket = import:Std.Net.Internal.Socket;
 let.promote _ = import:Std.Net.Core.SocketAddr;
+let socket_addrs = import:Std.Net.Core.SocketAddr;
 let.promote _ = import:Std.Net.Socket.StreamSocket;
 let support = import:Std.Net.Socket.Internal.Support;
 let.promote _ = import:Std.Core.Unit;
@@ -180,7 +181,8 @@ export let TlsStream = module (
             };
         };
 
-        /// @brief The dialed peer, or `None` for an accepted stream (not reported by the host).
+        /// @brief The dialed peer; for a stream adopted from `TlsAcceptor.accept_handle`, the peer its accept
+        /// reported; `None` for a stream from `TlsAcceptor.accept`, whose host service reports no peer.
         export let peer_address = func -> Optional<SocketAddr> => peer;
 
         /// @brief The underlying socket's local address.
@@ -276,8 +278,13 @@ export let TlsStream = module (
         match (outcome) {
             host.TlsOutcome.Ok(opened) => {
                 let [stream, selected] = opened;
+                // The label is the peer that TlsAcceptor.accept_handle's accept reported, or "" when none.
+                last peer = match (socket_addrs.parse(connection.label)) {
+                    Result.Ok(reported) => Optional<SocketAddr>.Some(reported),
+                    Result.Err(_) => Optional<SocketAddr>.None,
+                };
                 return Result<TlsStream>.Ok(
-                    new TlsStream(new socket.Handle(stream, connection.label), Optional<SocketAddr>.None, selected, true));
+                    new TlsStream(new socket.Handle(stream, connection.label), peer, selected, true));
             },
             host.TlsOutcome.Error(code) => {
                 // The host closes the socket once the handshake has it; a failure before that, such as an

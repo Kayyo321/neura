@@ -84,13 +84,14 @@ endfunction()
 # ---------------------------------------------------------------------------
 # The echo service.
 run_all(echo --allow-net)
-foreach(service IN ITEMS connect accept read write)
+foreach(service IN ITEMS connect read write)
     if(NOT trace MATCHES "\nrequest neura[.]net[.]${service} 2 ")
         message(FATAL_ERROR "echo: the trace holds no version 2 ${service} request")
     endif()
 endforeach()
-if(NOT trace MATCHES "\nrequest neura[.]net[.]accept 2 \\[[0-9]+\\] task [0-9]+ tick [0-9]+ cancellable\nok [0-9]+\n")
-    message(FATAL_ERROR "echo: the accepts are not recorded as cancellable overlapping requests\n${trace}")
+# Accepts use version 3, whose answer holds the peer: the trace records it, and the replays above handed it back.
+if(NOT trace MATCHES "\nrequest neura[.]net[.]accept 3 \\[[0-9]+\\] task [0-9]+ tick [0-9]+ cancellable\nok \\[[0-9]+, \"127[.]0[.]0[.]1\", [0-9]+\\]\n")
+    message(FATAL_ERROR "echo: the accepts are not recorded as cancellable overlapping version 3 requests with the peer\n${trace}")
 endif()
 
 # The same program without the capability fails loudly: nothing is served.

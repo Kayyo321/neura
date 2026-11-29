@@ -13,13 +13,17 @@ let.promote _ = import:Std.Core.Unit;
 /// with Closed.
 ///
 /// Overlap and cancellation (Concurrency.md section 10.4). In a program with tasks, `accept` overlaps: the
-/// calling task waits for a connection and the other tasks run. It uses version 2 of its host service, so
+/// calling task waits for a connection and the other tasks run. It uses version 3 of its host service, so
 /// cancelling the task's scope while it waits ends it with an Io error of kind Cancelled, unless a connection
 /// arrived first, in which case `accept` returns that stream. A cancelled `accept` takes no connection from the
 /// queue. `bind` and `close` do not wait and are not cancellable. Without tasks `accept` waits as before.
 ///
 /// `accept_handle` accepts the same way but returns an `AcceptedConnection`, which crosses a spawn, so one task
 /// can accept while other tasks each serve a connection of their own (Concurrency.md section 8.4).
+///
+/// An accepted stream names its peer, as the host's accept reported it (version 3 of its service): its text, in
+/// `to_string` and in error messages, is the peer's `address:port`, an IPv6 address in brackets, and an
+/// `AcceptedConnection`'s `label` is the same text.
 /// @see [Std.Net.TcpListener](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-TcpListener)
 .Since("0.1.0")
 export let TcpListener = module (
@@ -33,8 +37,11 @@ export let TcpListener = module (
     let listen_socket = func(host: string, port: int) -> IdOutcome host("neura.net.listen", 1);
     /// @brief Queries the provider for the actual bound port.
     let socket_port = func(socket: int64) -> PortOutcome host("neura.net.local_port", 1);
-    /// @brief Waits for the provider to accept a connection. Overlapping and cancellable (version 2).
-    let accept_socket = func(listener: int64) -> IdOutcome host("neura.net.accept", 2);
+    /// @brief Carries an accepted stream's ID and its peer's numeric address and port, or a provider error code.
+    let PeerOutcome = enum (Ok([int64, string, int]), Error(uint32));
+    /// @brief Waits for the provider to accept a connection, with the peer it reported. Overlapping and
+    /// cancellable (version 3).
+    let accept_socket = func(listener: int64) -> PeerOutcome host("neura.net.accept", 3);
     /// @brief Requests that the provider release the socket handle.
     let close_socket = func(socket: int64) -> DoneOutcome host("neura.net.close", 1);
 
@@ -79,8 +86,8 @@ export let TcpListener = module (
         export let accept = func -> Result<TcpStream> {
             return Result<TcpStream>.Err(bytes.closed("listener", handle.address)) unless open_now;
             return match (accept_socket(handle.id)) {
-                IdOutcome.Ok(id) => Result<TcpStream>.Ok(new TcpStream(new socket.Handle(id, ""))),
-                IdOutcome.Error(code) => Result<TcpStream>.Err(host_error.io(code, "accept failed", handle.address)),
+                PeerOutcome.Ok(accepted) => Result<TcpStream>.Ok(new TcpStream(peer_handle(accepted))),
+                PeerOutcome.Error(code) => Result<TcpStream>.Err(host_error.io(code, "accept failed", handle.address)),
             };
         };
 
@@ -91,19 +98,18 @@ export let TcpListener = module (
         export let accept_handle = func -> Result<AcceptedConnection> {
             return Result<AcceptedConnection>.Err(bytes.closed("listener", handle.address)) unless open_now;
             handoff.check_limit(handoff.KindTcp, handle.id, max_unadopted, handle.address)?;
-            last id: int64;
+            last opened: socket.Handle;
             match (accept_socket(handle.id)) {
-                IdOutcome.Ok(accepted) => {
-                    id = accepted;
+                PeerOutcome.Ok(accepted) => {
+                    opened = peer_handle(accepted);
                 },
-                IdOutcome.Error(code) => {
+                PeerOutcome.Error(code) => {
                     return Result<AcceptedConnection>.Err(host_error.io(code, "accept failed", handle.address));
                 },
             }
-            return match (handoff.detach(handoff.KindTcp, id, handle.id)) {
-                host.DoneOutcome.Ok => Result<AcceptedConnection>.Ok(
-                    new AcceptedConnection(new socket.Handle(id, ""))),
-                host.DoneOutcome.Error(code) => detach_failed(id, code, handle.address),
+            return match (handoff.detach(handoff.KindTcp, opened.id, handle.id)) {
+                host.DoneOutcome.Ok => Result<AcceptedConnection>.Ok(new AcceptedConnection(opened)),
+                host.DoneOutcome.Error(code) => detach_failed(opened.id, code, handle.address),
             };
         };
 
@@ -140,6 +146,12 @@ export let TcpListener = module (
             PortOutcome.Ok(bound) => Result<TcpListener>.Ok(new TcpListener(new socket.Handle(id, address), bound)),
             PortOutcome.Error(code) => close_after(id, code, address),
         };
+    };
+
+    /// @brief The handle of an accepted stream, labelled with its peer.
+    let peer_handle = func(accepted: [int64, string, int]) -> socket.Handle {
+        let [id, address, port] = accepted;
+        return new socket.Handle(id, socket.peer_label(address, port));
     };
 
     /// @brief Closes a connection the host refused to mark unadopted, then reports the error.

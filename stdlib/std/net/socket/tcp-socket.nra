@@ -16,9 +16,9 @@ let.promote _ = import:Std.Core.Unit;
 /// `StreamSocket` and `Std.Net.Transport` contracts. Needs the net capability.
 ///
 /// Reading, writing, the read timeout and close are those of the underlying `TcpStream`, so they overlap and
-/// cancel as its documentation describes. `connect` and `TcpConnector` know the peer they dialed; a socket that
-/// `TcpServer.accept` returned has no known peer address in Neura 0.3.0 (the host's accept service reports
-/// none), and `peer_address` is then `None`. `local_port` and `local_address` report the socket's own address.
+/// cancel as its documentation describes. `connect` and `TcpConnector` know the peer they dialed, and a socket
+/// that `TcpServer.accept` returned has the peer that the host's accept reported (since 0.3.1; `None` when the
+/// host reported no numeric address). `local_port` and `local_address` report the socket's own address.
 /// The host applies socket options and handles half-close. After close every
 /// operation except close fails with Closed.
 /// @see [Std.Net.Socket.TcpSocket](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Socket-TcpSocket)
@@ -90,7 +90,7 @@ export let TcpSocket = module (
             stream.read_timeout = timeout;
         };
 
-        /// @brief The peer this socket dialed, or `None` for an accepted socket (not reported by the host).
+        /// @brief The peer this socket dialed or was accepted from, or `None` when the host reported none.
         export let peer_address = func -> Optional<SocketAddr> => peer;
 
         /// @brief The local port, from the host. Works today.
@@ -239,7 +239,8 @@ export let TcpSocket = module (
             return stream.close();
         };
 
-        /// @brief Text such as "TcpSocket(to 127.0.0.1:8080)" or "TcpSocket(accepted on 127.0.0.1:9000)".
+        /// @brief Text such as "TcpSocket(to 127.0.0.1:8080)", naming the peer, dialed or accepted, or
+        /// "TcpSocket(accepted on 127.0.0.1:9000)" for an accepted socket whose peer the host did not report.
         export let.override to_string = func -> string => match (peer) {
             Optional.Some(address) => "TcpSocket(to " .. address.to_string() .. ")",
             Optional.None => "TcpSocket(accepted on " .. label .. ")",

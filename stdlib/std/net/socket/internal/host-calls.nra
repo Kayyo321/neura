@@ -26,6 +26,9 @@ export let HostCalls = module (
     export let TlsOutcome = enum (Ok([int64, string]), Error(uint32));
     /// @brief A numeric address (or Unix path) and port, or an unsigned host error code.
     export let AddressOutcome = enum (Ok([string, int]), Error(uint32));
+    /// @brief An accepted stream's ID and its peer's numeric address (or Unix path, empty when unnamed) and port,
+    /// or an unsigned host error code.
+    export let PeerOutcome = enum (Ok([int64, string, int]), Error(uint32));
     /// @brief Coalesced datagrams, the sender's address and port, and the segment size, or an unsigned host
     /// error code.
     export let CoalescedOutcome = enum (Ok([uint8[list], string, int, int]), Error(uint32));
@@ -64,8 +67,9 @@ export let HostCalls = module (
     export let listen = func(host: string, port: int) -> IdOutcome host("neura.net.listen", 1);
     /// @brief The bound port of a socket (getsockname).
     export let local_port = func(socket: int64) -> CountOutcome host("neura.net.local_port", 1);
-    /// @brief Accepts one stream from a listener. Overlapping and cancellable (version 2).
-    export let accept = func(listener: int64) -> IdOutcome host("neura.net.accept", 2);
+    /// @brief Accepts one stream from a listener, with the peer the accept reported. Overlapping and cancellable
+    /// (version 3).
+    export let accept = func(listener: int64) -> PeerOutcome host("neura.net.accept", 3);
     /// @brief Releases any socket ID.
     export let close = func(socket: int64) -> DoneOutcome host("neura.net.close", 1);
 

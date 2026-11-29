@@ -100,11 +100,14 @@ export let TlsAcceptor = module (
             handoff.check_limit(handoff.KindTcp, id, max_unadopted, bound.to_string())?;
             last nanos = support.timeout_nanos(config.handshake_timeout);
             last accepted: int64;
+            last peer: string;
             match (host.accept(id)) {
-                host.IdOutcome.Ok(connection) => {
-                    accepted = connection;
+                host.PeerOutcome.Ok(connection) => {
+                    let [connection_id, address, port] = connection;
+                    accepted = connection_id;
+                    peer = socket.peer_label(address, port);
                 },
-                host.IdOutcome.Error(code) => {
+                host.PeerOutcome.Error(code) => {
                     return Result<AcceptedConnection>.Err(host_error.io(code, "accept failed", bound.to_string()));
                 },
             }
@@ -115,7 +118,7 @@ export let TlsAcceptor = module (
                     return Result<AcceptedConnection>.Err(host_error.io(code, "accept failed", bound.to_string()));
                 },
             }
-            return Result<AcceptedConnection>.Ok(new AcceptedConnection(new socket.Handle(accepted, bound.to_string()),
+            return Result<AcceptedConnection>.Ok(new AcceptedConnection(new socket.Handle(accepted, peer),
                 config.certificate_file, config.key_file, handoff.pack(config.alpn()),
                 nanos == 0 ? DefaultHandshakeNanos : nanos, tls_connector.version_code(config.min_version),
                 tls_connector.version_code(config.max_version), config.client_ca_file, config.kernel_offload));
