@@ -349,6 +349,16 @@ bool EscapeWalker::expression(const IrNode& node) {
         for (const auto& operand : node.operands) held = expression(operand) || held;
         return held;
     }
+    // remove_at changes a list and keeps nothing; a result taken out of a
+    // list that holds the value may be the value.
+    case IrOp::RemoveAt: {
+        bool held = false;
+        for (std::size_t i = 0; i < node.operands.size(); ++i) {
+            const bool value = expression(node.operands[i]);
+            if (i == 0) held = value;
+        }
+        return held && holds(node.type);
+    }
     // Listed as safe: each reads a number, a tag, a type or an identity from
     // its operands, or builds a string, and keeps none of them.
     case IrOp::Length:

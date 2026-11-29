@@ -781,6 +781,8 @@ public:
             for (std::size_t i = 1; i < node.operands.size(); ++i) value.join(eval(node.operands[i]));
             write(list, Reason{"changes a list it did not allocate", node.span});
             if (node.op == IrOp::Append) link(list, value, node.span, "appends it to a list");
+            // remove_at yields an element of the list.
+            if (node.op == IrOp::RemoveAt) return typed(node.type, step(list));
             return {};
         }
         case IrOp::Receiver:
