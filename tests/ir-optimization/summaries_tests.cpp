@@ -658,6 +658,32 @@ NEURA_TEST(verifier, rejects_a_host_contract_that_breaks_its_schema) {
 }
 
 
+// The write facts per slot that E0467 reads (ownership.cpp): a write of the
+// slot's own object, through an alias or not, is in `writes`; a write of an
+// object reached from it is in `deep` too, also through a call; a slot handed
+// to a function value is not written but leaked.
+NEURA_TEST(structure, summaries_record_writes_through_reached_objects) {
+    const auto program = prepared({summaries(environment) / "writes.nra"});
+    const PurityAnalysis purity(program);
+    for (const auto* name : {"Writes.own", "Writes.alias"}) {
+        const auto& item = summary_of(program, purity, name);
+        check(item.writes.contains(1), std::string(name) + " writes its parameter");
+        check(!item.deep.contains(1), std::string(name) + " writes only the parameter's own object");
+    }
+    for (const auto* name : {"Writes.reached", "Writes.through_call"}) {
+        const auto& item = summary_of(program, purity, name);
+        check(item.writes.contains(1), std::string(name) + " writes through its parameter");
+        check(item.deep.contains(1), std::string(name) + " writes an object reached from it");
+    }
+    const auto& reads = summary_of(program, purity, "Writes.reads");
+    check(reads.writes.empty() && reads.deep.empty(), "a function that only reads writes nothing");
+    const auto& value = summary_of(program, purity, "Writes.through_value");
+    check(!value.writes.contains(1), "a call of a function value records no write of its argument");
+    check(value.leaks.slots.contains(1) || value.leaks.inside.contains(1), "but leaks it");
+    check_equal(static_cast<int>(retention(value, 1)), static_cast<int>(Retention::Unknown),
+                "so its retention is unknown");
+}
+
 // Every allocation counts as writing the fields of the soft-pointer cell, which
 // the runtime clears at the heap limit, so no pass moves a read of them across
 // an allocation; a body that allocates nothing writes none of them.
