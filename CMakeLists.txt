@@ -2735,12 +2735,17 @@ if(BUILD_TESTING AND NEURA_SDK)
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/lifecycle/version.cmake"
     )
     # The scenario suites of the 0.3 lifecycle (docs/design/Lifecycle030.md).
+    # The sanitizer jobs raise the limit: lifecycle-update took 3,527 s of its
+    # 5,400 there (900 s times their scale of 6, Tier 2 run 46216579390) and
+    # reached it in the next run (46275845565).
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(NEURA_LIFECYCLE_TEST_TIMEOUT 900 CACHE STRING
+        "Time limit in seconds of each lifecycle-<suite> test, before NEURA_TEST_TIMEOUT_SCALE")
     foreach(suite IN ITEMS archives install bootstrap update migrate doctor components uninstall service neurad)
         add_test(NAME lifecycle-${suite} COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/lifecycle/scenarios.py" ${suite}
             "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/lifecycle-${suite}-tests" "${CMAKE_COMMAND}")
-        set_tests_properties(lifecycle-${suite} PROPERTIES TIMEOUT 900)
+        set_tests_properties(lifecycle-${suite} PROPERTIES TIMEOUT "${NEURA_LIFECYCLE_TEST_TIMEOUT}")
     endforeach()
 
     get_property(neura_tests DIRECTORY PROPERTY TESTS)
