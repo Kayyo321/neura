@@ -1,11 +1,13 @@
 #pragma once
 
+#include "class_hooks.hpp"
 #include "dispatch.hpp"
 #include "ir.hpp"
 #include "purity.hpp"
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -124,6 +126,8 @@ private:
     DispatchTargets dispatch_;
     Report report_to_;
     EscapePolicy policy_;
+    // The clauses of a hooked program's events, built at the first event.
+    std::optional<HookIndex> hooks_;
     Captured captured_;
     // Each closure layout's `$invoke`.
     std::map<SymbolId, SymbolId> invokes_;

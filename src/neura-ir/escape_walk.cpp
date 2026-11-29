@@ -1,5 +1,6 @@
 #include "escape_walk.hpp"
 
+#include "class_hooks.hpp"
 #include "pointer_safety.hpp"
 
 #include <algorithm>
@@ -274,6 +275,24 @@ bool EscapeWalker::expression(const IrNode& node) {
     case IrOp::HookAdmit: {
         bool held = false;
         for (const auto& operand : node.operands) held = expression(operand) || held;
+        if (!held) return false;
+        // The event runs the clauses that apply to its type, with the value
+        // as `instance` or `value`: each clause's summary must not keep it.
+        if (!hooks_) hooks_.emplace(program_);
+        for (const auto clause : hooks_->targets(node)) {
+            IrNode call;
+            call.symbol = clause;
+            const auto slots = clause < program_.symbols.size() ? symbol(clause).parameters.size() + 1 : 1;
+            for (std::size_t slot = 1; slot < slots; ++slot) {
+                const auto kind = retention(call, slot, false);
+                if (kind == Retention::Elsewhere || kind == Retention::Unknown) {
+                    const auto owner = hook_owner(symbol(clause));
+                    escape(Escape::Retained, node.span,
+                           std::string(node.op == IrOp::HookRead ? "the get clause" : "the set clause") + " of " +
+                               (owner < program_.symbols.size() ? symbol(owner).name : std::string("?")));
+                }
+            }
+        }
         return held;
     }
     case IrOp::VirtualCall:
