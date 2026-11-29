@@ -214,7 +214,10 @@ bool EscapeWalker::call(const IrNode& node, std::size_t first_slot, bool dispatc
         if (!expression(operand)) continue;
         given = true;
         if (policy_.closure_results_escape && returns_capture(operand)) {
-            if (node.symbol < program_.symbols.size() && trusted_pointer_declaration(program_, node.symbol)) {
+            // Only with_read's callback: it returns what the callback
+            // returns, and keeps nothing.
+            if (i == 1 && node.symbol < program_.symbols.size() && trusted_pointer_declaration(program_, node.symbol) &&
+                symbol(node.symbol).name.starts_with("with_read")) {
                 result = true;
                 continue;
             }

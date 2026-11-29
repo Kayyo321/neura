@@ -238,7 +238,13 @@ private:
             if (!borrow.literal) continue;
             const auto invoke = invoke_of(*borrow.literal);
             const auto body = bodies.find(invoke);
-            if (invoke == no_symbol || body == bodies.end() || program_.symbols[invoke].parameters.empty()) continue;
+            // Fail closed: a callback whose body is not here is not checked.
+            if (invoke == no_symbol || body == bodies.end() || program_.symbols[invoke].parameters.empty())
+                throw Diagnostic(borrow.literal->span, "the compiler cannot find the body of this callback, so it "
+                                                       "cannot check it")
+                    .with_code("E0464")
+                    .label("a with_read or with_mut callback is checked where it is written")
+                    .help("pass a lambda or the name of a function with a body");
             current = &borrow;
             target = program_.symbols[invoke].parameters.front();
             walker.walk(body->second->instructions, 0, {target});
