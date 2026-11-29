@@ -11,6 +11,7 @@
 #include "tags.hpp"
 
 #include <algorithm>
+#include <utility>
 #include <string>
 
 namespace neura {
@@ -182,6 +183,9 @@ public:
 private:
     const PurityAnalysis& a_;
     std::map<SymbolId, Roots> locals_;
+    // What the destination of the admission being evaluated held: a set
+    // clause's `instance`. Set by the store or the accessor call around it.
+    std::optional<Roots> previous_;
     Roots fresh_graph_;
     // Like fresh_graph_, for the objects of a callee that escape by a route
     // that purity does not follow; only retention reads it.
@@ -484,6 +488,10 @@ private:
             return;
         }
         const auto& destination = node.operands.front();
+        // A store of an admitted value runs the set clause with what the
+        // destination held.
+        if (destination.op != IrOp::Pending && node.operands.back().op == IrOp::HookAdmit)
+            previous_ = eval(destination);
         if (destination.op == IrOp::Pending) {
             // A cleanup's return list replaces the value being returned.
             const auto value = eval(node.operands.back());
@@ -710,6 +718,15 @@ private:
         }
     }
 
+    // `object.field = x` through a setter adapter admits `x` to the field,
+    // whose stored reference is the set clause's `instance`.
+    void prime_accessor_admission(const IrNode& call) {
+        if (call.operands.size() < 2 || call.operands.back().op != IrOp::HookAdmit ||
+            !a_.valid(call.operands.back().symbol))
+            return;
+        previous_ = typed(a_.symbol(call.operands.back().symbol).type, step(eval(call.operands.front())));
+    }
+
     // What a call of a function value (slot 0) may return: anything, and
     // whatever its arguments or its captures reach. Its body cannot name the
     // function value itself, only what it captured.
@@ -851,6 +868,7 @@ public:
             return {};
         }
         case IrOp::Call: {
+            prime_accessor_admission(node);
             const auto slots = operands(node, 1);
             if (Roots borrowed; unique_borrow(node, node.symbol, {slots.begin() + 1, slots.end()}, borrowed)) {
                 merge_optimizer(node.symbol);
@@ -862,6 +880,7 @@ public:
             return result;
         }
         case IrOp::VirtualCall: {
+            prime_accessor_admission(node);
             const auto slots = operands(node, 0);
             if (a_.function_value_call(node)) {
                 // A function value whose body is unknown here may write
@@ -925,6 +944,9 @@ public:
             return typed(node.type, unknown());
         case IrOp::HookRead:
         case IrOp::HookAdmit: {
+            // The destination's old value belongs to this admission, not to
+            // one inside its operand.
+            auto held = node.op == IrOp::HookAdmit ? std::exchange(previous_, std::nullopt) : std::nullopt;
             const auto value = node.operands.empty() ? Roots{} : eval(node.operands.front());
             const auto targets = a_.hook_targets(node);
             if (targets.empty()) return value;
@@ -934,8 +956,12 @@ public:
                                 "' hook of '" + (a_.valid(owner) ? a_.symbol(owner).name : clause.name) + "'",
                 node.span);
             // Slot 1 is the operand (`instance` of a getter, `value` of a
-            // setter); a setter's `instance` is what the destination held.
-            std::vector<Roots> slots{Roots{}, value, unknown(), Roots{}};
+            // setter); a setter's `instance` is what the destination held,
+            // which a store or an accessor call names, and is unknown
+            // otherwise.
+            Roots previous = unknown();
+            if (held) previous.join(*held);
+            std::vector<Roots> slots{Roots{}, value, previous, Roots{}};
             auto result = typed(node.type, apply(targets, slots, node.span));
             for (const auto target : targets) merge_facts(target, node.span);
             result.join(value);

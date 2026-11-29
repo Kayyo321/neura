@@ -94,6 +94,23 @@ bool EscapeWalker::returns_capture(const IrNode& literal) const {
     return retention(call, 0, false) == Retention::ByResult;
 }
 
+// A set clause that an admission runs receives the destination's old value,
+// which holds the value, as `instance` (its second parameter): the clause
+// must not keep it.
+void EscapeWalker::overwritten(const IrNode& admit) {
+    if (!hooks_) hooks_.emplace(program_);
+    for (const auto clause : hooks_->targets(admit)) {
+        IrNode call;
+        call.symbol = clause;
+        const auto kind = retention(call, 2, false);
+        if (kind == Retention::Elsewhere || kind == Retention::Unknown) {
+            const auto owner = hook_owner(symbol(clause));
+            escape(Escape::Retained, admit.span,
+                   "the set clause of " + (owner < program_.symbols.size() ? symbol(owner).name : std::string("?")));
+        }
+    }
+}
+
 void EscapeWalker::escape(Escape kind, const Span& at, const std::string& callee) const {
     if (!report_) return;
     report_to_(kind, at, callee);
@@ -122,6 +139,10 @@ void EscapeWalker::statement(const IrNode& node) {
     case IrOp::Store: {
         const auto& destination = node.operands.front();
         for (const auto& part : destination.operands) expression(part);
+        // A store of an admitted value runs the set clause with what the
+        // destination held as `instance`.
+        if (destination.op != IrOp::Pending && node.operands.back().op == IrOp::HookAdmit && expression(destination))
+            overwritten(node.operands.back());
         const bool held = expression(node.operands.back());
         if (!held) return;
         if (destination.op == IrOp::Pending) {
@@ -208,6 +229,12 @@ EscapeWalker::Retention EscapeWalker::constructed(SymbolId init, std::size_t slo
 // slot's retention. The result holds it when a slot is retained by the
 // result.
 bool EscapeWalker::call(const IrNode& node, std::size_t first_slot, bool dispatched) {
+    // `object.field = x` through a setter adapter admits `x` to the field,
+    // whose stored reference is the set clause's `instance`.
+    if (node.operands.size() >= 2 && node.operands.back().op == IrOp::HookAdmit &&
+        node.operands.back().symbol < program_.symbols.size() && expression(node.operands.front()) &&
+        holds(symbol(node.operands.back().symbol).type))
+        overwritten(node.operands.back());
     bool result = false;
     bool given = false;
     for (std::size_t i = 0; i < node.operands.size(); ++i) {

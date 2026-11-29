@@ -113,6 +113,7 @@ private:
     bool kept_by_closure(SymbolId cls) const;
     bool returns_capture(const IrNode& literal) const;
     void capture(const IrNode& literal, SymbolId cls) const;
+    void overwritten(const IrNode& admit);
     void escape(Escape kind, const Span& at, const std::string& callee = {}) const;
     void statements(const std::vector<IrNode>& region);
     void statement(const IrNode& node);
