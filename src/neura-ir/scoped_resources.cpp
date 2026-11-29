@@ -120,19 +120,28 @@ private:
                 while ((receiver->op == IrOp::HookRead || receiver->op == IrOp::HookAdmit) &&
                        receiver->operands.size() == 1)
                     receiver = &receiver->operands.front();
-                if (receiver->op == IrOp::Load && receiver->symbol == token && walker_.keeps_receiver(node))
-                    throw Diagnostic(keyword_, "'" + name_ + "' is closed at the end of its 'using' block, and its "
-                                               "'close' may keep it")
-                        .with_code("E0475")
-                        .label(program_.symbols[binding].span, "'close' runs on this resource when the block is left")
-                        .note("'close' is the last call that receives the resource; like a call in the block, it "
-                              "may not store it or hand it to code that may keep it")
-                        .help("make 'close' keep nothing of the resource");
+                const bool on_token = receiver->op == IrOp::Load && receiver->symbol == token;
+                const bool close = node.symbol < program_.symbols.size() && program_.symbols[node.symbol].name == "close";
+                // Fail closed (RULINGS-15): lowering always calls close on the
+                // token, so a close call on any other receiver shape cannot be
+                // followed and is refused. No source program reaches it.
+                if (close && !on_token) may_keep(binding, "the close call's receiver could not be followed");
+                if (on_token && walker_.keeps_receiver(node))
+                    may_keep(binding, "'close' is the last call that receives the resource; like a call in the block, "
+                                      "it may not store it or hand it to code that may keep it");
             }
             for (const auto* region : {&node.operands, &node.body, &node.alternative})
                 for (const auto& child : *region) scan(child);
         };
         scan(cleanup);
+    }
+
+    [[noreturn]] void may_keep(SymbolId binding, const std::string& note) const {
+        throw Diagnostic(keyword_, "'" + name_ + "' is closed at the end of its 'using' block, and its 'close' may keep it")
+            .with_code("E0475")
+            .label(program_.symbols[binding].span, "'close' runs on this resource when the block is left")
+            .note(note)
+            .help("make 'close' keep nothing of the resource");
     }
 
     [[noreturn]] void refuse(SymbolId binding, SymbolId clause, HookKind kind, std::size_t slot) const {
