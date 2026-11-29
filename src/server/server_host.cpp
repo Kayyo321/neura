@@ -329,14 +329,10 @@ HostOptions read_options(int argc, char** argv) {
     }
     if (options.image.empty()) throw std::runtime_error(std::string(usage));
 #if defined(_WIN32) && !defined(NEURA_SERVER_TLS_ENABLED)
-    if (!tls_endpoints.empty()) throw std::runtime_error("TLS listeners are unavailable on Windows in Neura 0.3.0");
+    if (!tls_endpoints.empty()) throw std::runtime_error("this build has no TLS adapter");
 #endif
 #ifndef NEURA_SERVER_HTTP2_ENABLED
-#ifdef _WIN32
-    if (options.h2c) throw std::runtime_error("--h2c: HTTP/2 is unavailable on Windows in Neura 0.3.0");
-#else
     if (options.h2c) throw std::runtime_error("--h2c: this server build has no HTTP/2");
-#endif
 #endif
     if (options.endpoints.empty() && !options.migrate_only) {
         throw std::runtime_error("at least one --listen or --tls-listen is required");
