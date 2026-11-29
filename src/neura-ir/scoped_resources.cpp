@@ -6,6 +6,7 @@
 #include "util/diagnostic.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -107,6 +108,33 @@ private:
         }
     }
 
+    // The block's close is a call on the token, the last call that receives
+    // the resource: like a call in the body, it may not keep it (RULINGS-14).
+    // Every `close` the token's static type can reach counts, through the
+    // walk's dispatch, and the summaries are default-deny and, in the walk
+    // after hook elaboration, include the clauses that `close` runs.
+    void closing(const IrNode& cleanup, SymbolId token, SymbolId binding) const {
+        const std::function<void(const IrNode&)> scan = [&](const IrNode& node) {
+            if ((node.op == IrOp::Call || node.op == IrOp::VirtualCall) && !node.operands.empty()) {
+                const IrNode* receiver = &node.operands.front();
+                while ((receiver->op == IrOp::HookRead || receiver->op == IrOp::HookAdmit) &&
+                       receiver->operands.size() == 1)
+                    receiver = &receiver->operands.front();
+                if (receiver->op == IrOp::Load && receiver->symbol == token && walker_.keeps_receiver(node))
+                    throw Diagnostic(keyword_, "'" + name_ + "' is closed at the end of its 'using' block, and its "
+                                               "'close' may keep it")
+                        .with_code("E0475")
+                        .label(program_.symbols[binding].span, "'close' runs on this resource when the block is left")
+                        .note("'close' is the last call that receives the resource; like a call in the block, it "
+                              "may not store it or hand it to code that may keep it")
+                        .help("make 'close' keep nothing of the resource");
+            }
+            for (const auto* region : {&node.operands, &node.body, &node.alternative})
+                for (const auto& child : *region) scan(child);
+        };
+        scan(cleanup);
+    }
+
     [[noreturn]] void refuse(SymbolId binding, SymbolId clause, HookKind kind, std::size_t slot) const {
         const auto owner = hook_owner(program_.symbols[clause]);
         const auto cls = owner < program_.symbols.size() ? program_.symbols[owner].name : std::string("?");
@@ -133,6 +161,8 @@ private:
         auto first = token_index + 1;
         if (first < region.size() && region[first].op == IrOp::Cleanup) ++first;
         walker_.walk(region, first, {binding, token.symbol});
+        if (token_index + 1 < region.size() && region[token_index + 1].op == IrOp::Cleanup)
+            closing(region[token_index + 1], token.symbol, binding);
     }
 };
 

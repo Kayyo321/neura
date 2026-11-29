@@ -101,6 +101,11 @@ public:
     // the last walk reports.
     void walk(const std::vector<IrNode>& region, std::size_t first, const std::set<SymbolId>& scoped);
 
+    // Whether `call` may keep its receiver past the call: retention
+    // Elsewhere or Unknown, or no summary, over every function it may run,
+    // with the dispatch a call in the walk gets.
+    bool keeps_receiver(const IrNode& call) const;
+
 private:
     using Retention = PurityAnalysis::Retention;
 

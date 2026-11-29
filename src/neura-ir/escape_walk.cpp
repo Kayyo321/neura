@@ -30,6 +30,13 @@ void EscapeWalker::walk(const std::vector<IrNode>& region, std::size_t first, co
     for (auto i = first; i < region.size(); ++i) statement(region[i]);
 }
 
+bool EscapeWalker::keeps_receiver(const IrNode& call) const {
+    // As in call(): a virtual call's receiver is slot 0, a direct call's
+    // first operand slot 1.
+    const auto kind = call.op == IrOp::VirtualCall ? retention(call, 0, true) : retention(call, 1, false);
+    return kind == Retention::Elsewhere || kind == Retention::Unknown;
+}
+
 bool EscapeWalker::local(SymbolId id) const {
     return id < program_.symbols.size() &&
            (symbol(id).kind == SymbolKind::Local || symbol(id).kind == SymbolKind::Parameter);
