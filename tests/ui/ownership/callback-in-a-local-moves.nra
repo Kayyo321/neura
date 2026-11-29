@@ -1,5 +1,5 @@
-// E0460: a callback held in a local is not a literal at the call, so the owner
-// it captures moved when the closure was made.
+// E0460: a function value that is not a callback written at a with_read or
+// with_mut call moves the owners it captures when it is made.
 let.promote _ = import:Std.Core.Pointer;
 
 let Point = class (
@@ -19,6 +19,6 @@ let run = func -> int64 {
     let peek = func(point: Point) {
         point.x = second.with_read<int64>(func(other: Point) -> int64 => other.x);
     };
-    first.with_mut(peek);
+    peek(new Point());
     return take(second);
 };

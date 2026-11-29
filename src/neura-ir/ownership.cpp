@@ -91,6 +91,7 @@ public:
 
     void check() {
         placement();
+        unchecked_callbacks();
         borrowing_callbacks();
         for (const auto& body : program_.bodies) {
             if (body.owner >= program_.symbols.size() || trusted_pointer_declaration(program_, body.owner)) continue;
@@ -150,6 +151,83 @@ private:
         if (!method || !borrow_method(*method) || call.operands.size() != 2) return nullptr;
         const auto& callback = call.operands.back();
         return closure_class(callback) == no_symbol ? nullptr : &callback;
+    }
+
+    // E0464: the callback of with_read or with_mut is checked where it is
+    // written (E0462, E0467), so it is a lambda or a named function at the
+    // call: a closure literal there. A function value passed in or kept in
+    // a binding is not, and neither is the parameter of the function value
+    // that `owner.with_mut` would make.
+    void unchecked_callbacks() {
+        for (const auto& body : program_.bodies) {
+            if (body.owner >= program_.symbols.size() || trusted_pointer_declaration(program_, body.owner)) continue;
+            const auto deferred = deferred_literals(body.instructions);
+            const std::function<void(const std::vector<IrNode>&)> scan = [&](const std::vector<IrNode>& nodes) {
+                for (const auto& node : nodes) {
+                    const auto* method = owner_method(node);
+                    if (method && borrow_method(*method) && node.operands.size() == 2) {
+                        const auto* literal = callback_literal(node.operands.back(), deferred);
+                        if (!literal) unchecked(node, *method);
+                        borrows_.push_back({&node, literal, method});
+                    }
+                    scan(node.operands);
+                    scan(node.body);
+                    scan(node.alternative);
+                }
+            };
+            scan(body.instructions);
+        }
+    }
+
+    // `defer owner.with_read(callback)` hoists the callback into a `$defer`
+    // local, initialized once, when the defer is registered.
+    std::map<SymbolId, const IrNode*> deferred_literals(const std::vector<IrNode>& nodes) const {
+        std::map<SymbolId, const IrNode*> literals;
+        const std::function<void(const std::vector<IrNode>&)> scan = [&](const std::vector<IrNode>& items) {
+            for (const auto& node : items) {
+                if (node.op == IrOp::Initialize && node.operands.size() == 1 && node.symbol < program_.symbols.size() &&
+                    program_.symbols[node.symbol].name.starts_with("$defer") &&
+                    closure_class(node.operands.front()) != no_symbol)
+                    literals[node.symbol] = &node.operands.front();
+                scan(node.operands);
+                scan(node.body);
+                scan(node.alternative);
+            }
+        };
+        scan(nodes);
+        return literals;
+    }
+
+    // The closure literal a with_read or with_mut call runs: its callback
+    // operand, or the literal a deferred call hoisted.
+    const IrNode* callback_literal(const IrNode& callback, const std::map<SymbolId, const IrNode*>& deferred) const {
+        if (closure_class(callback) != no_symbol) return &callback;
+        if (callback.op != IrOp::Load) return nullptr;
+        const auto found = deferred.find(callback.symbol);
+        return found == deferred.end() ? nullptr : found->second;
+    }
+
+    [[noreturn]] void unchecked(const IrNode& call, const IrSymbol& method) const {
+        const auto name = method.name.starts_with("with_read") ? std::string("with_read") : method.name;
+        const auto& callback = call.operands.back();
+        const std::string checked_where_written =
+            "a with_read or with_mut callback is checked where it is written: it must not keep the target past "
+            "the call, and a with_read callback must not change it";
+        // A method taken as a function value calls it with the function
+        // value's own parameter, at the span of the method's name.
+        const bool bound = callback.span.offset == call.span.offset && callback.span.length == call.span.length;
+        if (bound)
+            throw Diagnostic(call.span, "UniquePointer's " + name + " cannot be taken as a function value")
+                .with_code("E0464")
+                .label("this would call " + name + " with a callback that is not written at a call")
+                .note(checked_where_written)
+                .help("call " + name + " here, with a lambda or a named function");
+        throw Diagnostic(callback.span, "the callback of " + name + " is not written at the call")
+            .with_code("E0464")
+            .label("the compiler cannot check what this function value does with the target")
+            .note(checked_where_written)
+            .note("a function value passed in or kept in a binding is not checked there")
+            .help("pass a lambda or the name of a function to " + name + " directly");
     }
 
     // Finds every callback literal given to with_read or with_mut, and the
@@ -621,8 +699,18 @@ private:
         std::vector<State> continues;
     };
 
+    // A with_read or with_mut call of an owner, with the closure literal it
+    // runs and the method.
+    struct BorrowCall {
+        const IrNode* call;
+        const IrNode* literal;
+        const IrSymbol* method;
+    };
+
     const IrProgram& program_;
     std::vector<LoopFrame> loops_;
+    // Every with_read and with_mut call outside the pointer implementation.
+    std::vector<BorrowCall> borrows_;
     // The capture fields of with_read and with_mut callback literals that
     // borrow an owner, with the owner they borrow.
     std::map<SymbolId, SymbolId> borrowed_fields_;
