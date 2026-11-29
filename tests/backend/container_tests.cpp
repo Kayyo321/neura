@@ -30,8 +30,12 @@ Written write(const Policy& policy, const std::string& name) {
     const std::vector<std::uint8_t> fake_launcher{'L', 'A', 'U', 'N', 'C', 'H'};
     const std::vector<std::uint8_t> image{'I', 'M', 'G'};
     launcher::write_executable(path, fake_launcher, image, policy);
-    std::ifstream input(path, std::ios::binary);
-    Written written{path, std::vector<std::uint8_t>(std::istreambuf_iterator<char>(input), {})};
+    Written written{path, {}};
+    {
+        // Closed before the remove: Windows refuses to delete a file that is open.
+        std::ifstream input(path, std::ios::binary);
+        written.bytes.assign(std::istreambuf_iterator<char>(input), {});
+    }
     fs::remove(path);
     return written;
 }
