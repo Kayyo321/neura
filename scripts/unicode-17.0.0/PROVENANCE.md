@@ -11,7 +11,7 @@ These two files are kept as they are, under the Unicode License v3 that their he
 | `scripts/unicode-17.0.0/ArabicShaping.txt` | `39afa01e680e27d0fd10b67a9b27be13fbaa3d0efecfb5be45991de9a0d267d0` | 41,441 | `# ArabicShaping-17.0.0.txt` | a Qt 6 (qtbase) source tree in a vcpkg build tree: `qtbase/src/…/util/unicode/data/ArabicShaping.txt` |
 | `tests/stdlib/net-core/data/IdnaTestV2.txt` | `beb5d0be20e896189b03209a82fdc34f06351502bbd4b8e2523583fc2954d9cf` | 775,973 | `# Version: 17.0.0` (UTS #46 test data) | an ICU 78 (icu4c-78) source tree in a vcpkg build tree: `icu/src/icu4c-78-…/source/test/testdata/IdnaTestV2.txt` |
 
-**Before rc.1** both must be compared with unicode.org's originals: <https://www.unicode.org/Public/17.0.0/ucd/ArabicShaping.txt> and <https://www.unicode.org/Public/idna/17.0.0/IdnaTestV2.txt>. That needs a download, which is on the owner's list (RULINGS-22 Q4).
+**Checked against unicode.org:** with the owner's approval the lead downloaded unicode.org's originals, <https://www.unicode.org/Public/17.0.0/ucd/ArabicShaping.txt> and <https://www.unicode.org/Public/idna/17.0.0/IdnaTestV2.txt>, and both match the SHA-256 hashes above exactly (RULINGS-25).
 
 ## Files the generator reads from a directory it is given
 

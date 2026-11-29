@@ -361,6 +361,7 @@ The networking contracts, TCP streams and listeners, and the packages added in 0
 | [`Std.Net.Resilience.TokenBucketLimiter`](Stdlib-Net-Resilience-TokenBucketLimiter) | [Contracts](Stdlib-Net-Resilience-TokenBucketLimiter#detailed-contracts) | [Declarations](Stdlib-Net-Resilience-TokenBucketLimiter#exported-declarations) |
 | [`Std.Net.Resilience.VegasLimit`](Stdlib-Net-Resilience-VegasLimit) | [Contracts](Stdlib-Net-Resilience-VegasLimit#detailed-contracts) | [Declarations](Stdlib-Net-Resilience-VegasLimit#exported-declarations) |
 | [`Std.Net.Rpc.Call`](Stdlib-Net-Rpc-Call) | [Contracts](Stdlib-Net-Rpc-Call#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Call#exported-declarations) |
+| [`Std.Net.Rpc.CapnProtoWire`](Stdlib-Net-Rpc-CapnProtoWire) | [Contracts](Stdlib-Net-Rpc-CapnProtoWire#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-CapnProtoWire#exported-declarations) |
 | [`Std.Net.Rpc.Codec`](Stdlib-Net-Rpc-Codec) | [Contracts](Stdlib-Net-Rpc-Codec#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Codec#exported-declarations) |
 | [`Std.Net.Rpc.Deadline`](Stdlib-Net-Rpc-Deadline) | [Contracts](Stdlib-Net-Rpc-Deadline#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Deadline#exported-declarations) |
 | [`Std.Net.Rpc.FlatBuffersWire`](Stdlib-Net-Rpc-FlatBuffersWire) | [Contracts](Stdlib-Net-Rpc-FlatBuffersWire#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-FlatBuffersWire#exported-declarations) |

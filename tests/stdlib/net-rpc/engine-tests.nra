@@ -1,4 +1,5 @@
 let calls = import:Std.Net.Rpc.Call;
+let capnp = import:Std.Net.Rpc.CapnProtoWire;
 let codecs = import:Std.Net.Rpc.Codec;
 let deadlines = import:Std.Net.Rpc.Deadline;
 let duration = import:Std.Time.Duration;
@@ -120,7 +121,13 @@ let EngineTests = module (
         });
         test.assert_equal_string("flatbuffers", flat_names.subtype());
         test.assert_equal_string("svc", test.assert_ok<string>(flat_names.decode(flat_names.encode("svc"))));
-        test.assert_equal_string("capnp", new codecs.CapnProtoCodec<string>("t.T").subtype());
+        last capnp_names = new codecs.CapnProtoCodec<string>("t.T", new func(v: string, b: capnp.CapnpBuilder) {
+            b.init_root(0, 1).set_text(0, v);
+        }, new func(s: capnp.CapnpStruct) -> result.Result<string> {
+            return result.Result<string>.Ok(optional.value_or<string>(s.text_at(0)?, ""));
+        });
+        test.assert_equal_string("capnp", capnp_names.subtype());
+        test.assert_equal_string("svc", test.assert_ok<string>(capnp_names.decode(capnp_names.encode("svc"))));
     };
 
     export let test_request_wire_form = func {
