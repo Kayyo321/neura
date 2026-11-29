@@ -2099,6 +2099,12 @@ if(BUILD_TESTING AND NEURA_SDK)
             target_link_libraries(neura_backend_tests PRIVATE OpenSSL::SSL OpenSSL::Crypto)
         else()
             target_link_libraries(neura_backend_tests PRIVATE neura_openssl)
+            # The host TLS tests generate their loopback certificates with the
+            # configured openssl CLI, not whichever one PATH finds first: the
+            # macOS runners' PATH has OpenSSL 1.1.1, whose req -addext adds an
+            # extension the configuration already gives a second time.
+            target_compile_definitions(neura_backend_tests PRIVATE
+                "NEURA_TEST_OPENSSL=\"${NEURA_SERVER_TEST_OPENSSL}\"")
         endif()
     endif()
 

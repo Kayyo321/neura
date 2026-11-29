@@ -2001,6 +2001,19 @@ NEURA_TEST(host, dtls_address_comparison_takes_only_ip_families) {
 #endif
 }
 
+// The openssl CLI the build was configured with (NEURA_SERVER_TEST_OPENSSL),
+// quoted for the shell. Not the first one on PATH: the macOS runners' PATH has
+// OpenSSL 1.1.1, whose req -addext repeats an extension that its default
+// configuration already adds, and a certificate with a repeated extension
+// fails verification.
+std::string openssl_cli() {
+#ifdef NEURA_TEST_OPENSSL
+    return std::string("'") + NEURA_TEST_OPENSSL + "'";
+#else
+    return "openssl";
+#endif
+}
+
 // TLS tests generate a synthetic certificate used only on the loopback interface.
 struct LoopbackTlsKeys {
     TemporaryDirectory dir{"tls"};
@@ -2008,8 +2021,9 @@ struct LoopbackTlsKeys {
     std::string key = (dir.path() / "key.pem").string();
 
     LoopbackTlsKeys() {
-        const auto command = "openssl req -x509 -newkey rsa:2048 -nodes -keyout '" + key + "' -out '" + certificate +
-                             "' -days 2 -subj /CN=localhost -addext subjectAltName=IP:127.0.0.1,DNS:localhost "
+        const auto command = openssl_cli() + " req -x509 -newkey rsa:2048 -nodes -keyout '" + key + "' -out '" +
+                             certificate + "' -days 2 -subj /CN=localhost "
+                             "-addext subjectAltName=IP:127.0.0.1,DNS:localhost "
                              "-addext basicConstraints=critical,CA:TRUE -addext subjectKeyIdentifier=hash >/dev/null 2>&1";
         check(std::system(command.c_str()) == 0, "generate loopback TLS certificate with openssl");
     }
@@ -2419,7 +2433,9 @@ NEURA_TEST(host, tls_streams_verify_peers_and_negotiate_alpn) {
     expect_ok(listener, "listen");
     const auto port = server.call("neura.net.local_port", {listener.value});
     std::vector<std::string> served;
-    std::thread acceptor([&] {
+    // A jthread, so that a failed check below joins it instead of destroying
+    // a joinable thread, which would end the whole run in std::terminate.
+    std::jthread acceptor([&] {
         for (int attempt = 0; attempt < 3; ++attempt) {
             const auto accepted = server.call("neura.net.tls.accept", {listener.value, text(certificate), text(key),
                                                                        tls_names({"h2", "http/1.1"}), i64(10'000'000'000)});
@@ -2592,8 +2608,9 @@ NEURA_TEST(host, doq_loopback_checks_identity_and_exact_stream_framing) {
     TemporaryDirectory dir("doq");
     const auto certificate = dir / "cert.pem";
     const auto key = dir / "key.pem";
-    const auto command = "openssl req -x509 -newkey rsa:2048 -nodes -keyout '" + key + "' -out '" + certificate +
-                         "' -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost >/dev/null 2>&1";
+    const auto command = openssl_cli() + " req -x509 -newkey rsa:2048 -nodes -keyout '" + key + "' -out '" +
+                         certificate + "' -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost "
+                         ">/dev/null 2>&1";
     if (std::system(command.c_str()) != 0) {
         std::cout << "  (skipped: no openssl command)\n";
         return;
@@ -2852,9 +2869,9 @@ NEURA_TEST(host, tls_public_endpoints_verify_live_svid) {
     const auto extensions = material.dir / "client.ext";
     write_text_file(extensions, "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
         "extendedKeyUsage=clientAuth,serverAuth\nsubjectAltName=URI:spiffe://example.test/service\nauthorityKeyIdentifier=keyid\n");
-    const auto make_request = "openssl req -newkey rsa:2048 -nodes -keyout '" + client_key + "' -out '" + request +
-        "' -subj /CN=loopback-svid >/dev/null 2>&1";
-    const auto sign = "openssl x509 -req -in '" + request + "' -CA '" + material.certificate + "' -CAkey '" +
+    const auto make_request = openssl_cli() + " req -newkey rsa:2048 -nodes -keyout '" + client_key + "' -out '" +
+        request + "' -subj /CN=loopback-svid >/dev/null 2>&1";
+    const auto sign = openssl_cli() + " x509 -req -in '" + request + "' -CA '" + material.certificate + "' -CAkey '" +
         material.key + "' -CAcreateserial -days 2 -extfile '" + extensions + "' -out '" + certificate +
         "' >/dev/null 2>&1";
     check(std::system(make_request.c_str()) == 0 && std::system(sign.c_str()) == 0, "generate live client SVID");
