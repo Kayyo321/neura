@@ -53,6 +53,35 @@ NEURA_TEST(heap, handles_count_up_and_are_never_reused) {
     check_equal(heap.next_live(c), std::uint64_t{0}, "no live handle after the last");
 }
 
+NEURA_TEST(heap, flat_table_retires_pages_without_reusing_ordinals_or_aliases) {
+    Heap heap;
+    constexpr auto page_entries = std::uint64_t{1} << Heap::handle_page_bits();
+    constexpr auto limit = 3 * page_entries;
+    heap.reserve_flat_handles(limit);
+    const auto original = heap.create_object(0, 1);
+    const auto retained = live(heap, original);
+    heap.set_field(retained, 0, 72);
+    constexpr auto neighbor = page_entries + 1;
+    constexpr auto end = 2 * page_entries + 4;
+    for (std::uint64_t id = original + 1; id <= end; ++id)
+        check_equal(heap.create_object(0, 0), id, "handle issuance across page boundaries");
+    const auto storage = heap.retain_storage(original, retained);
+    check_equal(storage, end + 1, "storage handle gets its own ordinal");
+    check(heap.mark(storage, retained) && heap.mark(neighbor, live(heap, neighbor)), "the retained roots are live");
+    heap.sweep([](std::uint64_t, std::uint64_t) {});
+    check(!heap.find(original) && heap.find(storage) == retained && heap.find(neighbor),
+          "retiring one half-page preserves the other half and the retained allocation");
+    heap.free(neighbor);
+    check(heap.mark(storage, retained), "the storage handle roots the allocation across retirement");
+    heap.sweep([](std::uint64_t, std::uint64_t) {});
+    check(!heap.find(neighbor) && !heap.find(limit + 1), "retired and out-of-range slots are invalid");
+    check(heap.find(storage) == retained && heap.field(retained, 0) == 72,
+          "retiring the physical page preserves the alias and field");
+    const auto next = heap.create_object(0, 0);
+    check_equal(next, storage + 1, "collections and page retirement preserve the ordinal");
+    check(heap.check().empty(), heap.check());
+}
+
 NEURA_TEST(heap, retained_cell_storage_has_independent_reachability) {
     Heap heap;
     const auto cell = heap.create_object(7, 1);
