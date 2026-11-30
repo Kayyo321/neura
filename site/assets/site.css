@@ -35,8 +35,8 @@
 }
 
 :root {
-  /* The colors of a Nissl stain: a violet-black ground, a pale reading color, and an ink that is pink and blue
-     dithered together. The plates in assets/plates/ are printed in the same four (artwork/site/plates.py). */
+  /* A glazed statue's colors: a navy ground, a white reading color, a cream ink, and a brighter blue. The plates
+     in assets/plates/ are drawn in blues and cream to match (artwork/site/plates.py). */
   --ground: #060b4f;
   --pale: #f2f3f8;
   --ink: #f4d884;
