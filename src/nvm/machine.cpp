@@ -1883,6 +1883,7 @@ private:
 
     void start() {
         started_ = true;
+        if (uses_soft_collection_threshold()) heap_.enable_flat_handles(limits_.max_handles);
         next_collection_ = collection_threshold(0);
         if (image_.transferable_layouts && !item_) {
             if (limits_.max_tasks == 0) fault(TrapKind::TaskLimit, "starting the root task");

@@ -95,8 +95,11 @@ void store(std::uint64_t address, unsigned bytes, std::uint64_t value) {
 // The entry of `handle` through the published handle table, or 0.
 std::uint64_t lookup(const Context& context, std::uint64_t handle) {
     const auto* table = static_cast<const Heap::HandleTable*>(context.handle_table);
+    if (table == nullptr) return 0;
+    if (table->flat)
+        return handle < table->flat_count ? load(reinterpret_cast<std::uintptr_t>(table->flat) + 8 * handle, 8) : 0;
     const auto page = handle >> Heap::handle_page_bits();
-    if (table == nullptr || page >= table->count) return 0;
+    if (page >= table->count) return 0;
     const auto address = reinterpret_cast<std::uintptr_t>(table->pages[page]);
     if (address == 0) return 0;
     return load(address + Heap::page_entries_offset() + 8 * (handle & Heap::handle_page_mask()), 8);
@@ -138,8 +141,17 @@ bool allocate_inline(Context& context, std::uint32_t layout, std::uint64_t field
     const auto* table = static_cast<const Heap::HandleTable*>(context.handle_table);
     const auto page_index = h >> Heap::handle_page_bits();
     if (page_index >= table->count) return false;
-    const auto page = reinterpret_cast<std::uintptr_t>(table->pages[page_index]);
-    if (page == 0) return false;
+    std::uintptr_t slot, page_live;
+    if (table->flat) {
+        if (h >= table->flat_count || table->flat_live[page_index] == Heap::retired_page) return false;
+        slot = reinterpret_cast<std::uintptr_t>(table->flat) + 8 * h;
+        page_live = reinterpret_cast<std::uintptr_t>(&table->flat_live[page_index]);
+    } else {
+        const auto page = reinterpret_cast<std::uintptr_t>(table->pages[page_index]);
+        if (page == 0) return false;
+        slot = page + Heap::page_entries_offset() + 8 * (h & Heap::handle_page_mask());
+        page_live = page + Heap::page_live_offset();
+    }
     const auto c = Heap::allocator_class_of(bytes);
     const auto size = Heap::allocator_class_size(c);
     auto* block = static_cast<unsigned char*>(words.free[c]);
@@ -158,8 +170,8 @@ bool allocate_inline(Context& context, std::uint32_t layout, std::uint64_t field
     store(address + Heap::identity_offset(), 8, 0);
     const auto zeroed = (fields + 63) / 64 + fields;
     if (zeroed != 0) std::memset(block + Heap::initialized_offset(), 0, static_cast<std::size_t>(8 * zeroed));
-    store(page + Heap::page_entries_offset() + 8 * (h & Heap::handle_page_mask()), 8, address);
-    store(page + Heap::page_live_offset(), 8, load(page + Heap::page_live_offset(), 8) + 1);
+    store(slot, 8, address);
+    store(page_live, 8, load(page_live, 8) + 1);
     words.last = h;
     *context.live_cells = live + cells;
     if (*context.peak_cells < live + cells) *context.peak_cells = live + cells;
