@@ -168,7 +168,6 @@ enum class Op : std::uint8_t {
     StoreElement,     // element operands[1] of data operands[0] at width operands[2] = operands[3]; imm: declared
                       // width. The value fits the declared width.
     StoreGlobal,      // global imm = operands[0], initialized
-    Remember,         // enroll the entry operands[0] before storing reference operands[1]
     Widen,            // element operands[1] of the array or list with handle operands[0] = operands[2] through
                       // Heap::set_element, which widens the storage first when the value does not fit it
     // Allocation and append with a fast path (design 6.7, 6.8): what the
@@ -864,7 +863,6 @@ struct Context {
     // in use, no fleet shares the cells, no heap log records writes).
     const void* handle_table = nullptr;
     void* allocator = nullptr;
-    void* nursery = nullptr;
     std::uint64_t* globals = nullptr;
     std::uint8_t* global_initialized = nullptr;
     std::uint64_t* live_cells = nullptr;
@@ -888,7 +886,6 @@ struct Context {
         // Grows the full list whose entry is the second argument (Heap::grow);
         // status Ok, or Exception when the allocation fails.
         std::uint64_t (*grow_list)(Context*, void* entry);
-        std::uint64_t (*remember)(Context*, void* entry, std::uint64_t value);
     } heap_functions{};
 };
 
@@ -973,7 +970,6 @@ inline constexpr std::int32_t next_collection = static_cast<std::int32_t>(offset
 inline constexpr std::int32_t peak_cells = static_cast<std::int32_t>(offsetof(Context, peak_cells));
 inline constexpr std::int32_t max_handles = static_cast<std::int32_t>(offsetof(Context, max_handles));
 inline constexpr std::int32_t fast_allocation = static_cast<std::int32_t>(offsetof(Context, fast_allocation));
-inline constexpr std::int32_t nursery = static_cast<std::int32_t>(offsetof(Context, nursery));
 inline constexpr std::int32_t fast_allocations = static_cast<std::int32_t>(offsetof(Context, fast_allocations));
 inline constexpr std::int32_t fast_appends = static_cast<std::int32_t>(offsetof(Context, fast_appends));
 inline constexpr std::int32_t set_element =
@@ -982,8 +978,6 @@ inline constexpr std::int32_t check_heap =
     static_cast<std::int32_t>(offsetof(Context, heap_functions) + offsetof(Context::HeapFunctions, check_heap));
 inline constexpr std::int32_t grow_list =
     static_cast<std::int32_t>(offsetof(Context, heap_functions) + offsetof(Context::HeapFunctions, grow_list));
-inline constexpr std::int32_t remember =
-    static_cast<std::int32_t>(offsetof(Context, heap_functions) + offsetof(Context::HeapFunctions, remember));
 inline constexpr std::int32_t inlined_helper =
     static_cast<std::int32_t>(offsetof(Context, heap_functions) + offsetof(Context::HeapFunctions, inlined_helper));
 } // namespace offsets
