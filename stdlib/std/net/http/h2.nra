@@ -1774,7 +1774,9 @@ export let H2 = module (
     /// end is reset with INTERNAL_ERROR, and a request it did not read to its end with NO_ERROR (RFC 9113 section
     /// 8.1). A handler `Err` resets the stream, unless the connection failed, which ends serving. A request whose
     /// header list is over the limit is answered with 431. Returns `Ok` when the client closes the connection, and
-    /// the connection error otherwise.
+    /// the connection error otherwise. A client that closes the connection while this end still finishes its
+    /// streams, so that a write such as a RST_STREAM fails, has closed it too, unless the handler returns that
+    /// write's error.
     .[NoDiscard, Since("0.3.1")]
     export let serve_streams = func(transport: Transport<uint8[list], uint8[list]>,
         handler: func(H2ServerStream) -> Result<Unit>, settings: H2Settings) -> Result<Unit> {
@@ -1811,7 +1813,9 @@ export let H2 = module (
     };
 
     /// @brief Runs the handler on one stream and closes what it left open: false when the client closed the
-    /// connection meanwhile, and the error of a connection error.
+    /// connection meanwhile, and the error of a connection error. A RST_STREAM that the client's socket no longer
+    /// takes closes the session, and `Session.reset` discards the failure: the client went away while this end
+    /// finished the stream, as when a write of the handler fails, so that is false too.
     let serve_live = func(connection: session.Session, stream: session.Stream, handler: func(H2ServerStream) -> Result<Unit>)
         -> Result<bool> {
         match (stream.failure) {
@@ -1822,14 +1826,14 @@ export let H2 = module (
                 };
                 if (code == "hpack.header_list_size") {
                     answer(connection, stream, status_only(431))?;
-                    return Result<bool>.Ok(true);
+                    return still_open(connection);
                 }
                 if (not stream.reset_by_peer) {
                     connection.reset(stream, session.ProtocolError);
                 } else {
                     connection.drop(stream);
                 }
-                return Result<bool>.Ok(true);
+                return still_open(connection);
             },
             Optional.None => {},
         }
@@ -1856,8 +1860,11 @@ export let H2 = module (
             // The response ended before the request: the rest of the request is not wanted.
             connection.reset(stream, session.NoError);
         }
-        return Result<bool>.Ok(true);
+        return still_open(connection);
     };
+
+    /// @brief Whether serving goes on after a stream was closed: false when closing it found the client gone.
+    let still_open = func(connection: session.Session) -> Result<bool> => Result<bool>.Ok(not connection.closed);
 
     /// @brief Whether `problem` says the peer closed the connection.
     let closed_by_client = func(problem: error.Error) -> bool => match (problem) {

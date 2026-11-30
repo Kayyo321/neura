@@ -144,6 +144,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 - TLS credential files could not be read under a restricted `--allow-fs` on macOS: the provider opened them with `O_NOFOLLOW | O_NOFOLLOW_ANY`, which macOS 26 rejects with `EINVAL`, so every load returned `InvalidInput`. It now passes `O_NOFOLLOW_ANY` alone on macOS, which refuses a symbolic link in any component of the resolved name, and `O_NOFOLLOW` elsewhere. A link met by that open under prefixes returns `CapabilityDenied`, as on Linux.
 - The DTLS engine compares a datagram's sender with its peer only for IPv4 and IPv6 addresses. `BIO_ADDR_rawaddress` does not bound its output by the buffer size, and an AF_UNIX address would have overrun the comparison's 16-byte buffers; such an address is now never the peer.
 - `neura-server-host` answers an HTTP/2 request past its S-8 deadline with 504, as it does on HTTP/1.1. On a loaded machine the host's 504 could miss the 50 ms margin before the stream's deadline, and the stream was then reset with RST_STREAM INTERNAL_ERROR. A response that starts within that margin, or after it, now gets its own one-second write window on both protocols.
+- `Std.Net.Http.H2.serve_streams` returns `Ok` when the client closes the connection while the server still finishes a stream, and the RST_STREAM that follows the handler meets a closed socket. Before, serving failed with `http.h2_closed` there, while the same close met by a write of the handler already ended it with `Ok`.
 
 ### Known limitations
 

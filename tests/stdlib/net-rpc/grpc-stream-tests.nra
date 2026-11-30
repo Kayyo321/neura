@@ -74,6 +74,10 @@ let GrpcStreamTests = module (
             }
         }
         stream.send(strings.to_bytes(messages.to_string() + " " + octets.to_string()));
+        // A call with `x-linger` waits two seconds before its status, longer than a closing client's one-second drain.
+        if (optional.is_some<string>(stream.request.metadata.get("x-linger"))) {
+            pause(2000);
+        }
         return result.Result<unit.Unit>.Ok(unit.Unit.Value);
     };
 
@@ -451,7 +455,9 @@ let GrpcStreamTests = module (
         }
     };
 
-    export let test_queued_requests_leave_the_live_call_alone = func() -> void {
+    // Runs a live call with three requests queued behind it, then cancels them and closes the client; returns the
+    // server's outcome. With `linger`, the last queued call waits past the client's drain before its status.
+    let queue_behind_live_call = func(linger: bool) -> string {
         last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
         // Four streams of 65,535-octet windows, a 1 MiB body limit and a 1 MiB connection buffer.
         last settings = new h2.H2Settings(16384, 4, 65535, 1048576, 1048576);
@@ -473,6 +479,9 @@ let GrpcStreamTests = module (
                 fields.append([":authority", client.authority]);
                 fields.append(["content-type", "application/grpc"]);
                 fields.append(["te", "trailers"]);
+                if (linger && i == 2) {
+                    fields.append(["x-linger", "1"]);
+                }
                 last stream = test.assert_ok<h2.H2Stream>(client.open_streaming(fields, false));
                 // A send past the window waits for WINDOW_UPDATE: bounded, so a server that grants none ends it.
                 stream.set_read_timeout(duration.of_millis(300));
@@ -491,7 +500,18 @@ let GrpcStreamTests = module (
             outcome = server_task.join();
         }
         let _ = listener.close();
-        test.assert_equal_string("served", outcome);
+        return outcome;
+    };
+
+    export let test_queued_requests_leave_the_live_call_alone = func() -> void {
+        test.assert_equal_string("served", queue_behind_live_call(false));
+    };
+
+    // A client that closed while the server still finished a queued call: its status is sent after the client's
+    // drain, and the RST_STREAM that follows meets a closed socket. The client closed the connection, so serving
+    // still ends with Ok.
+    export let test_client_gone_before_a_queued_reset = func() -> void {
+        test.assert_equal_string("served", queue_behind_live_call(true));
     };
 
     // RULINGS-19 answer 4: a connection idle past the server's idle timeout is ended by the server, in order.
