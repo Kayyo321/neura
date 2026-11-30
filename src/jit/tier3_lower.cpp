@@ -1655,16 +1655,6 @@ private:
             inst.is_call = true;
             return;
         }
-        case Op::Remember: {
-            step.kind = Kind::Remember;
-            auto& inst = emit(std::move(step));
-            inst.uses.push_back(fixed(value(in.operands[0]), rsi));
-            inst.uses.push_back(fixed(value(in.operands[1]), rdx));
-            inst.clobbers_gpr = caller_saved_gpr;
-            inst.clobbers_xmm = allocatable_xmm;
-            inst.is_call = true;
-            return;
-        }
         case Op::AllocObject:
         case Op::Append: {
             if (in.aux >= f_.exits.size()) refuse("an exit out of range");

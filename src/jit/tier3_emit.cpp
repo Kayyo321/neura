@@ -1683,18 +1683,6 @@ private:
             call_helper(o3::set_element);
             check_status(Label{}, false);
             return;
-        case Kind::Remember: {
-            const auto done = a_.label();
-            a_.movzx(S32, scratch, S8, Mem::at(x64::rsi, static_cast<std::int32_t>(H::flags_offset())));
-            a_.alu(Alu::and_, S32, scratch, Imm32{H::remember_mask()});
-            a_.alu(Alu::cmp, S32, scratch, Imm32{H::old_entry_flag()});
-            a_.jcc(Cond::ne, done);
-            a_.mov(S64, x64::rdi, context);
-            call_helper(o3::remember);
-            check_status(Label{}, false);
-            a_.bind(done);
-            return;
-        }
         case Kind::AllocObject: return allocate(inst, ia, step);
         case Kind::Append: return append(inst, ia, step);
         default: break;
@@ -1746,24 +1734,6 @@ private:
         a_.mov(S64, page, Mem::at(scratch, page, 8, 0));
         a_.test(S64, page, page);
         a_.jcc(Cond::e, slow);
-        const auto old_pool = a_.label();
-        const auto object = a_.label();
-        const auto header = std::uint64_t{0x08080000} | (layout << 32);
-        a_.mov(S64, t, Mem::at(context, o3::nursery));
-        a_.test(S64, t, t);
-        a_.jcc(Cond::e, old_pool);
-        using Cursor = nvm::YoungArena::Cursor;
-        const auto cursor_next = Mem::at(t, displacement(sizeof(Cursor) * c + offsetof(Cursor, next)));
-        const auto cursor_end = Mem::at(t, displacement(sizeof(Cursor) * c + offsetof(Cursor, end)));
-        a_.mov(S64, scratch, cursor_end);
-        a_.alu(Alu::sub, S64, scratch, cursor_next);
-        a_.alu(Alu::cmp, S64, scratch, imm32(size));
-        a_.jcc(Cond::b, slow);
-        a_.mov(S64, scratch, cursor_next);
-        a_.alu(Alu::add, S64, cursor_next, imm32(size));
-        a_.mov_constant(t, header | (std::uint64_t{H::nursery_object_flags()} << 8));
-        a_.jmp(object);
-        a_.bind(old_pool);
         // A free block of the class, or room in its chunk.
         const auto pop = a_.label();
         const auto have = a_.label();
@@ -1782,8 +1752,7 @@ private:
         a_.mov(S64, free_at, t);
         a_.bind(have);
         // The object: header, identity 0, no field initialized, every field 0.
-        a_.mov_constant(t, header);
-        a_.bind(object);
+        a_.mov_constant(t, std::uint64_t{0x08080000} | (layout << 32));
         a_.mov(S64, Mem::at(scratch, 0), t);
         if (simm32(fields)) {
             a_.mov(S64, Mem::at(scratch, static_cast<std::int32_t>(H::count_offset())), imm32(fields));
@@ -2682,7 +2651,7 @@ Generated generate_units(const nvm::tier3::Function& function, const std::vector
                     "Leave", "Deopt", "Branch", "CompareBranch", "Switch", "Dispatch", "Lookup", "CheckNotNil",
                     "CheckKind", "CheckInit", "CheckIndex", "CheckGlobalInit", "TestKind", "LoadTag", "LoadField",
                     "LoadLength", "LoadData", "LoadStorage", "LoadElement", "LoadVersion", "LoadGlobal", "Select",
-                    "StoreField", "StoreElement", "StoreGlobal", "Widen", "Remember", "AllocObject", "Append", "Convert",
+                    "StoreField", "StoreElement", "StoreGlobal", "Widen", "AllocObject", "Append", "Convert",
                     "KernelLoad", "KernelAdd", "Canon", "Sqrt", "Abs", "ResultWord"};
                 static_assert(std::size(kind_names) == static_cast<std::size_t>(Kind::ResultWord) + 1,
                               "one name for every step kind");

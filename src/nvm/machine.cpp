@@ -1617,7 +1617,7 @@ private:
         const auto found = heap_.find(handle);
         // Explicit destruction can leave stale aliases in typed roots and
         // fields. They keep their invalid-handle behavior when used.
-        if (found && (!young_trace_ || heap_.young(found)) && heap_.mark(handle, found)) {
+        if (found && heap_.mark(handle, found)) {
             if (!heap_.leaf(found)) {
                 mark_work_.push_back(found);
             }
@@ -1704,10 +1704,8 @@ private:
         return live + std::min(limits_.max_heap_cells - live, window);
     }
 
-    void collect(std::span<const std::uint64_t> temporary_roots, const Heap::Builder* allocation, bool young_only) {
+    void collect(std::span<const std::uint64_t> temporary_roots, const Heap::Builder* allocation) {
         const TierTimes::Scope timing(times_, TierTimes::Category::Collection);
-        young_trace_ = young_only;
-        if (young_only) heap_.visit_remembered([&](Heap::Ref owner) { mark_children(owner); });
         for (std::size_t i = 0; i < const_values_.size(); ++i) {
             if (nvr::is_reference(type(image_.constants[i].type).kind)) {
                 mark(const_values_[i]);
@@ -1771,17 +1769,7 @@ private:
         heap_.sweep([&](std::uint64_t handle, std::uint64_t cells) {
             if (scheduler_) release_scheduler_object(handle);
             remove_live_cells(cells);
-        }, young_only);
-        young_trace_ = false;
-        if (heap_.nursery_enabled() && !young_only) {
-            const auto room = limits_.max_heap_cells - live_cells_;
-            // The old generation needs a wider window than the nursery even
-            // when the survivor count is above the minimum windows.
-            const auto one_window = std::min(live_cells_, room);
-            const auto two_windows = one_window + std::min(live_cells_, room - one_window);
-            const auto major_window = std::max<std::uint64_t>(64 * 1024, two_windows);
-            next_full_collection_ = live_cells_ + std::min(major_window, room);
-        }
+        });
         next_collection_ = collection_threshold(live_cells_);
     }
 
@@ -1794,10 +1782,7 @@ private:
         // The threshold is capped at the hard limit. Any request without
         // enough hard headroom takes the full trace before the limit check.
         if (cells > next_collection_ - std::min(live_cells_, next_collection_)) {
-            const bool young_only = heap_.nursery_enabled() && live_cells_ <= next_full_collection_ &&
-                                    cells <= next_full_collection_ - live_cells_ &&
-                                    cells <= limits_.max_heap_cells - live_cells_;
-            collect(temporary_roots, allocation, young_only);
+            collect(temporary_roots, allocation);
         }
         if (cells > limits_.max_heap_cells - live_cells_) {
             fault(TrapKind::HeapLimit, std::string(action) + std::to_string(cells) + " cells");
@@ -1898,8 +1883,6 @@ private:
 
     void start() {
         started_ = true;
-        if (uses_soft_collection_threshold() && Heap::native_allocation()) heap_.enable_nursery();
-        next_full_collection_ = std::min<std::uint64_t>(64 * 1024, limits_.max_heap_cells);
         next_collection_ = collection_threshold(0);
         if (image_.transferable_layouts && !item_) {
             if (limits_.max_tasks == 0) fault(TrapKind::TaskLimit, "starting the root task");
@@ -4042,25 +4025,11 @@ private:
         return roots;
     }
 
-    void remember_store(Heap::Ref item, std::uint32_t value_type, std::uint64_t value) {
-        if (heap_.needs_remembering(item) && nvr::is_reference(type(value_type).kind)) heap_.remember(item, value);
-    }
-
-    void remember_appended(Heap::Ref item, std::uint32_t list_type, std::span<const std::uint64_t> words) {
-        if (!heap_.needs_remembering(item)) return;
-        if (const auto* fields = components_of(list_type)) {
-            for (std::size_t i = 0; i < fields->size(); ++i) remember_store(item, (*fields)[i], words[i]);
-        } else {
-            remember_store(item, type(list_type).reference, words.front());
-        }
-    }
-
     void append_element(Heap::Ref item, std::uint64_t handle, std::uint32_t list_type,
                         std::span<const std::uint64_t> words) {
         const auto* fields = components_of(list_type);
         const auto cells = words.size();
         const auto store = [&] {
-            remember_appended(item, list_type, words);
             if (fields) heap_.append_words(item, words);
             else heap_.append(item, words.front());
         };
@@ -4136,7 +4105,6 @@ private:
             heap_.append_byte_run(item, source, static_cast<std::size_t>(start), static_cast<std::uint8_t>(words.front()),
                                   static_cast<std::size_t>(count));
         } else {
-            remember_appended(item, list_type, words);
             heap_.append_repeated(item, words, static_cast<std::size_t>(count));
         }
         add_live_cells(count * words.size());
@@ -4159,7 +4127,6 @@ private:
             for (std::size_t i = 2; i < args.size(); ++i) {
                 const auto at = static_cast<std::uint32_t>(word + i - 2);
                 if (heap_log_) heap_log_->push_back({false, false, args[0], at, heap_.element(item, at), 0, args[i]});
-                remember_store(item, types[i].type, args[i]);
                 heap_.set_element(item, at, args[i]);
             }
             return 0;
@@ -4226,7 +4193,6 @@ private:
                 const auto at = exit.immediate + static_cast<std::uint32_t>(i - 1);
                 if (heap_log_) heap_log_->push_back({false, true, args[0], at, heap_.field(item, at),
                                                      heap_.initialized(item, at), args[i]});
-                remember_store(item, types[i].type, args[i]);
                 heap_.set_field(item, at, args[i]);
             }
             return 0;
@@ -4419,7 +4385,6 @@ private:
                 heap_log_->push_back({false, false, args[0], static_cast<std::uint32_t>(index), heap_.element(item, index), 0,
                                       args[2]});
             }
-            remember_store(item, types[2].type, args[2]);
             heap_.set_element(item, index, args[2]);
             return 0;
         }
@@ -4875,8 +4840,6 @@ private:
     Heap::TextCounters text_baseline_{};
     std::vector<std::uint64_t> function_steps_;
     std::uint64_t next_collection_ = std::min<std::uint64_t>(256, limits_.max_heap_cells);
-    std::uint64_t next_full_collection_ = 0;
-    bool young_trace_ = false;
     std::vector<std::uint64_t> const_values_;
     std::vector<std::uint64_t> globals_;
     std::vector<std::uint8_t> global_initialized_;

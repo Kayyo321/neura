@@ -53,65 +53,6 @@ NEURA_TEST(heap, handles_count_up_and_are_never_reused) {
     check_equal(heap.next_live(c), std::uint64_t{0}, "no live handle after the last");
 }
 
-NEURA_TEST(heap, nursery_promotion_keeps_storage_address_and_forgets_freed_owners) {
-    Heap heap;
-    heap.enable_nursery();
-    const auto original = heap.create_object(0, 1);
-    const auto owner = live(heap, original);
-    const auto storage = heap.retain_storage(original, owner);
-    check(heap.young(owner) && heap.mark(storage, owner), "the retained handle roots the young block");
-    const auto dropped = [](std::uint64_t, std::uint64_t) {};
-    heap.sweep(dropped, true);
-    check(!heap.find(original) && live(heap, storage) == owner && !heap.young(owner),
-          "promotion keeps the marked storage handle at the original address");
-
-    const auto child = heap.create_object(0, 0);
-    heap.remember(owner, child);
-    heap.set_field(owner, 0, child);
-    heap.visit_remembered([&](Heap::Ref entry) {
-        check(entry == owner, "the remembered owner retains its address");
-        const auto handle = heap.field(entry, 0);
-        check(heap.mark(handle, live(heap, handle)), "the old owner roots the young child");
-    });
-    heap.sweep(dropped, true);
-    check(!heap.young(live(heap, child)), "the child survives the minor collection and is promoted");
-
-    const auto next = heap.create_object(0, 0);
-    heap.remember(owner, next);
-    heap.set_field(owner, 0, next);
-    heap.free(storage);
-    bool visited = false;
-    heap.visit_remembered([&](Heap::Ref) { visited = true; });
-    check(!visited, "releasing the last handle removes the remembered owner");
-    heap.sweep(dropped, true);
-    check(!heap.find(next) && heap.find(child) && heap.last_handle() == next,
-          "minor collection drops the unrooted young child and keeps the old one");
-}
-
-NEURA_TEST(heap, nursery_reuses_an_empty_chunk_without_moving_its_neighbor) {
-    nvm::YoungArena arena;
-    constexpr auto bytes = nvm::YoungArena::max_entry_bytes;
-    constexpr auto size_class = Heap::allocator_class_of(bytes);
-    constexpr auto stride = Heap::allocator_class_size(size_class);
-    auto& cursor = arena.cursors()[size_class];
-    auto* first = arena.allocate(size_class, stride);
-    const auto* first_chunk = cursor.chunk;
-    std::vector<void*> entries{first};
-    void* neighbor = arena.allocate(size_class, stride);
-    while (cursor.chunk == first_chunk) {
-        entries.push_back(neighbor);
-        neighbor = arena.allocate(size_class, stride);
-    }
-    const auto* neighbor_chunk = cursor.chunk;
-    *static_cast<unsigned char*>(neighbor) = 73;
-    for (auto* entry : entries) arena.release(entry);
-
-    auto* reused = arena.allocate(size_class, stride);
-    while (cursor.chunk == neighbor_chunk) reused = arena.allocate(size_class, stride);
-    check(reused == first, "the next chunk reuses the empty arena from the start");
-    check(*static_cast<unsigned char*>(neighbor) == 73, "the live neighbor did not move or change");
-}
-
 NEURA_TEST(heap, retained_cell_storage_has_independent_reachability) {
     Heap heap;
     const auto cell = heap.create_object(7, 1);

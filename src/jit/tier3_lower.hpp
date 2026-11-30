@@ -69,7 +69,6 @@ enum class Kind : std::uint8_t {
     StoreElement,    // element uses[1] of data uses[0] at storage uses[2] = uses[3]; imm: the declared width
     StoreGlobal,     // global imm = uses[0]
     Widen,           // the set_element helper on uses[0..2] (in rsi, rdx, rcx)
-    Remember,        // the barrier on entry uses[0] and reference uses[1] (in rsi, rdx)
     // Inline allocation and append (design 6.7, 6.8): exits[index] inline,
     // else its helper, after writing the frame back from `state`. uses: the
     // `arguments` helper arguments, then the write-back's values.
