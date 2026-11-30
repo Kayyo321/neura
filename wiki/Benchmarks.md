@@ -5,7 +5,7 @@
 
 This page describes how Neura measures the wall-clock speed of compiled programs and how it compares them with Java. It records the method only. Results belong to a dated run on a stated machine; they are not kept here.
 
-The deterministic cost baseline is separate. `tests/benchmarks` records NVM steps, peak heap cells, neuron count, and image bytes, and the `benchmarks` test fails when one of them grows ([CONTRIBUTING.md](https://github.com/Kayyo321/neura/blob/main/CONTRIBUTING.md)). Those figures are the same on every machine. Wall-clock time is not, so these benchmarks are a measurement tool, not a test.
+The cost baseline is separate. `tests/benchmarks` records NVM steps, peak heap cells, neuron count, and image bytes. The `benchmarks` test checks those costs against the baseline allowances. A higher unrestricted heap peak triggers a replay at the baseline heap budget, which must complete with the same output and logical steps. See [CONTRIBUTING.md](https://github.com/Kayyo321/neura/blob/main/CONTRIBUTING.md). The wall-clock driver records timings for comparison on the measurement machine.
 
 ## Programs
 

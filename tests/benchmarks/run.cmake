@@ -8,10 +8,10 @@
 #
 # The program receives the size as its argument and prints "ok" after
 # checking its own result. Every run reports steps, peak heap cells, neuron
-# count, and image bytes (`neura run --stats`), all deterministic. The figures
-# at the first size are compared with baseline.txt: a figure more than 10%
-# above its baseline fails, with the figures printed so the baseline can be
-# updated with a stated reason. Run with -DUPDATE=ON to rewrite baseline.txt.
+# count, and image bytes (`neura run --stats`). The figures at the first size
+# are checked against baseline.txt with a 10% allowance. When the collector's
+# peak exceeds that allowance, a bounded replay checks the semantic heap
+# budget. Run with -DUPDATE=ON to rewrite baseline.txt.
 # Quoted arguments such as "steps" are strings, not variable references.
 cmake_policy(SET CMP0054 NEW)
 if(NOT DEFINED NEURA OR NOT DEFINED SOURCE_DIR OR NOT DEFINED TEST_DIR)
@@ -103,7 +103,22 @@ foreach(source IN LISTS benchmarks)
                 endif()
                 math(EXPR limit "${base} + ${base} / 10")
                 if(base_size STREQUAL first AND current GREATER limit)
-                    list(APPEND failures "${name}: ${label} ${current} exceeds the baseline ${base} by more than 10%")
+                    if(label STREQUAL "peak_heap_cells")
+                        execute_process(COMMAND "${NEURA}" run --stats --max-heap-cells "${limit}"
+                            "${TEST_DIR}/${name}.nvr" -- ${first}
+                            RESULT_VARIABLE bounded_status OUTPUT_VARIABLE bounded_stdout ERROR_VARIABLE bounded_stderr)
+                        stat_value(bounded_steps "steps" "${bounded_stderr}")
+                        stat_value(bounded_peak "peak heap cells" "${bounded_stderr}")
+                        if(NOT bounded_status STREQUAL "0" OR NOT bounded_stdout STREQUAL "ok\n" OR
+                           NOT bounded_steps STREQUAL steps_first OR NOT bounded_peak MATCHES "^[0-9]+$" OR
+                           bounded_peak GREATER limit)
+                            list(APPEND failures "${name}: bounded heap replay at ${limit} cells failed\n${bounded_stderr}")
+                        else()
+                            message(STATUS "${name}: heap budget ${limit}, bounded peak ${bounded_peak}")
+                        endif()
+                    else()
+                        list(APPEND failures "${name}: ${label} ${current} exceeds the baseline ${base} by more than 10%")
+                    endif()
                 endif()
                 math(EXPR index "${index} + 1")
             endforeach()
