@@ -1,7 +1,6 @@
 #pragma once
 
 #include "addressable.hpp"
-#include "flat_handles.hpp"
 #include "nvr/image.hpp"
 
 #include <algorithm>
@@ -10,7 +9,6 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
-#include <limits>
 #include <map>
 #include <memory>
 #include <new>
@@ -132,22 +130,12 @@ public:
     Heap& operator=(const Heap&) = delete;
     ~Heap() { release_all(); }
 
-    // Selects flat storage before the execution issues its first handle.
-    void reserve_flat_handles(std::uint64_t max_handles) {
-        if (last_handle() != 0 || page_count() != 0) return;
-        flat_.reserve(max_handles);
-        publish_handles();
-    }
-
     // --- Lookup ---------------------------------------------------------
 
     // The entry a reference word names, or a null Ref. The only way to turn
     // a handle into an entry; the executor's checked lookups (`entry`,
     // `typed_entry`) wrap it with their traps.
     Ref find(std::uint64_t handle) const {
-        if (const auto* flat = flat_.data()) {
-            return handle < flat_.count() ? Ref{load_slot(flat, static_cast<std::size_t>(handle))} : Ref{};
-        }
         const auto page = handle >> page_bits;
         if (page >= pages_.size() || !pages_[page]) return Ref{};
         return Ref{pages_[page]->entries[handle & page_mask]};
@@ -166,10 +154,10 @@ public:
         const auto first = static_cast<std::size_t>(from >> page_bits);
         for (auto at = std::lower_bound(live_pages_.begin(), live_pages_.end(), first); at != live_pages_.end(); ++at) {
             const auto page = *at;
-            const auto* slots = page_slots(page);
-            if (!slots) continue;
+            const auto& stored = pages_[page];
+            if (!stored) continue;
             for (auto index = page == first ? static_cast<std::size_t>(from & page_mask) : 0; index < page_size; ++index) {
-                if (load_slot(slots, index)) return (static_cast<std::uint64_t>(page) << page_bits) | index;
+                if (stored->entries[index]) return (static_cast<std::uint64_t>(page) << page_bits) | index;
             }
         }
         return 0;
@@ -180,10 +168,9 @@ public:
     template <typename Visit>
     void for_each(Visit&& visit) const {
         for (const auto page : live_pages_) {
-            const auto* slots = page_slots(page);
-            if (!slots) continue;
+            if (!pages_[page]) continue;
             for (std::size_t index = 0; index < page_size; ++index) {
-                if (auto* item = load_slot(slots, index)) {
+                if (auto* item = pages_[page]->entries[index]) {
                     visit((static_cast<std::uint64_t>(page) << page_bits) | index, Ref{item});
                 }
             }
@@ -604,14 +591,12 @@ public:
     // Frees a live handle. The executor has subtracted cells_released_by()
     // and released any scheduler record of the handle first.
     void free(std::uint64_t handle) {
-        const auto page = static_cast<std::size_t>(handle >> page_bits);
-        auto* slots = page_slots(page);
-        const auto index = static_cast<std::size_t>(handle & page_mask);
-        auto* item = load_slot(slots, index);
-        store_slot(slots, index, nullptr);
-        drop_handle(handle, item);
-        if (--page_live(page) == 0 && page < ((blocks_.native.last + 1) >> page_bits)) {
-            release_page(page);
+        const auto page = handle >> page_bits;
+        auto& stored = pages_[page];
+        auto& item = stored->entries[handle & page_mask];
+        drop_handle(handle, std::exchange(item, nullptr));
+        if (--stored->live == 0 && page < ((blocks_.native.last + 1) >> page_bits)) {
+            delete std::exchange(stored, nullptr);
             // The page's index stays in live_pages_ until it is compacted,
             // once at least half of the list is released pages.
             if (++released_pages_ * 2 > live_pages_.size()) compact_pages();
@@ -720,29 +705,26 @@ public:
         swept_pages_ = 0;
         for (std::size_t at = 0; at < live_pages_.size(); ++at) {
             const auto page = live_pages_[at];
-            auto* slots = page_slots(page);
-            if (!slots) continue;
-            auto& live = page_live(page);
+            auto& stored = pages_[page];
+            if (!stored) continue;
             ++swept_pages_;
             for (std::size_t index = 0; index < page_size; ++index) {
-                auto* item = load_slot(slots, index);
+                auto& item = stored->entries[index];
                 if (!item) continue;
                 const auto handle = (static_cast<std::uint64_t>(page) << page_bits) | index;
                 if (clear_mark(handle, item)) continue;
                 dropped(handle, cells_released_by(handle, Ref{item}));
-                store_slot(slots, index, nullptr);
-                drop_handle(handle, item);
-                --live;
+                drop_handle(handle, std::exchange(item, nullptr));
+                --stored->live;
             }
-            if (live == 0 && page < ((blocks_.native.last + 1) >> page_bits)) {
-                release_page(page);
+            if (stored->live == 0 && page < ((blocks_.native.last + 1) >> page_bits)) {
+                delete std::exchange(stored, nullptr);
                 continue;
             }
             live_pages_[kept++] = page;
         }
         live_pages_.resize(kept);
         released_pages_ = 0;
-        flat_.discard_pending();
     }
 
     // The pages the last sweep() visited: those that existed. For tests of
@@ -813,20 +795,17 @@ public:
     // (after native code allocates) and tests; it decides nothing.
     std::string check() const {
         const auto last = blocks_.native.last;
-        const auto* counts = flat_.data() ? flat_live_.data() : nullptr;
-        if (handle_table_.pages != pages_.data() || handle_table_.count != page_count() ||
-            handle_table_.flat != flat_.data() || handle_table_.flat_count != flat_.count() ||
-            handle_table_.flat_live != counts) return "the handle table record";
+        if (handle_table_.pages != pages_.data() || handle_table_.count != pages_.size()) return "the handle table record";
         std::vector<const void*> live_blocks;
-        for (std::size_t page = 0; page < page_count(); ++page) {
-            const auto* slots = page_slots(page);
-            if (!slots) continue;
+        for (std::size_t page = 0; page < pages_.size(); ++page) {
+            const auto* stored = pages_[page];
+            if (!stored) continue;
             if (!std::binary_search(live_pages_.begin(), live_pages_.end(), page)) {
                 return "page " + std::to_string(page) + " is not in the page list";
             }
             std::uint64_t entries = 0;
             for (std::size_t index = 0; index < page_size; ++index) {
-                const auto* item = load_slot(slots, index);
+                const auto* item = stored->entries[index];
                 if (!item) continue;
                 ++entries;
                 const auto handle = (std::uint64_t{page} << page_bits) | index;
@@ -840,7 +819,7 @@ public:
                 }
                 live_blocks.push_back(item);
             }
-            if (entries != page_live(page)) return "the live count of page " + std::to_string(page);
+            if (entries != stored->live) return "the live count of page " + std::to_string(page);
         }
         if (Blocks::pooled) {
             std::sort(live_blocks.begin(), live_blocks.end(), std::less<>());
@@ -911,13 +890,13 @@ public:
         };
         out.push_back(blocks_.native.last);
         out.push_back(last_identity_);
-        out.push_back(page_count());
-        for (std::size_t page = 0; page < page_count(); ++page) {
-            const auto* slots = page_slots(page);
-            out.push_back(slots ? 1 + page_live(page) : 0);
-            if (!slots) continue;
+        out.push_back(pages_.size());
+        for (std::size_t page = 0; page < pages_.size(); ++page) {
+            const auto* stored = pages_[page];
+            out.push_back(stored ? 1 + stored->live : 0);
+            if (!stored) continue;
             for (std::size_t index = 0; index < page_size; ++index) {
-                const auto* item = load_slot(slots, index);
+                const auto* item = stored->entries[index];
                 if (!item) continue;
                 out.push_back((std::uint64_t{page} << page_bits) | index);
                 out.push_back(place(item));
@@ -1024,20 +1003,18 @@ public:
     void grow_list_entry(void* entry) { grow(*static_cast<ListEntry*>(entry)); }
     static constexpr std::size_t list_version_offset() { return offsetof(ListEntry, version); }
 
-    // A handle indexes flat directly when the virtual span is available.
-    // flat_count bounds the slots and flat_live supplies the allocation
-    // counts for the logical pages already reserved. With paged storage,
-    // pages[h >> handle_page_bits()] supplies the slot page instead.
-    // Null slots name no entry. The heap republishes the record when the
-    // page index or count storage grows.
+    // The handle table. A live handle h names the entry whose header address
+    // is word (h & handle_page_mask()) of the page at page_entries_offset();
+    // the page is word (h >> handle_page_bits()) of `pages` when that is
+    // below `count` and not null. A page's live count (uint64) is at
+    // page_live_offset(). An entry slot holds null for a handle not assigned
+    // yet or freed. The record lives as long as the heap; the heap rewrites
+    // it whenever its page list is resized, and the page words themselves
+    // are the heap's own.
     struct HandleTable {
-        Page* const* pages = nullptr;
-        std::uint64_t count = 0;
-        unsigned char* flat = nullptr;
-        std::uint64_t flat_count = 0;
-        std::uint64_t* flat_live = nullptr;
+        Page* const* pages;
+        std::uint64_t count;
     };
-    static constexpr std::uint64_t retired_page = std::numeric_limits<std::uint64_t>::max();
     const HandleTable* handle_table() const { return &handle_table_; }
     static constexpr unsigned handle_page_bits() { return page_bits; }
     static constexpr std::uint64_t handle_page_mask() { return page_mask; }
@@ -1393,76 +1370,14 @@ private:
         item.capacity = bytes / w;
     }
 
-    static Entry* load_slot(const unsigned char* slots, std::size_t index) {
-        Entry* entry;
-        std::memcpy(&entry, slots + index * sizeof(entry), sizeof(entry));
-        return entry;
-    }
-
-    static void store_slot(unsigned char* slots, std::size_t index, Entry* entry) {
-        std::memcpy(slots + index * sizeof(entry), &entry, sizeof(entry));
-    }
-
-    std::size_t page_count() const { return flat_.data() ? flat_live_.size() : pages_.size(); }
-
-    const unsigned char* page_slots(std::size_t page) const {
-        if (const auto* flat = flat_.data()) {
-            if (flat_live_[page] == retired_page) return nullptr;
-            return flat + page * page_size * sizeof(Entry*);
-        }
-        return pages_[page] ? reinterpret_cast<const unsigned char*>(pages_[page]->entries.data()) : nullptr;
-    }
-
-    unsigned char* page_slots(std::size_t page) {
-        return const_cast<unsigned char*>(std::as_const(*this).page_slots(page));
-    }
-
-    const std::uint64_t& page_live(std::size_t page) const {
-        return flat_.data() ? flat_live_[page] : pages_[page]->live;
-    }
-
-    std::uint64_t& page_live(std::size_t page) {
-        return const_cast<std::uint64_t&>(std::as_const(*this).page_live(page));
-    }
-
-    void publish_handles() {
-        auto* flat = flat_.data();
-        handle_table_ = {pages_.data(), page_count(), flat, flat_.count(), flat ? flat_live_.data() : nullptr};
-    }
-
-    void release_page(std::size_t page) {
-        if (flat_.data()) {
-            static_assert(FlatHandles::page_bytes == 2 * page_size * sizeof(std::uint64_t));
-            flat_live_[page] = retired_page;
-            const auto neighbor = page ^ std::size_t{1};
-            if (neighbor < ((last_handle() + 1) >> page_bits) && flat_live_[neighbor] == retired_page)
-                flat_.discard_page((page / 2) * FlatHandles::page_bytes);
-        } else {
-            delete std::exchange(pages_[page], nullptr);
-        }
-    }
-
     // Makes sure the page of handle last_handle() + 1 exists, before the
     // entry's blocks are allocated, so that store_new() cannot fail.
     void reserve_handle() {
-        const auto next = blocks_.native.last + 1;
-        const auto page = next >> page_bits;
-        if (flat_.data()) {
-            if (next >= flat_.count()) throw std::bad_array_new_length();
-            if (page >= flat_live_.size()) {
-                flat_live_.resize(static_cast<std::size_t>(page) + 1, retired_page);
-                publish_handles();
-            }
-            if (flat_live_[page] == retired_page) {
-                live_pages_.push_back(static_cast<std::size_t>(page));
-                flat_live_[page] = 0;
-            }
-            return;
-        }
+        const auto page = (blocks_.native.last + 1) >> page_bits;
         if (page >= pages_.size()) {
             if (page >= pages_.max_size()) throw std::bad_array_new_length();
             pages_.resize(static_cast<std::size_t>(page) + 1);
-            publish_handles();
+            handle_table_ = {pages_.data(), pages_.size()};
         }
         auto& stored = pages_[page];
         if (!stored) {
@@ -1478,7 +1393,7 @@ private:
 
     // Removes the indices of released pages from live_pages_.
     void compact_pages() {
-        std::erase_if(live_pages_, [this](std::size_t page) { return !page_slots(page); });
+        std::erase_if(live_pages_, [this](std::size_t page) { return !pages_[page]; });
         released_pages_ = 0;
     }
 
@@ -1486,9 +1401,9 @@ private:
     // reserve_handle() made.
     std::uint64_t store_new(Entry* item) {
         const auto handle = blocks_.native.last + 1;
-        const auto page = static_cast<std::size_t>(handle >> page_bits);
-        store_slot(page_slots(page), handle & page_mask, item);
-        ++page_live(page);
+        auto& stored = *pages_[handle >> page_bits];
+        stored.entries[handle & page_mask] = item;
+        ++stored.live;
         blocks_.native.last = handle;
         return handle;
     }
@@ -1548,20 +1463,21 @@ private:
     }
 
     void release_all() {
-        for (std::size_t page = 0; page < page_count(); ++page) {
-            const auto* slots = page_slots(page);
-            if (!slots) continue;
+        for (std::size_t page = 0; page < pages_.size(); ++page) {
+            const auto* stored = pages_[page];
+            if (!stored) continue;
             for (std::size_t index = 0; index < page_size; ++index) {
-                if (auto* item = load_slot(slots, index))
+                if (auto* item = stored->entries[index])
                     drop_handle((static_cast<std::uint64_t>(page) << page_bits) | index, item);
             }
-            if (!flat_.data()) delete pages_[page];
+            delete stored;
         }
     }
 
-    // Logical pages group consecutive handle slots for allocation and
-    // sweeping. The two-level fallback stores those slots in Page blocks.
-    // The flat table keeps their live counts separately.
+    // Handles index a two-level table of pages directly: a page is allocated
+    // when its first handle is assigned and released once every handle it
+    // can hold has been assigned and freed. An entry's header keeps its
+    // address while the entry is live.
     static constexpr unsigned page_bits = 8;
     static constexpr std::size_t page_size = std::size_t{1} << page_bits;
     static constexpr std::uint64_t page_mask = page_size - 1;
@@ -1585,9 +1501,7 @@ private:
     std::vector<Page*> pages_;
     // The published record of pages_ (handle_table()), rewritten whenever
     // pages_ is resized.
-    HandleTable handle_table_{};
-    FlatHandles flat_;
-    std::vector<std::uint64_t> flat_live_;
+    HandleTable handle_table_{nullptr, 0};
     // The indices of the pages that exist, ascending, so that the walks in
     // handle order (sweep, for_each, next_live) skip released pages. A page
     // is appended when its first handle is reserved, which is above every

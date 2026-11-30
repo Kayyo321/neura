@@ -363,7 +363,7 @@ NEURA_TEST(heap, hard_limit_traces_before_admitting_a_serial_allocation) {
     const nvr::Value repeated{ValueKind::Constant, 6, 1};
     auto image = scalar_elements_image(state_block(Op::RepeatCollection, 2, 1, {repeated, repeated}, 5));
     image.constants[1].payload = {4, 1, 0, 0, 0, 0, 0, 0}; // 260 elements
-    constexpr auto objects = (std::uint32_t{2} << nvm::Heap::handle_page_bits()) + 1;
+    constexpr std::uint32_t objects = 130;
     auto& make = image.functions[1];
     make.blocks.clear();
     for (std::uint32_t block = 0; block < objects; ++block)
@@ -371,7 +371,7 @@ NEURA_TEST(heap, hard_limit_traces_before_admitting_a_serial_allocation) {
     make.blocks.push_back(return_block());
     image = nvr::load(nvr::encode(image));
 
-    // At the list allocation, all of the two-cell objects are dead. Only the
+    // At the list allocation, all 130 two-cell objects are dead. Only the
     // one-cell argument array and the incoming 261-cell list need to fit.
     const auto verify = [&](const std::string& mode, nvm::RunLimits limits) {
         for (int repeat = 0; repeat < 2; ++repeat) {

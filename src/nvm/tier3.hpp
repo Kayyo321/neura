@@ -862,8 +862,6 @@ struct Context {
     // code allocates inline only when `fast_allocation` is set (the pool is
     // in use, no fleet shares the cells, no heap log records writes).
     const void* handle_table = nullptr;
-    const void* flat_handles = nullptr;
-    std::uint64_t flat_handle_count = 0;
     void* allocator = nullptr;
     std::uint64_t* globals = nullptr;
     std::uint8_t* global_initialized = nullptr;
@@ -964,8 +962,6 @@ inline constexpr std::int32_t size = static_cast<std::int32_t>(sizeof(CalleeCell
 namespace offsets {
 inline constexpr std::int32_t region = static_cast<std::int32_t>(offsetof(Context, region));
 inline constexpr std::int32_t handle_table = static_cast<std::int32_t>(offsetof(Context, handle_table));
-inline constexpr std::int32_t flat_handles = static_cast<std::int32_t>(offsetof(Context, flat_handles));
-inline constexpr std::int32_t flat_handle_count = static_cast<std::int32_t>(offsetof(Context, flat_handle_count));
 inline constexpr std::int32_t allocator = static_cast<std::int32_t>(offsetof(Context, allocator));
 inline constexpr std::int32_t globals = static_cast<std::int32_t>(offsetof(Context, globals));
 inline constexpr std::int32_t global_initialized = static_cast<std::int32_t>(offsetof(Context, global_initialized));

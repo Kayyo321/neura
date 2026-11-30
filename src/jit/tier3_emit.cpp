@@ -1515,16 +1515,6 @@ private:
                 a_.jmp(done);
                 a_.bind(handle);
             }
-            const auto paged = a_.label();
-            const auto found = a_.label();
-            a_.mov(S64, scratch, Mem::at(context, o3::flat_handles));
-            a_.test(S64, scratch, scratch);
-            a_.jcc(Cond::e, paged);
-            a_.alu(Alu::cmp, S64, h, Mem::at(context, o3::flat_handle_count));
-            a_.jcc(Cond::ae, fail);
-            a_.mov(S64, d, Mem::at(scratch, h, 8, 0));
-            a_.jmp(found);
-            a_.bind(paged);
             a_.mov(S32, t, h);
             a_.alu(Alu::and_, S32, t, imm32(H::handle_page_mask()));
             a_.mov(S64, scratch, h);
@@ -1537,7 +1527,6 @@ private:
             a_.test(S64, d, d);
             a_.jcc(Cond::e, fail);
             a_.mov(S64, d, Mem::at(d, t, 8, static_cast<std::int32_t>(H::page_entries_offset())));
-            a_.bind(found);
             a_.test(S64, d, d);
             a_.jcc(Cond::e, fail);
             a_.bind(done);
@@ -1741,23 +1730,10 @@ private:
         a_.mov(S64, scratch, Mem::at(context, o3::handle_table));
         a_.alu(Alu::cmp, S64, page, Mem::at(scratch, static_cast<std::int32_t>(offsetof(H::HandleTable, count))));
         a_.jcc(Cond::ae, slow);
-        const auto reserved_page = a_.label();
-        const auto page_ready = a_.label();
-        a_.mov(S64, t, Mem::at(scratch, displacement(offsetof(H::HandleTable, flat_live))));
-        a_.test(S64, t, t);
-        a_.jcc(Cond::e, reserved_page);
-        a_.alu(Alu::cmp, S64, h, Mem::at(scratch, displacement(offsetof(H::HandleTable, flat_count))));
-        a_.jcc(Cond::ae, slow);
-        a_.lea(S64, page, Mem::at(t, page, 8, 0));
-        a_.alu(Alu::cmp, S64, Mem::at(page), Imm32{-1});
-        a_.jcc(Cond::e, slow);
-        a_.jmp(page_ready);
-        a_.bind(reserved_page);
         a_.mov(S64, scratch, Mem::at(scratch, static_cast<std::int32_t>(offsetof(H::HandleTable, pages))));
         a_.mov(S64, page, Mem::at(scratch, page, 8, 0));
         a_.test(S64, page, page);
         a_.jcc(Cond::e, slow);
-        a_.bind(page_ready);
         // A free block of the class, or room in its chunk.
         const auto pop = a_.label();
         const auto have = a_.label();
@@ -1789,21 +1765,11 @@ private:
         for (std::uint64_t k = 0; k < zeroed; ++k) {
             a_.mov(S64, Mem::at(scratch, displacement(H::initialized_offset() + 8 * k)), Imm32{0});
         }
-        // Its handle: the slot, live count and highest issued ordinal.
-        const auto publish_page = a_.label();
-        const auto published = a_.label();
-        a_.mov(S64, t, Mem::at(context, o3::flat_handles));
-        a_.test(S64, t, t);
-        a_.jcc(Cond::e, publish_page);
-        a_.mov(S64, Mem::at(t, h, 8, 0), scratch);
-        a_.alu(Alu::add, S64, Mem::at(page), Imm32{1});
-        a_.jmp(published);
-        a_.bind(publish_page);
+        // Its handle: the page's entry, its live count, the last handle.
         a_.mov(S32, t, h);
         a_.alu(Alu::and_, S32, t, imm32(H::handle_page_mask()));
         a_.mov(S64, Mem::at(page, t, 8, static_cast<std::int32_t>(H::page_entries_offset())), scratch);
         a_.alu(Alu::add, S64, Mem::at(page, static_cast<std::int32_t>(H::page_live_offset())), Imm32{1});
-        a_.bind(published);
         a_.mov(S64, last_at, h);
         // The cells.
         a_.mov(S64, scratch, Mem::at(context, o3::live_cells));
