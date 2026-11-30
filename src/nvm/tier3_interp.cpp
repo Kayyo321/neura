@@ -140,20 +140,29 @@ bool allocate_inline(Context& context, std::uint32_t layout, std::uint64_t field
     if (page_index >= table->count) return false;
     const auto page = reinterpret_cast<std::uintptr_t>(table->pages[page_index]);
     if (page == 0) return false;
-    const auto c = Heap::allocator_class_of(bytes);
-    const auto size = Heap::allocator_class_size(c);
-    auto* block = static_cast<unsigned char*>(words.free[c]);
-    if (block == nullptr && static_cast<std::size_t>(words.end[c] - words.next[c]) < size) return false;
     // Every condition holds: what Blocks::allocate, the new object's
     // initialization, store_new() and the executor's count do.
-    if (block != nullptr) {
-        std::memcpy(&words.free[c], block, sizeof(void*));
+    const auto c = Heap::allocator_class_of(bytes);
+    const auto size = Heap::allocator_class_size(c);
+    unsigned char* block;
+    std::uint64_t flags = 0;
+    if (context.nursery != nullptr) {
+        auto* cursors = static_cast<YoungArena::Cursor*>(context.nursery);
+        block = static_cast<unsigned char*>(YoungArena::try_allocate(cursors[c], size));
+        if (block == nullptr) return false;
+        flags = Heap::nursery_object_flags();
     } else {
-        block = words.next[c];
-        words.next[c] += size;
+        block = static_cast<unsigned char*>(words.free[c]);
+        if (block != nullptr) {
+            std::memcpy(&words.free[c], block, sizeof(void*));
+        } else {
+            if (words.next[c] == nullptr || static_cast<std::size_t>(words.end[c] - words.next[c]) < size) return false;
+            block = words.next[c];
+            words.next[c] += size;
+        }
     }
     const auto address = reinterpret_cast<std::uintptr_t>(block);
-    store(address, 8, std::uint64_t{0x08080000} | (std::uint64_t{layout} << 32));
+    store(address, 8, std::uint64_t{0x08080000} | (flags << 8) | (std::uint64_t{layout} << 32));
     store(address + Heap::count_offset(), 8, fields);
     store(address + Heap::identity_offset(), 8, 0);
     const auto zeroed = (fields + 63) / 64 + fields;
@@ -459,6 +468,14 @@ Result interpret(Context& context, const Program& program, std::uint32_t entry_i
                 context.globals[in.imm] = operand(0);
                 context.global_initialized[in.imm] = 1;
                 break;
+            case Op::Remember: {
+                const auto entry = operand(0);
+                if ((load(entry + Heap::flags_offset(), 1) & Heap::remember_mask()) == Heap::old_entry_flag()) {
+                    context.heap_functions.remember(&context, reinterpret_cast<void*>(entry), operand(1));
+                    if (context.status != static_cast<std::uint32_t>(NativeStatus::Ok)) return {Outcome::Exception, 0};
+                }
+                break;
+            }
             case Op::AllocObject:
             case Op::Append: {
                 bool fast = false;

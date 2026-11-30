@@ -135,6 +135,7 @@ bool is_effect(const Inst& in) {
     case Op::StoreField:
     case Op::StoreElement:
     case Op::StoreGlobal:
+    case Op::Remember:
     case Op::Widen:
     case Op::AllocObject:
     case Op::Append: return true;

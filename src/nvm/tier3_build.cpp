@@ -1016,7 +1016,8 @@ private:
         in.imm = imm;
         in.aux = aux;
         in.guard = guard;
-        if (op == Op::StoreField || op == Op::StoreElement || op == Op::StoreGlobal || op == Op::Widen) in.flags = Effect;
+        if (op == Op::StoreField || op == Op::StoreElement || op == Op::StoreGlobal || op == Op::Widen ||
+            op == Op::Remember) in.flags = Effect;
         return emit(std::move(in));
     }
 
@@ -1106,6 +1107,8 @@ private:
         }
         case StateOp::WriteField: {
             const auto entry = typed_entry(args[0], types[0].type, state, exit.receiver_non_nil);
+            if (nvr::is_reference(image_.types[types[1].type].kind))
+                heap_op(Op::Remember, {}, entry, args[1]);
             heap_op(Op::StoreField, {}, entry, args[1], none, none, exit.immediate, f_->type_tests[type_test(types[0].type)].words);
             break;
         }
@@ -1151,6 +1154,8 @@ private:
             if (exit.operation == StateOp::ReadComponent) {
                 result = heap_op(Op::LoadElement, result_type, data, word, storage, none, 8, component, bounds);
             } else {
+                if (nvr::is_reference(image_.types[types[2].type].kind))
+                    heap_op(Op::Remember, {}, entry, args[2]);
                 heap_op(Op::StoreElement, {}, data, word, storage, args[2], 8, component, bounds);
             }
             break;
@@ -1172,6 +1177,8 @@ private:
             if (exit.operation == StateOp::ReadElement) {
                 result = heap_op(Op::LoadElement, result_type, data, args[1], storage, none, declared, none, bounds);
             } else {
+                if (nvr::is_reference(image_.types[types[2].type].kind))
+                    heap_op(Op::Remember, {}, entry, args[2]);
                 heap_op(Op::StoreElement, {}, data, args[1], storage, args[2], declared, none, bounds);
             }
             break;
@@ -1230,6 +1237,8 @@ private:
         if (appends) entry = typed_entry(arguments[0], exit.arguments[0].type, entry_state(op.block));
         const auto charged = counter_add(read(c_var(), cur_), 1);
         def_[cur_][c_var()] = charged;
+        if (appends && nvr::is_reference(image_.types[exit.arguments[1].type].kind))
+            heap_op(Op::Remember, {}, entry, arguments[1]);
         Inst in;
         in.op = allocates ? Op::AllocObject : Op::Append;
         in.operands[0] = charged;

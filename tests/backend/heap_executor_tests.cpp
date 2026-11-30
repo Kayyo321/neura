@@ -155,6 +155,32 @@ nvr::Image scalar_elements_image(nvr::Block allocation) {
     return nvr::load(nvr::encode(image));
 }
 
+template <typename Verify>
+void verify_heap_modes(const nvr::Image& image, Verify&& verify) {
+    nvm::TierOptions options;
+    options.hint_after = 1;
+    options.region_after = 1;
+    options.native_after = 1;
+    options.programs = nvm::TierOptions::Programs::On;
+    options.tier3 = nvm::TierOptions::Tier3::Off;
+    nvm::TierCache regions(image, options);
+    nvm::RunLimits limits;
+    limits.jit = jit::Mode::Off;
+    limits.tier_cache = &regions;
+    for (const std::uint8_t tier : {0, 1, 2}) {
+        limits.tier = tier;
+        verify("tier " + std::to_string(tier), limits);
+    }
+    if (nvm::tier_ceiling() >= 2 && jit::native::supported()) {
+        limits.jit = jit::Mode::On;
+        verify("tier 2 with JIT", limits);
+        options.tier3 = nvm::TierOptions::Tier3::Native;
+        nvm::TierCache native(image, options);
+        limits.tier_cache = &native;
+        verify("native tier 3", limits);
+    }
+}
+
 } // namespace
 
 NEURA_TEST(heap, retained_cell_storage_executes_in_every_tier_and_round_trips) {
@@ -402,28 +428,81 @@ NEURA_TEST(heap, hard_limit_traces_before_admitting_a_serial_allocation) {
                   mode + ": collection does not reset the handle limit");
         }
     };
-    nvm::TierOptions options;
-    options.hint_after = 1;
-    options.region_after = 1;
-    options.native_after = 1;
-    options.programs = nvm::TierOptions::Programs::On;
-    options.tier3 = nvm::TierOptions::Tier3::Off;
-    nvm::TierCache regions(image, options);
-    nvm::RunLimits limits;
-    limits.jit = jit::Mode::Off;
-    limits.tier_cache = &regions;
-    for (const std::uint8_t tier : {0, 1, 2}) {
-        limits.tier = tier;
-        verify("tier " + std::to_string(tier), limits);
-    }
-    if (nvm::tier_ceiling() >= 2 && jit::native::supported()) {
-        limits.jit = jit::Mode::On;
-        verify("tier 2 with JIT", limits);
-        options.tier3 = nvm::TierOptions::Tier3::Native;
-        nvm::TierCache native(image, options);
-        limits.tier_cache = &native;
-        verify("native tier 3", limits);
-    }
+    verify_heap_modes(image, verify);
+}
+
+NEURA_TEST(heap, young_objects_reachable_through_promoted_owners_survive_collection) {
+    auto image = collection_image();
+    image.layouts.push_back({nvr::absent, {4}});
+    image.types.push_back({Kind::Object, 0, 1}); // holder, type 9
+    image.types.push_back({Kind::Array, 0, 4}); // object[], type 10
+    image.constants.push_back({6, {0, 16, 0, 0, 0, 0, 0, 0}}); // length 4096
+    const nvr::Value holder{ValueKind::Slot, 9, 1};
+    const nvr::Value list{ValueKind::Slot, 7, 2};
+    const nvr::Value array{ValueKind::Slot, 10, 3};
+    const nvr::Value child{ValueKind::Slot, 4, 4};
+    const nvr::Value zero{ValueKind::Constant, 6, 3};
+    const auto call = [](std::uint32_t target, std::uint32_t resume, std::vector<nvr::Value> arguments = {}) {
+        nvr::Exit exit;
+        exit.kind = nvr::ExitKind::Call;
+        exit.target = target;
+        exit.resume = resume;
+        exit.arguments = std::move(arguments);
+        return one_exit(std::move(exit));
+    };
+    nvr::Function entry;
+    entry.parameter_count = 1;
+    entry.result_type = 1;
+    entry.frame_types = {3, 9, 7, 10, 4, 8};
+    entry.blocks = {
+        state_block(Op::AllocateObject, 1, 1, {}, 1),
+        state_block(Op::AllocateCollection, 2, 2, {}, 7),
+        state_block(Op::AllocateObject, 3, 4),
+        state_block(Op::AllocateCollection, 4, 3, {child}, 10),
+        call(1, 5), call(2, 6, {holder, list, array}), call(1, 7), call(1, 8),
+        state_block(Op::ReadField, 9, 4, {holder}),
+        state_block(Op::ReadTag, 10, 5, {child}),
+        state_block(Op::ReadElement, 11, 4, {list, zero}),
+        state_block(Op::ReadTag, 12, 5, {child}),
+        state_block(Op::ReadElement, 13, 4, {array, zero}),
+        state_block(Op::ReadTag, 14, 5, {child}),
+        return_block({{ValueKind::Constant, 1, 0}}),
+    };
+
+    // Returning drops the filler allocation. The first call collects with
+    // the three owners reachable. The later calls collect after the stores.
+    nvr::Function pressure;
+    pressure.frame_types = {5};
+    pressure.blocks = {state_block(Op::RepeatCollection, 1, 0, {{ValueKind::Constant, 6, 4}, zero}, 5), return_block()};
+
+    // The three different children are reachable only through the old
+    // holder, list and array respectively after this activation returns.
+    nvr::Function attach;
+    attach.parameter_count = 3;
+    attach.frame_types = {9, 7, 10, 4};
+    const nvr::Value young{ValueKind::Slot, 4, 3};
+    attach.blocks = {
+        state_block(Op::AllocateObject, 1, 3),
+        state_block(Op::WriteField, 2, nvr::absent, {{ValueKind::Slot, 9, 0}, young}),
+        state_block(Op::AllocateObject, 3, 3),
+        state_block(Op::AppendElement, 4, nvr::absent, {{ValueKind::Slot, 7, 1}, young}),
+        state_block(Op::AllocateObject, 5, 3),
+        state_block(Op::WriteElement, 6, nvr::absent, {{ValueKind::Slot, 10, 2}, zero, young}),
+        return_block(),
+    };
+    image.functions = {std::move(entry), std::move(pressure), std::move(attach)};
+    image = nvr::load(nvr::encode(image));
+    verify_heap_modes(image, [&](const std::string& mode, nvm::RunLimits limits) {
+        for (const std::uint64_t cells : {8000, 20000}) {
+            limits.max_heap_cells = cells;
+            const auto run = finish(image, limits);
+            check(run.event.kind == nvm::Event::Kind::Completed, mode + ": " + describe(run, image));
+            for (const std::uint64_t handle : {7, 8, 9}) {
+                check(std::ranges::any_of(run.entries, [&](const auto& row) { return row.handle == handle; }),
+                      mode + ": child " + std::to_string(handle) + " remains live");
+            }
+        }
+    });
 }
 
 NEURA_TEST(heap, reference_elements_keep_objects_alive) {
