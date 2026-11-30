@@ -748,8 +748,18 @@ def test_zygote_restart(args, image):
         time.sleep(0.2)
         status, _, body = request(host.port, "GET", "/hello")
         check(status == 200 and body == b"hello from http\n", f"after the zygote died: {status} {body!r}")
-        replaced = host.children(zygote=True)
-        check(len(replaced) == 1 and replaced != zygotes, f"a new zygote: {zygotes} then {replaced}")
+        # The new zygote is a child of the connection thread that started
+        # it. When that thread ends, the zygote moves to another host
+        # thread, and a reading of the thread lists that straddles the move
+        # sees it in neither, so the reading is repeated for a while.
+        deadline = time.monotonic() + 5
+        while True:
+            replaced = host.children(zygote=True)
+            if (len(replaced) == 1 and replaced != zygotes) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        check(len(replaced) == 1 and replaced != zygotes,
+              f"a new zygote: {zygotes} then {replaced}; host log:\n{host.stderr()}")
     finally:
         host.stop()
     check("the worker zygote ended; starting a new one" in host.stderr(), "the zygote restart is logged")
