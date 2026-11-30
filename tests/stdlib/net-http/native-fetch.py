@@ -134,8 +134,9 @@ class Peer:
                                 raise AssertionError("an unverified TLS peer received application bytes")
                             continue
                         self.respond(connection)
-                except (BrokenPipeError, ConnectionResetError):
-                    # The deadline and malformed-response cases close early.
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    # The deadline and malformed-response cases close early. Windows
+                    # reports a send on a connection the client closed as an abort.
                     if self.case not in {"timeout", "absolute-deadline", "oversized-header", "oversized-body"}:
                         self.errors.put(AssertionError(f"{self.case}: client closed before the fixture responded"))
                         return
