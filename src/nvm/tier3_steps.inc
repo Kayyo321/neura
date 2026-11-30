@@ -465,6 +465,16 @@
         return 0;
     }
 
+    static std::uint64_t tier3_native_remember(tier3::Context* context, void* entry, std::uint64_t value) {
+        try {
+            tier3_self(context).heap_.remember(entry, value);
+            tier3_native_status(context, tier3::NativeStatus::Ok);
+        } catch (...) {
+            tier3_native_exception(context);
+        }
+        return 0;
+    }
+
     // An allocation's or append's slow path inside inlined code (design 3.6):
     // the state's frames as tier 1 has them at the block's commit, the
     // helper under R3, its result in the innermost frame, which goes on at
@@ -533,6 +543,7 @@
         context.callee_cells = tier3_cells_.data();
         context.handle_table = heap_.handle_table();
         context.allocator = heap_.native_allocator();
+        context.nursery = heap_.nursery_cursor();
         context.globals = globals_.data();
         context.global_initialized = global_initialized_.data();
         context.live_cells = &live_cells_;
@@ -544,7 +555,8 @@
         context.fast_appends = 0;
         context.cell_entries = 0;
         context.heap_functions = {&State::tier3_native_set_element, &State::tier3_native_check_heap,
-                                  &State::tier3_native_inlined_helper, &State::tier3_native_grow_list};
+                                  &State::tier3_native_inlined_helper, &State::tier3_native_grow_list,
+                                  &State::tier3_native_remember};
     }
 
     // The statistics of the inline allocations and appends of an activation.

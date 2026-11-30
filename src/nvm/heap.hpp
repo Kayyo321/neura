@@ -2,6 +2,7 @@
 
 #include "addressable.hpp"
 #include "nvr/image.hpp"
+#include "young_arena.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -129,6 +131,10 @@ public:
     Heap(const Heap&) = delete;
     Heap& operator=(const Heap&) = delete;
     ~Heap() { release_all(); }
+
+    void enable_nursery() { nursery_enabled_ = true; }
+    bool nursery_enabled() const { return nursery_enabled_; }
+    YoungArena::Cursor* nursery_cursor() { return nursery_enabled_ ? nursery_.cursor() : nullptr; }
 
     // --- Lookup ---------------------------------------------------------
 
@@ -513,8 +519,9 @@ public:
     // A text or bytes entry holding `bytes`.
     std::uint64_t create_text(EntryKind kind, std::uint32_t type, std::string_view bytes) {
         reserve_handle();
-        auto* item = new (blocks_.allocate(inline_bytes(bytes.size(), ElementWidth::W1))) ArrayEntry{};
-        item->head = {kind, inline_flag, ElementWidth::W1, ElementWidth::W1, type, bytes.size()};
+        const auto size = inline_bytes(bytes.size(), ElementWidth::W1);
+        auto* item = new (allocate_entry(size)) ArrayEntry{};
+        item->head = {kind, allocation_flags(size, inline_flag), ElementWidth::W1, ElementWidth::W1, type, bytes.size()};
         item->data = reinterpret_cast<unsigned char*>(item + 1);
         if (!bytes.empty()) std::memcpy(item->data, bytes.data(), bytes.size());
         ++text_counters_.allocations;
@@ -528,8 +535,9 @@ public:
     // views of live entries: allocating a block never moves an entry.
     std::uint64_t create_text_parts(std::uint32_t type, std::size_t total, std::span<const std::string_view> parts) {
         reserve_handle();
-        auto* item = new (blocks_.allocate(inline_bytes(total, ElementWidth::W1))) ArrayEntry{};
-        item->head = {EntryKind::Text, inline_flag, ElementWidth::W1, ElementWidth::W1, type, total};
+        const auto size = inline_bytes(total, ElementWidth::W1);
+        auto* item = new (allocate_entry(size)) ArrayEntry{};
+        item->head = {EntryKind::Text, allocation_flags(size, inline_flag), ElementWidth::W1, ElementWidth::W1, type, total};
         item->data = reinterpret_cast<unsigned char*>(item + 1);
         std::size_t at = 0;
         for (const auto part : parts) {
@@ -622,6 +630,28 @@ public:
     }
 
     bool marked(Ref ref) const { return (ref.entry_->flags & marked_flag) != 0; }
+    bool young(Ref ref) const { return (ref.entry_->flags & young_flag) != 0; }
+
+    // The executor calls this only for reference words. Old entries need
+    // scanning during a minor collection if they can reach a young entry.
+    bool needs_remembering(Ref owner) const {
+        return (owner.entry_->flags & remember_mask()) == old_flag;
+    }
+    void remember(Ref owner, std::uint64_t value) {
+        if (!needs_remembering(owner)) return;
+        const auto child = find(value);
+        if (child && young(child)) {
+            remembered_.insert(owner.entry_);
+            owner.entry_->flags |= remembered_flag;
+        }
+    }
+    void remember(void* owner, std::uint64_t value) {
+        remember(Ref{static_cast<Entry*>(owner)}, value);
+    }
+    template <typename Visit>
+    void visit_remembered(Visit&& visit) const {
+        for (auto* owner : remembered_) visit(Ref{owner});
+    }
 
     // Region entries (NVR 1.7): an entry a storage region owns carries the
     // flag, which native code reads (flags_offset) to send its appends to the
@@ -698,7 +728,7 @@ public:
     // entry and, for every unmarked one, calls `dropped(handle, cells)` and
     // frees it. `dropped` must not use the heap.
     template <typename Dropped>
-    void sweep(Dropped&& dropped) {
+    void sweep(Dropped&& dropped, bool young_only = false) {
         // Visits only the pages that exist, in ascending order, and drops
         // the released ones from live_pages_ as it goes.
         std::size_t kept = 0;
@@ -710,9 +740,12 @@ public:
             ++swept_pages_;
             for (std::size_t index = 0; index < page_size; ++index) {
                 auto& item = stored->entries[index];
-                if (!item) continue;
+                if (!item || (young_only && (item->flags & young_flag) == 0)) continue;
                 const auto handle = (static_cast<std::uint64_t>(page) << page_bits) | index;
-                if (clear_mark(handle, item)) continue;
+                if (clear_mark(handle, item)) {
+                    if ((item->flags & young_flag) != 0) promoted_.push_back(item);
+                    continue;
+                }
                 dropped(handle, cells_released_by(handle, Ref{item}));
                 drop_handle(handle, std::exchange(item, nullptr));
                 --stored->live;
@@ -725,6 +758,13 @@ public:
         }
         live_pages_.resize(kept);
         released_pages_ = 0;
+        // Two retained-storage handles may name one block. Keep that block's
+        // generation until every handle has been accounted for in the sweep.
+        for (auto* item : promoted_)
+            item->flags = static_cast<std::uint8_t>((item->flags & ~young_flag) | old_flag);
+        promoted_.clear();
+        for (auto* item : remembered_) item->flags &= static_cast<std::uint8_t>(~remembered_flag);
+        remembered_.clear();
     }
 
     // The pages the last sweep() visited: those that existed. For tests of
@@ -814,7 +854,7 @@ public:
                                      item->declared == ElementWidth::W4 || item->declared == ElementWidth::W8) &&
                                     (item->storage == item->declared || item->storage == ElementWidth::W8);
                 if (static_cast<unsigned>(item->kind) > static_cast<unsigned>(EntryKind::Bytes) || !widths ||
-                    (item->flags & ~(marked_flag | inline_flag | region_flag)) != 0 || (item->flags & marked_flag) != 0) {
+                    (item->flags & ~entry_flags_mask) != 0 || (item->flags & marked_flag) != 0) {
                     return "the header of handle " + std::to_string(handle);
                 }
                 live_blocks.push_back(item);
@@ -989,6 +1029,9 @@ public:
     static constexpr std::size_t count_offset() { return offsetof(Entry, count); }
     static constexpr std::uint8_t marked_flag_mask() { return marked_flag; }
     static constexpr std::uint8_t inline_flag_mask() { return inline_flag; }
+    static constexpr std::uint8_t nursery_object_flags() { return young_flag | arena_flag; }
+    static constexpr std::uint8_t remember_mask() { return old_flag | remembered_flag; }
+    static constexpr std::uint8_t old_entry_flag() { return old_flag; }
     static constexpr std::size_t identity_offset() { return offsetof(ObjectEntry, identity); }
     static constexpr std::size_t initialized_offset() { return sizeof(ObjectEntry); }
     static constexpr std::size_t first_field_offset(std::size_t fields) {
@@ -1080,6 +1123,12 @@ private:
     static constexpr std::uint8_t inline_flag = 2;
     // NVR 1.7: the entry belongs to a storage region, not to the collector.
     static constexpr std::uint8_t region_flag = 4;
+    static constexpr std::uint8_t young_flag = 8;
+    static constexpr std::uint8_t old_flag = 16;
+    static constexpr std::uint8_t arena_flag = 32;
+    static constexpr std::uint8_t remembered_flag = 64;
+    static constexpr auto entry_flags_mask =
+        marked_flag | inline_flag | region_flag | young_flag | old_flag | arena_flag | remembered_flag;
 
     // The header every entry starts with (Published layout).
     struct Entry {
@@ -1296,10 +1345,30 @@ private:
         return detail::allocation_bytes(length, static_cast<std::size_t>(width), sizeof(ArrayEntry));
     }
 
+    bool in_nursery_arena(std::size_t bytes) const {
+        return nursery_enabled_ && bytes <= YoungArena::max_entry_bytes;
+    }
+
+    void* allocate_entry(std::size_t bytes) {
+        return in_nursery_arena(bytes) ? nursery_.allocate(bytes) : blocks_.allocate(bytes);
+    }
+
+    std::uint8_t allocation_flags(std::size_t bytes, std::uint8_t flags = 0) const {
+        if (nursery_enabled_) flags |= young_flag;
+        if (in_nursery_arena(bytes)) flags |= arena_flag;
+        return flags;
+    }
+
+    void release_entry(Entry* item, std::size_t bytes) {
+        if ((item->flags & arena_flag) != 0) nursery_.release(item);
+        else blocks_.deallocate(item, bytes);
+    }
+
     // A new object block with no field initialized and every field zero.
     ObjectEntry* new_object(std::uint32_t layout, std::size_t fields) {
-        auto* item = new (blocks_.allocate(object_bytes(fields))) ObjectEntry{};
-        item->head = {EntryKind::Object, 0, ElementWidth::W8, ElementWidth::W8, layout, fields};
+        const auto size = object_bytes(fields);
+        auto* item = new (allocate_entry(size)) ObjectEntry{};
+        item->head = {EntryKind::Object, allocation_flags(size), ElementWidth::W8, ElementWidth::W8, layout, fields};
         const auto words = word_count(fields) + fields;
         if (words != 0) std::memset(static_cast<void*>(item + 1), 0, words * 8);
         return item;
@@ -1315,19 +1384,20 @@ private:
             auto* data = static_cast<unsigned char*>(blocks_.allocate(bytes));
             void* block = nullptr;
             try {
-                block = blocks_.allocate(sizeof(ListEntry));
+                block = allocate_entry(sizeof(ListEntry));
             } catch (...) {
                 blocks_.deallocate(data, bytes);
                 throw;
             }
             auto* item = new (block) ListEntry{};
-            item->array.head = {kind, 0, declared, storage, type, length};
+            item->array.head = {kind, allocation_flags(sizeof(ListEntry)), declared, storage, type, length};
             item->array.data = data;
             item->capacity = bytes / w;
             return &item->array;
         }
-        auto* item = new (blocks_.allocate(inline_bytes(length, storage))) ArrayEntry{};
-        item->head = {kind, inline_flag, declared, storage, type, length};
+        const auto size = inline_bytes(length, storage);
+        auto* item = new (allocate_entry(size)) ArrayEntry{};
+        item->head = {kind, allocation_flags(size, inline_flag), declared, storage, type, length};
         item->data = reinterpret_cast<unsigned char*>(item + 1);
         return item;
     }
@@ -1410,22 +1480,23 @@ private:
 
     // Frees the entry's block and any buffer it owns.
     void release(Entry* item) {
+        if ((item->flags & remembered_flag) != 0) remembered_.erase(item);
         switch (item->kind) {
         case EntryKind::Object:
-            blocks_.deallocate(item, object_bytes(static_cast<std::size_t>(item->count)));
+            release_entry(item, object_bytes(static_cast<std::size_t>(item->count)));
             return;
         case EntryKind::List: {
             auto* l = reinterpret_cast<ListEntry*>(item);
             blocks_.deallocate(l->array.data,
                                static_cast<std::size_t>(l->capacity) * static_cast<std::size_t>(item->storage));
-            blocks_.deallocate(item, sizeof(ListEntry));
+            release_entry(item, sizeof(ListEntry));
             return;
         }
         case EntryKind::Array:
             if ((item->flags & inline_flag) == 0) {
                 const auto length = static_cast<std::size_t>(item->count);
                 blocks_.deallocate(reinterpret_cast<ArrayEntry*>(item)->data, length * 8);
-                blocks_.deallocate(item, inline_bytes(length, item->declared));
+                release_entry(item, inline_bytes(length, item->declared));
                 return;
             }
             break;
@@ -1433,7 +1504,7 @@ private:
         case EntryKind::Bytes:
             break;
         }
-        blocks_.deallocate(item, inline_bytes(static_cast<std::size_t>(item->count), item->storage));
+        release_entry(item, inline_bytes(static_cast<std::size_t>(item->count), item->storage));
     }
 
     bool clear_mark(std::uint64_t handle, Entry* item) {
@@ -1497,6 +1568,10 @@ private:
     std::map<std::uint64_t, StorageAlias> storage_aliases_;
 
     Blocks blocks_;
+    YoungArena nursery_;
+    bool nursery_enabled_ = false;
+    std::unordered_set<Entry*> remembered_;
+    std::vector<Entry*> promoted_;
     // Owns the pages it points to (null: a page that does not exist).
     std::vector<Page*> pages_;
     // The published record of pages_ (handle_table()), rewritten whenever

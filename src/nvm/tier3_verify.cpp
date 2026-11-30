@@ -61,7 +61,8 @@ bool heap_check(Op op) {
 
 // A write of the heap or the globals.
 bool heap_write(Op op) {
-    return op == Op::StoreField || op == Op::StoreElement || op == Op::StoreGlobal || op == Op::Widen || fast_path(op);
+    return op == Op::StoreField || op == Op::StoreElement || op == Op::StoreGlobal || op == Op::Widen ||
+           op == Op::Remember || fast_path(op);
 }
 
 bool terminator(Op op) {
@@ -133,7 +134,7 @@ const char* name_of(Op op) {
                                   "checknotnil", "lookup", "checkkind", "checkinit", "checkindex", "checkglobalinit",
                                   "testkind",  "loadtag",  "loadfield", "loadlength", "loaddata",   "loadstorage",
                                   "loadelement", "loadversion", "loadglobal", "select", "storefield", "storeelement",
-                                  "storeglobal", "widen", "allocobject", "append", "canon",     "sqrt",
+                                  "storeglobal", "remember", "widen", "allocobject", "append", "canon", "sqrt",
                                   "resultword"};
     static_assert(sizeof(names) / sizeof(names[0]) == static_cast<std::size_t>(Op::ResultWord) + 1);
     return names[static_cast<int>(op)];
@@ -543,6 +544,7 @@ private:
                 pointer(in.operands[0], "its entry");
                 break;
             case Op::StoreField:
+            case Op::Remember:
                 pointer(in.operands[0], "its entry");
                 operand_bits(in.operands[1], "the value");
                 break;
