@@ -3,6 +3,7 @@
 
 import argparse
 import concurrent.futures
+import os
 import pathlib
 import socket
 import ssl
@@ -85,8 +86,13 @@ def serve(listener, context, case):
                     raise
 
 
+# NEURA_TEST_TIMEOUT_SCALE comes from CMake (docs/ContinuousIntegration.md). The
+# limit of run() only guards against a hang, so it grows on slow machines.
+RUN_TIMEOUT = 30 * int(os.environ.get("NEURA_TEST_TIMEOUT_SCALE", "1"))
+
+
 def run(args):
-    result = subprocess.run(args, text=True, capture_output=True, timeout=30)
+    result = subprocess.run(args, text=True, capture_output=True, timeout=RUN_TIMEOUT)
     if result.returncode:
         raise AssertionError(f"command exited with {result.returncode}: {result.stderr}\n{result.stdout}")
     return result.stdout.strip()
