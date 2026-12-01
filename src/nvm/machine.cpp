@@ -1692,16 +1692,8 @@ private:
         }
     }
 
-    bool uses_soft_collection_threshold() const {
+    bool uses_serial_collection_policy() const {
         return !image_.transferable_layouts && fleet_heap_ == nullptr;
-    }
-
-    std::uint64_t collection_threshold(std::uint64_t live) const {
-        // Amortize a full trace without exceeding the allocation limit.
-        const auto window = uses_soft_collection_threshold()
-                                ? std::max<std::uint64_t>(4096, live)
-                                : std::max<std::uint64_t>(256, live / 2);
-        return live + std::min(limits_.max_heap_cells - live, window);
     }
 
     void collect(std::span<const std::uint64_t> temporary_roots, const Heap::Builder* allocation) {
@@ -1770,17 +1762,16 @@ private:
             if (scheduler_) release_scheduler_object(handle);
             remove_live_cells(cells);
         });
-        next_collection_ = collection_threshold(live_cells_);
+        const auto headroom = limits_.max_heap_cells - live_cells_;
+        next_collection_ = live_cells_ + std::min(headroom, std::max<std::uint64_t>(256, live_cells_ / 2));
     }
 
     void ensure_heap_cells(std::uint64_t cells, std::string_view action,
                            std::span<const std::uint64_t> temporary_roots = {},
                            const Heap::Builder* allocation = nullptr) {
-        if (cells > limits_.max_heap_cells && !uses_soft_collection_threshold()) {
+        if (cells > limits_.max_heap_cells && !uses_serial_collection_policy()) {
             fault(TrapKind::HeapLimit, std::string(action) + std::to_string(cells) + " cells");
         }
-        // The threshold is capped at the hard limit. Any request without
-        // enough hard headroom takes the full trace before the limit check.
         if (cells > next_collection_ - std::min(live_cells_, next_collection_)) {
             collect(temporary_roots, allocation);
         }
@@ -1790,7 +1781,9 @@ private:
         // An individual large request can cross the soft limit even after
         // collection. Give the next allocation a new growth window.
         if (cells > next_collection_ - live_cells_) {
-            next_collection_ = collection_threshold(live_cells_ + cells);
+            const auto projected = live_cells_ + cells;
+            next_collection_ = projected + std::min(limits_.max_heap_cells - projected,
+                                                    std::max<std::uint64_t>(256, projected / 2));
         }
     }
 
@@ -1883,7 +1876,6 @@ private:
 
     void start() {
         started_ = true;
-        next_collection_ = collection_threshold(0);
         if (image_.transferable_layouts && !item_) {
             if (limits_.max_tasks == 0) fault(TrapKind::TaskLimit, "starting the root task");
             scheduler_ = std::make_unique<Scheduler>();

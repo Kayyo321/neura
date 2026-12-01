@@ -536,7 +536,7 @@
         };
         if (!valid_collection_metrics(*this) || !valid_collection_metrics(other))
             return "heap accounting or collection threshold outside its bounds";
-        if (!uses_soft_collection_threshold() &&
+        if (!uses_serial_collection_policy() &&
             (d.differs(peak_cells_, other.peak_cells_, [] { return std::string("peak heap cells"); }) ||
              d.differs(next_collection_, other.next_collection_, [] { return std::string("collection threshold"); })))
             return d.text;
