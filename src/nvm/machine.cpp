@@ -1696,14 +1696,6 @@ private:
         return !image_.transferable_layouts && fleet_heap_ == nullptr;
     }
 
-    std::uint64_t collection_threshold(std::uint64_t live) const {
-        // Amortize a full trace without exceeding the allocation limit.
-        const auto window = uses_serial_collection_policy()
-                                ? std::max<std::uint64_t>(4096, live)
-                                : std::max<std::uint64_t>(256, live / 2);
-        return live + std::min(limits_.max_heap_cells - live, window);
-    }
-
     void collect(std::span<const std::uint64_t> temporary_roots, const Heap::Builder* allocation) {
         const TierTimes::Scope timing(times_, TierTimes::Category::Collection);
         for (std::size_t i = 0; i < const_values_.size(); ++i) {
@@ -1770,24 +1762,17 @@ private:
             if (scheduler_) release_scheduler_object(handle);
             remove_live_cells(cells);
         });
-        next_collection_ = collection_threshold(live_cells_);
+        const auto headroom = limits_.max_heap_cells - live_cells_;
+        next_collection_ = live_cells_ + std::min(headroom, std::max<std::uint64_t>(256, live_cells_ / 2));
     }
 
     void ensure_heap_cells(std::uint64_t cells, std::string_view action,
                            std::span<const std::uint64_t> temporary_roots = {},
                            const Heap::Builder* allocation = nullptr) {
-        // The soft threshold is capped at the hard limit. A request that
-        // fits the remaining window is already admitted under both bounds.
-        const auto room = next_collection_ - std::min(live_cells_, next_collection_);
-        if (cells > room) {
-            collect_for_allocation(cells, action, temporary_roots, allocation);
+        if (cells > limits_.max_heap_cells && !uses_serial_collection_policy()) {
+            fault(TrapKind::HeapLimit, std::string(action) + std::to_string(cells) + " cells");
         }
-    }
-
-    void collect_for_allocation(std::uint64_t cells, std::string_view action,
-                                std::span<const std::uint64_t> temporary_roots,
-                                const Heap::Builder* allocation) {
-        if (cells <= limits_.max_heap_cells || uses_serial_collection_policy()) {
+        if (cells > next_collection_ - std::min(live_cells_, next_collection_)) {
             collect(temporary_roots, allocation);
         }
         if (cells > limits_.max_heap_cells - live_cells_) {
@@ -1796,7 +1781,9 @@ private:
         // An individual large request can cross the soft limit even after
         // collection. Give the next allocation a new growth window.
         if (cells > next_collection_ - live_cells_) {
-            next_collection_ = collection_threshold(live_cells_ + cells);
+            const auto projected = live_cells_ + cells;
+            next_collection_ = projected + std::min(limits_.max_heap_cells - projected,
+                                                    std::max<std::uint64_t>(256, projected / 2));
         }
     }
 
