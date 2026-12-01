@@ -1346,7 +1346,10 @@ export let H2 = module (
     /// `Err` is answered with 500 and an empty body. A request whose header list is over the limit is answered
     /// with 431; one whose fields `Headers` cannot hold, or whose method is not a token, with 400; a body past
     /// `settings.max_body` resets the stream. A response's trailers, when it has any, follow its body. Returns
-    /// `Ok` when the client closes the connection, and the connection error otherwise.
+    /// `Ok` when the client closes the connection, and the connection error otherwise. A client that sent GOAWAY
+    /// has closed the connection, even when its system then resets the connection under this end's late frames,
+    /// on a write or on the next read; a reset that follows neither a GOAWAY nor the end of the client's data ends
+    /// serving with the transport's error.
     .[NoDiscard, Since("0.3.1")]
     export let serve_connection = func(transport: Transport<uint8[list], uint8[list]>,
         handler: func(messages.HttpRequest<uint8[list]>) -> Result<messages.HttpResponse<uint8[list]>>,
@@ -1360,6 +1363,10 @@ export let H2 = module (
                 Optional.Some(stream) => {
                     stream.handled = true;
                     serve_stream(connection, stream, handler)?;
+                    if (connection.closed) {
+                        let _ = ended(connection)?;
+                        return bytes.ok();
+                    }
                 },
                 Optional.None => {
                     if (not pump_or_end(connection)?) {
@@ -1524,11 +1531,15 @@ export let H2 = module (
 
     /// @brief Reads one frame for a serving loop. A read that timed out (the preface or idle timeout) ends the
     /// connection as an orderly close, GOAWAY with NO_ERROR, and serving with `Ok`; any other failed wait ends it
-    /// with INTERNAL_ERROR and the error.
-    let pump_or_end = func(connection: session.Session) -> Result<bool> => match (connection.pump()) {
-        Result.Ok(more) => Result<bool>.Ok(more),
-        Result.Err(problem) => timed_out(problem) ? quiet_end(connection)
-            : Result<bool>.Err(connection.end_after(problem)),
+    /// with INTERNAL_ERROR and the error. A connection a failed write closed, before or during the read, ends as
+    /// `ended` says.
+    let pump_or_end = func(connection: session.Session) -> Result<bool> {
+        return ended(connection) unless not connection.closed;
+        return match (connection.pump()) {
+            Result.Ok(more) => Result<bool>.Ok(more),
+            Result.Err(problem) => connection.closed && connection.peer_ended ? Result<bool>.Ok(false)
+                : timed_out(problem) ? quiet_end(connection) : Result<bool>.Err(connection.end_after(problem)),
+        };
     };
 
     /// @brief Whether `problem` is an Io TimedOut.
@@ -1640,7 +1651,8 @@ export let H2 = module (
             },
             Result.Err(problem) => {
                 if (connection.closed) {
-                    return Result<Unit>.Err(problem);
+                    // The client gone in order ends serving with `Ok` (`ended`); any other failure with the error.
+                    return connection.peer_ended ? bytes.ok() : Result<Unit>.Err(problem);
                 }
                 // The peer reset the stream, or the response could not be sent (such as a header list past the
                 // peer's limit): the stream ends here, with RST_STREAM unless the peer already reset it.
@@ -1774,9 +1786,10 @@ export let H2 = module (
     /// end is reset with INTERNAL_ERROR, and a request it did not read to its end with NO_ERROR (RFC 9113 section
     /// 8.1). A handler `Err` resets the stream, unless the connection failed, which ends serving. A request whose
     /// header list is over the limit is answered with 431. Returns `Ok` when the client closes the connection, and
-    /// the connection error otherwise. A client that closes the connection while this end still finishes its
-    /// streams, so that a write such as a RST_STREAM fails, has closed it too, unless the handler returns that
-    /// write's error.
+    /// the connection error otherwise. A client that sent GOAWAY has closed the connection, even when its system
+    /// then resets the connection under this end's late frames, which this end may meet on a write or on its next
+    /// read. A reset that follows neither a GOAWAY nor the end of the client's data ends serving with the
+    /// transport's error, unless a handler met it and did not return it.
     .[NoDiscard, Since("0.3.1")]
     export let serve_streams = func(transport: Transport<uint8[list], uint8[list]>,
         handler: func(H2ServerStream) -> Result<Unit>, settings: H2Settings) -> Result<Unit> {
@@ -1813,9 +1826,9 @@ export let H2 = module (
     };
 
     /// @brief Runs the handler on one stream and closes what it left open: false when the client closed the
-    /// connection meanwhile, and the error of a connection error. A RST_STREAM that the client's socket no longer
-    /// takes closes the session, and `Session.reset` discards the failure: the client went away while this end
-    /// finished the stream, as when a write of the handler fails, so that is false too.
+    /// connection meanwhile, and the error of a connection error. A RST_STREAM that fails closes the session,
+    /// which `Session.reset` does not report: serving then ends as `ended` says, with `Ok` only when the client
+    /// ended the connection in order.
     let serve_live = func(connection: session.Session, stream: session.Stream, handler: func(H2ServerStream) -> Result<Unit>)
         -> Result<bool> {
         match (stream.failure) {
@@ -1845,6 +1858,9 @@ export let H2 = module (
         last outcome = handler(new H2ServerStream(Seal.Value, connection, stream));
         if (connection.closed) {
             // The client closed the connection, or a connection error closed it.
+            if (connection.peer_ended) {
+                return Result<bool>.Ok(false);
+            }
             return match (outcome) {
                 Result.Err(problem) => closed_by_client(problem) ? Result<bool>.Ok(false) : Result<bool>.Err(problem),
                 Result.Ok(_) => Result<bool>.Ok(false),
@@ -1863,8 +1879,21 @@ export let H2 = module (
         return still_open(connection);
     };
 
-    /// @brief Whether serving goes on after a stream was closed: false when closing it found the client gone.
-    let still_open = func(connection: session.Session) -> Result<bool> => Result<bool>.Ok(not connection.closed);
+    /// @brief Whether serving goes on after a stream was closed: true while the connection is open, and otherwise
+    /// as `ended`.
+    let still_open = func(connection: session.Session) -> Result<bool> {
+        return Result<bool>.Ok(true) unless connection.closed;
+        return ended(connection);
+    };
+
+    /// @brief How serving ends on a closed connection: false (`Ok`) when the client ended it in order, its data
+    /// ended at a frame boundary or the connection was reset after its GOAWAY, and otherwise the failed write
+    /// that closed it.
+    let ended = func(connection: session.Session) -> Result<bool> {
+        return Result<bool>.Ok(false) unless not connection.peer_ended;
+        return Result<bool>.Err(optional.value_or<error.Error>(connection.write_failure,
+            error.custom(session.ClosedCode, "the HTTP/2 connection is closed")));
+    };
 
     /// @brief Whether `problem` says the peer closed the connection.
     let closed_by_client = func(problem: error.Error) -> bool => match (problem) {

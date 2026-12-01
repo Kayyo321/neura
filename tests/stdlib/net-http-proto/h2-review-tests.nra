@@ -55,6 +55,47 @@ let H2ReviewTests = module (
         };
     );
 
+    // A client that went away: it sent `parts`, then its data ends, or with `reset_at_end` the connection is reset;
+    // this end's sends from the `fail_from`th on find the connection reset.
+    .[Final, NotThreadSafe]
+    let Gone = class implements Transport<uint8[list], uint8[list]> (
+        let chunks: uint8[list][list] = new;
+        let next: int = 0;
+        let reset_at_end: bool = false;
+        let fail_from: int = 0;
+        let sends: int = 0;
+
+        export let init = func(parts: uint8[list][list], reset: bool, failing_send: int) {
+            chunks = parts;
+            reset_at_end = reset;
+            fail_from = failing_send;
+        };
+
+        export let receive = func -> Result<Optional<uint8[list]>> {
+            if (next < chunks.length) {
+                next++;
+                return Result<Optional<uint8[list]>>.Ok(Optional<uint8[list]>.Some(chunks[next - 1]));
+            }
+            if (reset_at_end) {
+                return Result<Optional<uint8[list]>>.Err(connection_reset());
+            }
+            return Result<Optional<uint8[list]>>.Ok(Optional<uint8[list]>.None);
+        };
+
+        export let send = func(data: uint8[list]) -> Result<Unit> {
+            sends++;
+            if (sends >= fail_from) {
+                return Result<Unit>.Err(connection_reset());
+            }
+            return Result<Unit>.Ok(Unit.Value);
+        };
+
+        export let close = func -> Result<Unit> => Result<Unit>.Ok(Unit.Value);
+    );
+
+    let connection_reset = func -> errors.Error => errors.Error.Io {
+        kind: errors.IoErrorKind.ConnectionReset, message: "the connection was reset", path: "" };
+
     let frame = func(out: uint8[list], kind: int, flags: int, stream: int, payload: uint8[list]) {
         last length = payload.length;
         out.append((length >> 16) as uint8);
@@ -495,6 +536,32 @@ let H2ReviewTests = module (
         last padded = client_start();
         frame(padded, 1, 44, 1, new([0, 0, 0, 0, 0]));
         test.assert_equal_string("PROTOCOL_ERROR", serve(new Scripted(one(padded), false), new h2.H2Settings()));
+    };
+
+    // A write that finds the connection reset: the server reads what the client sent before it went. A client
+    // that sent GOAWAY, or whose data ended at a frame boundary, closed the connection, so serving ends with Ok;
+    // otherwise the reset is the error. Here the server's SETTINGS goes out and its SETTINGS acknowledgment,
+    // written while it reads the client's first frames, finds the client gone.
+    export let test_a_reset_write_reads_for_the_goaway = func() -> void {
+        test.assert_equal_string("ok", serve_gone(true, true));
+        test.assert_equal_string("ok", serve_gone(false, false));
+        test.assert_equal_string("reset", serve_gone(false, true));
+    };
+
+    let serve_gone = func(goaway: bool, reset_at_end: bool) -> string {
+        last script = client_start();
+        frame(script, 6, 0, 0, zeros(8));
+        if (goaway) {
+            frame(script, 7, 0, 0, zeros(8));
+        }
+        return match (h2.serve_connection(new Gone(one(script), reset_at_end, 2), ok_handler, new h2.H2Settings())) {
+            Result.Ok(_) => "ok",
+            Result.Err(problem) => match (problem) {
+                errors.Error.Io { kind, message: _, path: _ } => kind == errors.IoErrorKind.ConnectionReset ? "reset"
+                    : "other",
+                _ => code_name(problem),
+            },
+        };
     };
 
     export let test_the_first_frame_is_settings = func() -> void {

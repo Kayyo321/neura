@@ -16,6 +16,7 @@ let streams = import:Std.Net.TcpStream;
 let strings = import:Std.Text.Strings;
 let test = import:Std.Test;
 let timers = import:Std.Concurrent.Timer;
+let transports = import:Std.Net.Transport;
 let unit = import:Std.Core.Unit;
 
 // Streaming gRPC over Std.Net.Http.H2 on loopback: live ServerStreams on the server (GrpcServer.serve_connection
@@ -436,13 +437,49 @@ let GrpcStreamTests = module (
         test.assert_equal<int>(1, code);
     };
 
+    // A server transport that reports a reset where the client's data ends: the read side of a client that went
+    // away, as macOS reports a connection whose closed client answered a late frame with a reset.
+    .[Final, NotThreadSafe]
+    let ResetAtEnd = class implements transports.Transport<uint8[list], uint8[list]> (
+        last inner: h2.TcpTransport;
+
+        export let init = func(wire: h2.TcpTransport) {
+            inner = wire;
+        };
+
+        export let receive = func -> result.Result<optional.Optional<uint8[list]>> {
+            last got = inner.receive();
+            return match (got) {
+                result.Result.Ok(chunk) => optional.is_some<uint8[list]>(chunk) ? got
+                    : result.Result<optional.Optional<uint8[list]>>.Err(errors.Error.Io {
+                        kind: errors.IoErrorKind.ConnectionReset, message: "stream read failed", path: "" }),
+                result.Result.Err(_) => got,
+            };
+        };
+
+        export let send = func(data: uint8[list]) -> result.Result<unit.Unit> => inner.send(data);
+
+        export let close = func -> result.Result<unit.Unit> => inner.close();
+    );
+
     // RULINGS-19 item 1: requests queued behind a live call must not fill the connection buffer and get the live
     // call reset. Three requests open behind a client-streaming call and push 512 KiB each; then the live call
     // sends its next message, which fits its window, and must still be answered.
-    let serve_with = func(connection: accepted.AcceptedConnection, settings: h2.H2Settings) -> string {
+    let serve_with = func(connection: accepted.AcceptedConnection, settings: h2.H2Settings) -> string =>
+        serve_over(connection, settings, false);
+
+    // Serves the connection, over `ResetAtEnd` when `reset_at_end`; returns "served" or why serving failed.
+    let serve_over = func(connection: accepted.AcceptedConnection, settings: h2.H2Settings, reset_at_end: bool)
+        -> string {
         match (streams.adopt(connection)) {
             result.Result.Ok(stream) => {
-                last served = make_server().serve_connection(new h2.TcpTransport(stream), settings);
+                last wire = new h2.TcpTransport(stream);
+                let served = result.Result<unit.Unit>.Ok(unit.Unit.Value);
+                if (reset_at_end) {
+                    served = make_server().serve_connection(new ResetAtEnd(wire), settings);
+                } else {
+                    served = make_server().serve_connection(wire, settings);
+                }
                 let _ = stream.close();
                 return match (served) {
                     result.Result.Ok(_) => "served",
@@ -456,8 +493,9 @@ let GrpcStreamTests = module (
     };
 
     // Runs a live call with three requests queued behind it, then cancels them and closes the client; returns the
-    // server's outcome. With `linger`, the last queued call waits past the client's drain before its status.
-    let queue_behind_live_call = func(linger: bool) -> string {
+    // server's outcome. With `linger`, the last queued call waits past the client's drain before its status; with
+    // `reset_at_end`, the server's transport reports a reset where the client's data ends.
+    let queue_behind_live_call = func(linger: bool, reset_at_end: bool) -> string {
         last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
         // Four streams of 65,535-octet windows, a 1 MiB body limit and a 1 MiB connection buffer.
         last settings = new h2.H2Settings(16384, 4, 65535, 1048576, 1048576);
@@ -465,7 +503,7 @@ let GrpcStreamTests = module (
         scope {
             last client_task = spawn connect(listener.local_port);
             last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
-            last server_task = spawn serve_with(connection, settings);
+            last server_task = spawn serve_over(connection, settings, reset_at_end);
             last client = test.assert_ok<h2.H2Client>(client_task.join());
             last channel = grpc.channel_over(client, "proto", 65536);
             last live = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Sum"), meta.empty(), none()));
@@ -504,15 +542,46 @@ let GrpcStreamTests = module (
     };
 
     export let test_queued_requests_leave_the_live_call_alone = func() -> void {
-        test.assert_equal_string("served", queue_behind_live_call(false));
+        test.assert_equal_string("served", queue_behind_live_call(false, false));
     };
 
-    // A client that closed while the server still finished a queued call: its status is sent after the client's
-    // drain, and the RST_STREAM that follows meets a closed socket. The client closed the connection, so serving
-    // still ends with Ok.
+    // A client that closed in order (GOAWAY, then its drain) while the server still finished a queued call: the
+    // call's status goes out after the drain ended, and its system answers with a reset. The server meets that
+    // reset on a write (here, on Linux, the RST_STREAM after the handler) or on its next read (on macOS); either way
+    // the client ended the connection after its GOAWAY, so serving ends with Ok.
     export let test_client_gone_before_a_queued_reset = func() -> void {
-        test.assert_equal_string("served", queue_behind_live_call(true));
+        test.assert_equal_string("served", queue_behind_live_call(true, false));
     };
+
+    // The read side of the same close, on any system: the server reads the client's GOAWAY, then a reset where its
+    // data ends. Serving ends with Ok.
+    export let test_reset_after_the_clients_goaway = func() -> void {
+        test.assert_equal_string("served", queue_behind_live_call(false, true));
+    };
+
+    // A reset with no GOAWAY before it is not an orderly close: serving ends with the transport's error.
+    export let test_reset_without_a_goaway = func() -> void {
+        last listener = test.assert_ok<listeners.TcpListener>(listeners.bind("127.0.0.1", 0));
+        let outcome = "";
+        scope {
+            last client_task = spawn open_raw(listener.local_port);
+            last connection = test.assert_ok<accepted.AcceptedConnection>(listener.accept_handle());
+            last server_task = spawn serve_over(connection, server_settings(), true);
+            last stream = test.assert_ok<streams.TcpStream>(client_task.join());
+            last client = test.assert_ok<h2.H2Client>(h2.client_over(new h2.TcpTransport(stream),
+                "127.0.0.1:" + listener.local_port.to_string(), "http", new h2.H2Settings()));
+            last channel = grpc.channel_over(client, "proto", 65536);
+            test.assert_ok<uint8[list]>(channel.unary(path("Ping"), strings.to_bytes("one"), meta.empty(), none()));
+            // The socket closes under the client: no GOAWAY.
+            let _ = stream.close();
+            outcome = server_task.join();
+        }
+        let _ = listener.close();
+        test.assert(strings.starts_with(outcome, "serve failed: Io{kind: ConnectionReset"));
+    };
+
+    let open_raw = func(port: int) -> result.Result<streams.TcpStream> =>
+        streams.connect("127.0.0.1", port, duration.of_seconds(5));
 
     // RULINGS-19 answer 4: a connection idle past the server's idle timeout is ended by the server, in order.
     export let test_idle_timeout = func() -> void {
