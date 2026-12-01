@@ -1,4 +1,4 @@
-// test-options: --allow-net
+// test-options: --allow-net --allow-env
 // host-dependent-counts: the client and the server exchange bytes over a real loopback socket
 let accepted = import:Std.Net.AcceptedConnection;
 let calls = import:Std.Net.Rpc.Call;
@@ -10,6 +10,7 @@ let h2 = import:Std.Net.Http.H2;
 let listeners = import:Std.Net.TcpListener;
 let meta = import:Std.Net.Rpc.Metadata;
 let optional = import:Std.Core.Optional;
+let program = import:Std.Program;
 let result = import:Std.Core.Result;
 let statuses = import:Std.Net.Rpc.Status;
 let streams = import:Std.Net.TcpStream;
@@ -547,10 +548,24 @@ let GrpcStreamTests = module (
 
     // A client that closed in order (GOAWAY, then its drain) while the server still finished a queued call: the
     // call's status goes out after the drain ended, and its system answers with a reset. The server meets that
-    // reset on a write (here, on Linux, the RST_STREAM after the handler) or on its next read (on macOS); either way
-    // the client ended the connection after its GOAWAY, so serving ends with Ok.
+    // reset on a write (on Linux, the RST_STREAM after the handler) or on its next read (on macOS); either way
+    // the client ended the connection after its GOAWAY, so serving ends with Ok. On Windows the reset discards the
+    // frames the server has not read, the GOAWAY among them, so there serving may end with the reset instead.
     export let test_client_gone_before_a_queued_reset = func() -> void {
-        test.assert_equal_string("served", queue_behind_live_call(true, false));
+        last outcome = queue_behind_live_call(true, false);
+        test.assert_with(served_or_windows_reset(outcome, on_windows),
+            "expected <served>, or on Windows a ConnectionReset, got <" + outcome + ">");
+    };
+
+    // Whether `outcome` is "served", or a serve failure with Io ConnectionReset where `windows()` says the tests
+    // run on Windows; `windows` is asked only for such a failure.
+    let served_or_windows_reset = func(outcome: string, windows: func() -> bool) -> bool => outcome == "served"
+        || (strings.starts_with(outcome, "serve failed: Io{kind: ConnectionReset,") && windows());
+
+    // Whether the tests run on Windows, which sets OS to Windows_NT for every process.
+    let on_windows = func -> bool => match (program.Environment.get("OS")) {
+        program.Environment.Lookup.Found(value) => value == "Windows_NT",
+        _ => false,
     };
 
     // The read side of the same close, on any system: the server reads the client's GOAWAY, then a reset where its

@@ -1349,7 +1349,8 @@ export let H2 = module (
     /// `Ok` when the client closes the connection, and the connection error otherwise. A client that sent GOAWAY
     /// has closed the connection, even when its system then resets the connection under this end's late frames,
     /// on a write or on the next read; a reset that follows neither a GOAWAY nor the end of the client's data ends
-    /// serving with the transport's error.
+    /// serving with the transport's error. On Windows, a reset discards the client's frames this end has not read
+    /// yet, so a GOAWAY not yet read when the reset arrives is lost, and serving ends with the reset's error.
     .[NoDiscard, Since("0.3.1")]
     export let serve_connection = func(transport: Transport<uint8[list], uint8[list]>,
         handler: func(messages.HttpRequest<uint8[list]>) -> Result<messages.HttpResponse<uint8[list]>>,
@@ -1789,7 +1790,9 @@ export let H2 = module (
     /// the connection error otherwise. A client that sent GOAWAY has closed the connection, even when its system
     /// then resets the connection under this end's late frames, which this end may meet on a write or on its next
     /// read. A reset that follows neither a GOAWAY nor the end of the client's data ends serving with the
-    /// transport's error, unless a handler met it and did not return it.
+    /// transport's error, unless a handler met it and did not return it. On Windows, a reset discards the client's
+    /// frames this end has not read yet, so a GOAWAY not yet read when the reset arrives is lost, and serving ends
+    /// with the reset's error.
     .[NoDiscard, Since("0.3.1")]
     export let serve_streams = func(transport: Transport<uint8[list], uint8[list]>,
         handler: func(H2ServerStream) -> Result<Unit>, settings: H2Settings) -> Result<Unit> {
