@@ -23,6 +23,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <thread>
 
 #ifndef _WIN32
@@ -897,6 +898,140 @@ export let Files = module:program.Entry (
     check_equal(host.services.open_files(), std::size_t{1}, "open at the trap");
     host.services.end_run();
     check_equal(open_descriptors(), baseline, "released after the trap");
+}
+
+// Gap 16 of docs/design/MemorySafety031.md. A replay checks each request the
+// run makes against the recorded one, not the completion against the request
+// (docs/runtime/NVM.md, "Replay"), so a forged trace can answer `fs.read` with
+// `max = 10` by 5 MB. The completion goes through the checks every completion
+// does and then through the heap limit: the run must complete as the program
+// dictates, identically at every tier and on every repeat, and a heap limit
+// the answer does not fit in must end it on the heap limit and nothing else.
+NEURA_TEST(host, a_forged_replay_completion_larger_than_the_request_allowed_is_an_ordinary_value) {
+    TemporaryDirectory dir("forged-completion");
+    const auto source = dir.path() / "forged.nra";
+    write_text_file(source, R"(let file = import:Std.Fs.File;
+let path = import:Std.Fs.Path;
+let program = import:Std.Program;
+let result = import:Std.Core.Result;
+
+export let Forged = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let opened = result.expect<file.File>(file.open(path.of(args[0]), file.OpenMode.Read), "open");
+        let chunk = result.expect<uint8[list]>(opened.read(10), "read");
+        if (chunk.length > 10) { return program.ExitCode.Status(7); }
+        return program.ExitCode.Ok;
+    };
+);
+)");
+    const auto image = build_with_library(environment, source);
+    const auto work = dir.path() / "work";
+    fs::create_directory(work);
+    write_text_file(work / "data.bin", "0123456789abcdef");
+    nvm::Capabilities capabilities;
+    capabilities.fs = true;
+    capabilities.fs_prefixes = {work.string()};
+    Host host(capabilities);
+    const auto bindings = nvm::bind(image, host.registry);
+    const std::vector<std::string> arguments{(work / "data.bin").string()};
+    const auto recorded = nvm::record(image, bindings, arguments);
+    host.services.end_run();
+    check(recorded.outcome.completed && recorded.outcome.status == 0, "the recorded run completes");
+    check_equal(recorded.outcome.status, 0, "the real service honours max = 10, so the program ends with status 0");
+
+    constexpr std::size_t forged_size = 5'000'000;
+    auto forged = nvm::read_trace(nvm::write_trace(recorded));
+    std::size_t reads = 0;
+    for (auto& entry : forged.entries) {
+        if (entry.import != "neura.fs.read") continue;
+        ++reads;
+        check(entry.arguments.size() == 2 && entry.arguments[1].bits == 10, "the recorded request has max = 10");
+        entry.completion = HostCompletion::ok(bytes(std::string(forged_size, 'x')));
+    }
+    check_equal(reads, std::size_t{1}, "one fs.read in the trace");
+    // The program ends with status 7 when the read returns more than 10 bytes:
+    // the forged trace says so, since a replay also compares the outcome.
+    forged.outcome.status = 7;
+
+    const auto replay_at = [&](std::uint8_t tier, std::uint64_t heap_cells) {
+        nvm::RunLimits limits;
+        limits.tier = tier;
+        if (heap_cells != 0) limits.max_heap_cells = heap_cells;
+        return nvm::replay(image, forged, arguments, limits);
+    };
+
+    std::optional<std::uint64_t> steps;
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}, std::uint8_t{0}, std::uint8_t{2}}) {
+        const auto replayed = replay_at(tier, 0);
+        const auto label = "tier " + std::to_string(tier);
+        check(replayed.matches, label + ": the forged trace replays: " + replayed.difference);
+        check(replayed.trace.outcome.completed && replayed.trace.outcome.status == 7,
+              label + ": the program saw more than 10 bytes and ended with status 7");
+        if (!steps) steps = replayed.trace.steps;
+        check_equal(replayed.trace.steps, *steps, label + ": the same steps in every run");
+    }
+
+    // A budget the 5 MB answer does not fit in: the heap limit, in every tier.
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}, std::uint8_t{0}}) {
+        const auto replayed = replay_at(tier, 1'000'000);
+        const auto label = "tier " + std::to_string(tier) + " under 1,000,000 heap cells";
+        check(!replayed.trace.outcome.completed && replayed.trace.outcome.trap == nvm::TrapKind::HeapLimit,
+              label + ": ended on the heap limit, not " + replayed.trace.outcome.message);
+    }
+}
+
+// The other direction of the gap 16 audit: an answer shorter than the library
+// assumes, or a count that disagrees with its list, gives no way past the
+// checks of the list. A forged `fs.read` answers an empty list to a read of a
+// file that holds bytes, and the program indexes its first byte, as a library
+// that trusted "a read returns at least one byte" would: the run traps on the
+// index and reads nothing, in every tier and on repeat.
+NEURA_TEST(host, a_forged_replay_completion_shorter_than_the_library_assumes_ends_on_the_index_check) {
+    TemporaryDirectory dir("forged-short");
+    const auto source = dir.path() / "short.nra";
+    write_text_file(source, R"(let file = import:Std.Fs.File;
+let path = import:Std.Fs.Path;
+let program = import:Std.Program;
+let result = import:Std.Core.Result;
+
+export let Short = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let opened = result.expect<file.File>(file.open(path.of(args[0]), file.OpenMode.Read), "open");
+        let chunk = result.expect<uint8[list]>(opened.read(10), "read");
+        if (chunk[0] == 1) { return program.ExitCode.Status(7); }
+        return program.ExitCode.Ok;
+    };
+);
+)");
+    const auto image = build_with_library(environment, source);
+    const auto work = dir.path() / "work";
+    fs::create_directory(work);
+    write_text_file(work / "data.bin", "\x01 bytes");
+    nvm::Capabilities capabilities;
+    capabilities.fs = true;
+    capabilities.fs_prefixes = {work.string()};
+    Host host(capabilities);
+    const auto bindings = nvm::bind(image, host.registry);
+    const std::vector<std::string> arguments{(work / "data.bin").string()};
+    const auto recorded = nvm::record(image, bindings, arguments);
+    host.services.end_run();
+    check(recorded.outcome.completed, "the recorded run completes");
+
+    auto forged = nvm::read_trace(nvm::write_trace(recorded));
+    for (auto& entry : forged.entries) {
+        if (entry.import == "neura.fs.read") entry.completion = HostCompletion::ok(bytes(std::string()));
+    }
+    std::optional<std::uint64_t> steps;
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}, std::uint8_t{0}, std::uint8_t{2}}) {
+        nvm::RunLimits limits;
+        limits.tier = tier;
+        const auto replayed = nvm::replay(image, forged, arguments, limits);
+        const auto label = "tier " + std::to_string(tier);
+        check(!replayed.trace.outcome.completed && replayed.trace.outcome.trap == nvm::TrapKind::IndexOutOfBounds,
+              label + ": ended on the index check, not " + replayed.trace.outcome.message);
+        if (!steps) steps = replayed.trace.steps;
+        check_equal(replayed.trace.steps, *steps, label + ": the same steps in every run");
+    }
 }
 
 // Every library host binding binds to a standard provider: the library's
