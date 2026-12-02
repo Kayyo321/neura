@@ -616,6 +616,11 @@ private:
 
     // Scoped tasks (Concurrency.md sections 4 and 5).
     bool scope_bound_class(SymbolId id) const;
+    // Started host requests (NVR 1.14, NeuraIR 1.20): the class a starting
+    // host binding returns, and whether a type is Std.Core.Unit's Unit.
+    bool started_class(SymbolId id) const;
+    bool pending_class(SymbolId id) const;
+    bool unit_enum(const IrType& type) const;
     bool scope_bound(const IrType& type) const;
     bool declared_in_task_scope(const IrNode& place, const Context& context) const;
     void require_scope_local(const IrNode& place, const IrType& stored, const Span& span,
@@ -2245,11 +2250,22 @@ void Lowering::resolve(SymbolId id) {
                     throw Diagnostic(symbol(parameter).span, "this parameter cannot cross the host boundary")
                         .with_code("E0710");
             }
-            if (!host_variants(program_, symbol(id).type))
+            // A starting binding (NeuraIR 1.20) returns Started<T>: its call
+            // starts the request without waiting, and T is what the service
+            // answers on success, host data or Unit for no value.
+            const auto& result_type = symbol(id).type;
+            const bool started = result_type.kind == TypeKind::Object && started_class(result_type.symbol);
+            if (started && (result_type.arguments.size() != 1 ||
+                            (!host_data_type(result_type.arguments.front()) && !unit_enum(result_type.arguments.front()))))
+                throw Diagnostic(decl.span, "a starting host binding returns Started<T> with T host data or Unit")
+                    .with_code("E0710");
+            if (!started && !host_variants(program_, symbol(id).type))
                 throw Diagnostic(decl.span, "a host result needs exactly Ok or Ok(T), and Error(uint32)")
                     .with_code("E0710");
             symbol(id).external = true;
-            symbol(id).host_binding = IrHostBinding{decl.host_binding->first, decl.host_binding->second};
+            symbol(id).host_binding = IrHostBinding{decl.host_binding->first, decl.host_binding->second, started};
+            if (started && !unit_enum(result_type.arguments.front()))
+                symbol(id).host_binding->success = result_type.arguments.front();
         }
         if (decl.kernel_binding) {
             // A built-in C kernel implements the function (Kernels.md,
@@ -3133,6 +3149,21 @@ IrNode Lowering::call(const Expr& expr, Context& context, const IrType* expected
         if (scheduler_operation(bound->second)->typed) {
             result.type_arguments.push_back(replacements.at(symbol(target).generics.front()));
         }
+        if (bound->second == "request.take" && unit_enum(result.type)) {
+            // A service that succeeds with no value: the take carries void
+            // and the call is Unit.Value.
+            const auto unit_type = result.type;
+            result.type_arguments = {IrType{TypeKind::Void, "void", no_symbol, {}}};
+            result.type = IrType{TypeKind::Void, "void", no_symbol, {}};
+            auto scoped = node(IrOp::ScopedValue, expr.span, unit_type);
+            auto discard = node(IrOp::Discard, expr.span);
+            discard.operands.push_back(finish_call(std::move(result)));
+            scoped.body.push_back(std::move(discard));
+            auto value = node(IrOp::Reference, expr.span, unit_type);
+            value.symbol = library_variant(unit_type.symbol, "Value", expr.span);
+            scoped.body.push_back(std::move(value));
+            return scoped;
+        }
         return finish_call(std::move(result));
     }
     if (!callee.operands.empty() && symbol(target).owner != callee.operands.front().type.symbol)
@@ -3163,6 +3194,20 @@ IrNode Lowering::call(const Expr& expr, Context& context, const IrType* expected
     result.symbol = select_overload(target, expr, 1, replacements, context, result,
                                     wrapped_receiver ? &*wrapped_receiver : nullptr);
     result.type = substitute(symbol(result.symbol).type, replacements);
+    if (const auto& bound = symbol(result.symbol).host_binding; bound && bound->started && !symbol(result.symbol).has_body) {
+        // A starting host binding: the call starts the request and yields
+        // its uint64 handle, which becomes a Started<T>, as a spawn's task
+        // identity becomes a Task<T>.
+        const auto started_type = result.type;
+        const auto init = own_member(started_type.symbol, "init");
+        if (init == no_symbol) throw Diagnostic(expr.span, "Started<T> must declare a constructor").with_code("E0899");
+        resolve(init);
+        result.type = uint64_type;
+        auto wrap = node(IrOp::Allocate, expr.span, started_type);
+        wrap.symbol = init;
+        wrap.operands.push_back(finish_call(std::move(result)));
+        return qualifier ? discard_before(std::move(*qualifier), std::move(wrap)) : std::move(wrap);
+    }
     result = finish_call(std::move(result));
     return qualifier ? discard_before(std::move(*qualifier), std::move(result)) : std::move(result);
 }
@@ -4543,6 +4588,29 @@ SymbolId Lowering::library_module(std::string_view path, std::string_view module
     return result;
 }
 
+bool Lowering::started_class(SymbolId id) const {
+    if (id >= program_.symbols.size()) return false;
+    const auto& item = program_.symbols[id];
+    if (item.kind != SymbolKind::Class || item.name != "Started" || item.generics.size() != 1) return false;
+    const auto file = source_file(program_, id);
+    return file != no_symbol && program_.symbols[file].library_path == "std/concurrent/internal/started.nra";
+}
+
+bool Lowering::pending_class(SymbolId id) const {
+    if (id >= program_.symbols.size()) return false;
+    const auto& item = program_.symbols[id];
+    if (item.kind != SymbolKind::Class || item.name != "Pending" || item.generics.size() != 1) return false;
+    const auto file = source_file(program_, id);
+    return file != no_symbol && program_.symbols[file].library_path == "std/concurrent/pending.nra";
+}
+
+bool Lowering::unit_enum(const IrType& type) const {
+    if (type.kind != TypeKind::Enum || type.symbol >= program_.symbols.size()) return false;
+    const auto& item = program_.symbols[type.symbol];
+    const auto file = source_file(program_, type.symbol);
+    return item.name == "Unit" && file != no_symbol && program_.symbols[file].library_path == "std/core/unit.nra";
+}
+
 IrNode Lowering::task_scope(const Statement& stmt, Context& context) {
     // Open decision "scope in initialization" (Concurrency.md section 18):
     // decided no. Globals are still being initialized there.
@@ -4650,12 +4718,30 @@ IrNode Lowering::select_statement(const Statement& stmt, Context& context) {
         const auto saved = save_temporary(std::move(receiver), result.body, context, lowered.receiver_name);
         context.scopes.back().emplace(lowered.receiver_name, saved.symbol);
         // kind, then select_handle() of the receiver, then a send's value.
+        const auto kind_operand = call.operands.size();
         call.operands.push_back(integer(uint32_type, std::to_string(kind), operation.span));
         auto handle_callee = synthetic(ExprKind::Member, receiver_span, "select_handle");
         handle_callee.operands.push_back(synthetic(ExprKind::Name, receiver_span, lowered.receiver_name));
         auto handle_call = synthetic(ExprKind::Call, receiver_span, {});
         handle_call.operands.push_back(std::move(handle_callee));
         auto handle = save_temporary(value(handle_call, context), result.body, context, "$handle" + index);
+        if (kind == select_timer) {
+            // A wait arm waits on a timer (an object handle) or on a started
+            // host request (its uint64 handle, NVR 1.14).
+            // Only the library's Pending holds a started request's handle,
+            // so a program's own class cannot forge one.
+            if (handle.type == uint64_type) {
+                if (lowered.receiver_type.kind != TypeKind::Object || !pending_class(lowered.receiver_type.symbol))
+                    throw Diagnostic(operation.span,
+                                     "a wait arm on a started request is a wait of a Std.Concurrent.Pending")
+                        .with_code("E0606");
+                call.operands[kind_operand].text = std::to_string(select_request);
+            } else if (handle.type.kind != TypeKind::Object) {
+                throw Diagnostic(operation.span,
+                                 "the select handle of a wait arm is a Timer or a started request's uint64 handle")
+                    .with_code("E0606");
+            }
+        }
         if (kind == select_send) {
             // Type the value as the member's parameter, as the call would.
             // A member has no parameters until it is resolved.

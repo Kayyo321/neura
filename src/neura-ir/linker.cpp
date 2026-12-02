@@ -224,7 +224,8 @@ bool same_node(const IrNode& a, const IrNode& b) {
 
 bool same_host(const std::optional<IrHostBinding>& a, const std::optional<IrHostBinding>& b) {
     return a.has_value() == b.has_value() &&
-        (!a || std::tie(a->name, a->version) == std::tie(b->name, b->version));
+        (!a || std::tie(a->name, a->version, a->started, a->success) ==
+                   std::tie(b->name, b->version, b->started, b->success));
 }
 
 bool same_symbol(const IrSymbol& a, const IrSymbol& b, bool legacy_signatures) {

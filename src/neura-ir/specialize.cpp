@@ -1107,6 +1107,60 @@ private:
     std::deque<Work> work_;
 };
 
+// NeuraIR 1.20: a `request.take` of Std.Core.Unit, which a generic
+// Started<T>.wait makes once T is Unit, takes void (the service answers no
+// value) and its value is Unit.Value. Lowering rewrites a direct one; this
+// rewrites the ones specialization creates.
+void take_unit_as_void(IrProgram& program) {
+    const auto unit_value = [&](const IrType& type) -> SymbolId {
+        if (type.kind != TypeKind::Enum || type.symbol >= program.symbols.size()) return no_symbol;
+        const auto& item = program.symbols[type.symbol];
+        SymbolId file = type.symbol;
+        while (file < program.symbols.size() && program.symbols[file].kind != SymbolKind::File) {
+            file = program.symbols[file].owner;
+        }
+        if (item.name != "Unit" || file >= program.symbols.size() ||
+            program.symbols[file].library_path != "std/core/unit.nra") return no_symbol;
+        for (SymbolId id = 0; id < program.symbols.size(); ++id) {
+            const auto& variant = program.symbols[id];
+            if (variant.kind == SymbolKind::Variant && variant.owner == type.symbol && variant.name == "Value") return id;
+        }
+        return no_symbol;
+    };
+    const IrType void_type{TypeKind::Void, "void", no_symbol, {}};
+    const auto rewrite = [&](const auto& self, IrNode& node) -> void {
+        for (auto* nodes : {&node.operands, &node.body, &node.alternative}) {
+            for (auto& child : *nodes) self(self, child);
+        }
+        if (node.op != IrOp::SchedulerCall || node.text != "request.take") return;
+        const auto value = unit_value(node.type);
+        if (value == no_symbol) return;
+        const auto unit_type = node.type;
+        auto take = std::move(node);
+        take.type = void_type;
+        take.type_arguments = {void_type};
+        IrNode discard;
+        discard.op = IrOp::Discard;
+        discard.span = take.span;
+        IrNode result;
+        result.op = IrOp::Reference;
+        result.span = take.span;
+        result.type = unit_type;
+        result.symbol = value;
+        IrNode scoped;
+        scoped.op = IrOp::ScopedValue;
+        scoped.span = take.span;
+        scoped.type = unit_type;
+        discard.operands.push_back(std::move(take));
+        scoped.body.push_back(std::move(discard));
+        scoped.body.push_back(std::move(result));
+        node = std::move(scoped);
+    };
+    for (auto& body : program.bodies) {
+        for (auto& node : body.instructions) rewrite(rewrite, node);
+    }
+}
+
 // Defer the native codec guard until after linking and specialization.
 // Loading Pointer's generic templates does not create a managed pointer.
 void guard_managed_pointers_in_native_packing(IrProgram& program) {
@@ -1347,6 +1401,7 @@ void specialize(IrProgram& program, const SpecializationLimits& limits) {
     // intrinsics become Reflect nodes, which specialization makes concrete.
     const bool reflects = prepare_reflection(program);
     Specializer(program, limits).run();
+    take_unit_as_void(program);
     guard_managed_pointers_in_native_packing(program);
     // typeof (docs/design/Expressions030.md) needs the concrete types and
     // the program's classes, which exist only now.

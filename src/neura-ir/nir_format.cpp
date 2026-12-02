@@ -57,7 +57,26 @@ constexpr std::uint8_t poll_bit = 0x80;
 constexpr std::uint16_t task_minor = 9;
 // NeuraIR 1.10 adds symbol attributes and deferred initialization.
 constexpr std::uint16_t attribute_minor = 10;
-constexpr std::uint16_t newest_node_minor = nir_soft_minor;
+constexpr std::uint16_t newest_node_minor = nir_started_minor;
+// NeuraIR 1.20: a starting host binding sets this bit of its version word.
+constexpr std::uint32_t started_binding_bit = 0x80000000U;
+
+// A scheduler call of NeuraIR 1.20: a started request's operation, or a
+// select with a request arm (kind 4, a uint32 literal).
+bool started_request_node(const IrNode& node) {
+    if (node.op != IrOp::SchedulerCall) return false;
+    if (node.text.starts_with("request.")) return true;
+    if (node.text != "select" && node.text != "select+default") return false;
+    // Arms are (kind, handle) or, for a send (kind 1), (kind, handle, value);
+    // walking by position keeps a sent constant 4 from reading as a kind.
+    for (std::size_t at = 0; at < node.operands.size();) {
+        const auto& kind = node.operands[at];
+        if (kind.op != IrOp::Integer) return false;
+        if (kind.text == "4") return true;
+        at += kind.text == "1" ? 3 : 2;
+    }
+    return false;
+}
 
 bool valid_non_nil_use(const IrProgram& program, const Span& use, SymbolId id) {
     if (id >= program.symbols.size() || use.file.empty() || !use.line || !use.column || !use.length ||
@@ -167,7 +186,8 @@ std::uint16_t required_minor(const std::vector<IrNode>& nodes) {
     std::uint16_t version = 0;
     for (const auto& node : nodes) {
         const auto op = static_cast<std::uint8_t>(node.op);
-        if (node.op == IrOp::RegisterSoftCell) return nir_soft_minor;
+        if (started_request_node(node)) return nir_started_minor;
+        if (node.op == IrOp::RegisterSoftCell) version = std::max(version, nir_soft_minor);
         if (node.op == IrOp::RetainObjectStorage) version = std::max(version, nir_object_storage_minor);
         if (node.op == IrOp::RetainCellStorage || (node.op == IrOp::Fail && node.text != "iteration"))
             version = std::max(version, nir_pointer_minor);
@@ -339,6 +359,7 @@ public:
             if (is_static_initializer(item)) version = std::max<std::uint16_t>(version, 5);
             if (is_static_scope(item)) version = std::max<std::uint16_t>(version, 4);
             if (host_callback(item)) version = std::max<std::uint16_t>(version, 8);
+            if (item.host_binding && item.host_binding->started) version = std::max(version, nir_started_minor);
             if (!item.attributes.empty()) version = std::max(version, attribute_minor);
             if (hook_attribute(item)) version = std::max(version, nir_hooks_minor);
             if (item.host_binding || !item.library_path.empty() || item.kind == SymbolKind::Interface ||
@@ -614,7 +635,8 @@ private:
         if (!value.payload_types.empty()) types(value.payload_types);
         if (value.host_binding) {
             text(value.host_binding->name);
-            u32(value.host_binding->version);
+            u32(value.host_binding->version | (value.host_binding->started ? started_binding_bit : 0U));
+            if (value.host_binding->started) type(value.host_binding->success);
         }
         if (!value.library_path.empty()) text(value.library_path);
         if (extra_types) {
@@ -710,7 +732,7 @@ public:
         constexpr std::uint8_t operation_limits[]{
             max_op_1_0, max_op_1_1, max_op_1_2, max_op_1_3, max_op_1_4, max_op_1_4, max_op_1_4, max_op_1_7,
             max_op_1_7, max_op_1_9, max_op_1_9, max_op_1_9, max_op_1_12, max_op_records, max_op_1_14,
-            max_op_expressions, max_op_expressions, max_op_pointer, max_op_object_storage, max_op_soft};
+            max_op_expressions, max_op_expressions, max_op_pointer, max_op_object_storage, max_op_soft, max_op_soft};
         static_assert(std::size(operation_limits) == nir_minor_version + 1);
         max_op_ = operation_limits[minor_];
         latches_ = minor_ > 0;
@@ -1073,7 +1095,13 @@ private:
             if (value.payload_types.empty()) fail("a payload flag requires at least one payload type");
         }
         if ((flags & HostBound) != 0) {
-            value.host_binding = IrHostBinding{text(), u32()};
+            auto name = text();
+            auto version_word = u32();
+            const bool started = (version_word & started_binding_bit) != 0;
+            if (started && minor_ < nir_started_minor) fail("a starting host binding needs NeuraIR format 1.20");
+            if (started && value.has_body) fail("a host callback cannot be a starting binding");
+            value.host_binding = IrHostBinding{std::move(name), version_word & ~started_binding_bit, started};
+            if (started) value.host_binding->success = type(0);
             // NIR 1.8: a host binding on a function with a body is a callback.
             if (value.has_body && minor_ < 8) fail("a host callback needs NIR 1.8");
         }
@@ -1196,6 +1224,8 @@ private:
             fail("statements in a scoped value require NeuraIR format 1.4");
         if (minor_ < nir_any_minor && scoped_return(value))
             fail("a return inside a scoped value requires NeuraIR format 1." + std::to_string(nir_any_minor));
+        if (minor_ < nir_started_minor && started_request_node(value))
+            fail("a started request operation requires NeuraIR format 1." + std::to_string(nir_started_minor));
         if (value.op == IrOp::Loop && !value.alternative.empty() && !latches_) {
             fail("a loop latch requires NeuraIR format 1.1");
         }

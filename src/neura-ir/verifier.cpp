@@ -392,7 +392,11 @@ private:
                     !valid(entry.owner) || symbol(entry.owner).kind != SymbolKind::Module ||
                     !valid(file) || symbol(file).library_path.empty() ||
                     entry.host_binding->version == 0 || !host_service_name(entry.host_binding->name) ||
-                    !host_variants(program_, entry.type)) {
+                    (entry.host_binding->started
+                         ? entry.type.kind != TypeKind::Object ||
+                               (entry.host_binding->success.kind != TypeKind::Void &&
+                                !host_data_type(entry.host_binding->success))
+                         : !host_variants(program_, entry.type))) {
                     report(entry.span, "invalid standard library host binding");
                 }
                 for (auto parameter : entry.parameters) {
@@ -962,8 +966,8 @@ private:
             while (index < node.operands.size()) {
                 const auto& kind = node.operands[index];
                 if (kind.op != IrOp::Integer || kind.type != uint32 ||
-                    (kind.text != "0" && kind.text != "1" && kind.text != "2" && kind.text != "3")) {
-                    report(kind.span, "a select arm begins with its kind, a uint32 literal from 0 to 3");
+                    (kind.text != "0" && kind.text != "1" && kind.text != "2" && kind.text != "3" && kind.text != "4")) {
+                    report(kind.span, "a select arm begins with its kind, a uint32 literal from 0 to 4");
                     return;
                 }
                 const std::size_t operands = kind.text == "1" ? 2 : 1;
@@ -972,8 +976,10 @@ private:
                     return;
                 }
                 const auto& target = node.operands[index + 1];
-                if (kind.text == "2" ? target.type != uint64 : target.type.kind != TypeKind::Object) {
-                    report(target.span, "a select arm waits on an object, or on a uint64 task for a join");
+                // A join waits on a uint64 task, a request arm (NeuraIR 1.20) on
+                // a started request's uint64 handle, every other arm on an object.
+                if (kind.text == "2" || kind.text == "4" ? target.type != uint64 : target.type.kind != TypeKind::Object) {
+                    report(target.span, "a select arm waits on an object, or on a uint64 task or request handle");
                 }
                 if (operands == 2 && !value(node.operands[index + 2].type)) {
                     report(node.operands[index + 2].span, "a select send arm needs a value");
@@ -1016,7 +1022,10 @@ private:
                                                std::to_string(i + 1) + " has type " + describe(node.operands[i].type));
             }
         }
-        if (!matches(operation->result, node.type)) {
+        // A take of a request whose service answers no value is void.
+        const bool void_take = node.text == "request.take" && node.type.kind == TypeKind::Void &&
+                               node.type_arguments.size() == 1 && node.type_arguments.front().kind == TypeKind::Void;
+        if (!void_take && !matches(operation->result, node.type)) {
             report(node.span, "scheduler operation '" + node.text + "' has result type " + describe(node.type));
         }
         // The function an isolated item runs is fixed where it is written.
