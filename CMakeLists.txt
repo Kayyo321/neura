@@ -829,7 +829,9 @@ neura_target_defaults(neura_cli_registry)
 
 # A tool's start: the dispatch token, --help, --version, the real path.
 add_library(neura_cli_tool STATIC src/cli/tool.cpp)
-target_link_libraries(neura_cli_tool PUBLIC neura_cli_registry neura_platform)
+# tool.cpp starts the thread that runs a tool's compiler work.
+find_package(Threads REQUIRED)
+target_link_libraries(neura_cli_tool PUBLIC neura_cli_registry neura_platform Threads::Threads)
 neura_target_defaults(neura_cli_tool)
 
 # The protocol of the runtime service (docs/design/Service030.md): pure
