@@ -979,16 +979,19 @@ NEURA_TEST(concurrency, overlapping_loopback_sockets_are_all_closed) {
         for (std::size_t i = 0; i < half; ++i) host.pending.cancel(idle[i]);
         for (std::size_t i = half; i < connections; ++i) {
             check(host.call("neura.net.close", {clients[i]}).success, "close a socket with a pending read");
-            // The pending read still holds the socket: its peer sees no end.
-            const auto open =
-                host.call("neura.net.read", {servers[peer[i]], Loopback::number(64), Loopback::number(10'000'000)});
-            check(!open.success && open.value.bits == host_error::timed_out,
-                  "the socket stays open while a pending read holds it");
+#ifndef _WIN32
+            // On POSIX hosts closing the ID releases the socket at once, the
+            // pending read's descriptor included: its peer reads the end.
+            // On Windows the socket goes when the pending read settles.
+            const auto end =
+                host.call("neura.net.read", {servers[peer[i]], Loopback::number(64), Loopback::number(5'000'000'000)});
+            check(end.success && end.value.bytes.empty(), "the peer of a socket closed with a pending read sees its end");
+#endif
             host.pending.cancel(idle[i]);
         }
         host.wait_for(idle);
         for (std::size_t i = 0; i < connections; ++i) {
-            check_equal(host.error_of(idle[i]), std::uint64_t{i < half ? host_error::cancelled : host_error::invalid_input},
+            check_equal(host.error_of(idle[i]), std::uint64_t{i < half ? host_error::cancelled : host_error::not_found},
                         "a cancelled read, or one whose socket the program closed");
         }
         check(host.pending.empty(), "nothing is pending");

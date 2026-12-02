@@ -104,6 +104,19 @@ let PendingTests = module (
         test.assert_ok<unit.Unit>(listener.close());
     };
 
+    // Closing a listener with a started accept pending settles the accept with
+    // Closed and releases the port: a later connect is refused.
+    export let test_closing_a_listener_settles_its_started_accept = func() -> void {
+        let listener = test.assert_ok<tcp_listener.TcpListener>(tcp_listener.bind("127.0.0.1", 0));
+        last port = listener.local_port;
+        last accepting = tcp_pending.start_accept(listener);
+        test.assert_ok<unit.Unit>(listener.close());
+        test.assert_with(kind_of(test.assert_err<tcp_stream.TcpStream>(accepting.wait())) == error.IoErrorKind.Closed,
+            "the pending accept");
+        test.assert_with(kind_of(test.assert_err<tcp_stream.TcpStream>(tcp_stream.connect("127.0.0.1", port,
+            duration.of_seconds(5)))) == error.IoErrorKind.ConnectionRefused, "a connect after the close");
+    };
+
     // On a closed stream or listener nothing is started and wait() is Closed.
     export let test_closed_handles = func() -> void {
         let listener = test.assert_ok<tcp_listener.TcpListener>(tcp_listener.bind("127.0.0.1", 0));

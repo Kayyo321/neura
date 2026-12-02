@@ -13,7 +13,9 @@ let.promote _ = import:Std.Core.Unit;
 ///
 /// A started read uses the stream's read timeout. A started write issues one host write; if the host takes only
 /// part of the bytes, `wait()` writes the rest as `TcpStream.write` does, waiting. On a closed stream or listener
-/// the operation is not started and `wait()` returns `Closed`. A program that imports this module is a task
+/// the operation is not started and `wait()` returns `Closed`; closing it while an operation is pending settles
+/// that operation with `Closed` at the next scheduling point, and on POSIX hosts releases the socket at the close,
+/// so a later connect to a closed listener's port is refused. A program that imports this module is a task
 /// image; one that imports only `TcpStream` or `TcpListener` is not.
 /// @see [Std.Net.TcpPending](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-TcpPending)
 .Since("0.3.1")

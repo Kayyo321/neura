@@ -138,10 +138,11 @@ export let TcpListener = module (
         export let accept_answered = func(accepted: [int64, string, int]) -> Result<TcpStream> =>
             Result<TcpStream>.Ok(new TcpStream(peer_handle(accepted)));
 
-        /// @brief The error of a failed accept, as `accept` returns it; for `Std.Net.TcpPending`.
+        /// @brief The error of a failed accept, as `accept` returns it; for `Std.Net.TcpPending`. Code 1 is the
+        /// provider's answer to an accept whose listener the program closed while it was pending: Closed.
         .Hidden
-        export let accept_failed = func(code: uint32) -> Result<TcpStream> =>
-            Result<TcpStream>.Err(host_error.io(code, "accept failed", handle.address));
+        export let accept_failed = func(code: uint32) -> Result<TcpStream> => code == 1 ? accept_closed()
+            : Result<TcpStream>.Err(host_error.io(code, "accept failed", handle.address));
     );
 
     /// @brief Listens on `host` (a name or an address; empty for every interface) and `port`; port 0 asks the
