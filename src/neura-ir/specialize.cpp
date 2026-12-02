@@ -1392,6 +1392,16 @@ private:
     bool fresh_value(const IrNode& value, std::string& why) {
         if (value.op == IrOp::Collection || value.op == IrOp::RepeatCollection) return true;
         if (value.op == IrOp::Allocate) return !keeps_receiver(value, why);
+        // A range literal: a scoped value that ends with the list its own body allocated, `$range_items` (lowering.cpp,
+        // `range`). Nothing else holds that list, its elements are integers, and the bounds are read by value.
+        if (value.op == IrOp::ScopedValue && !value.body.empty() && value.body.back().op == IrOp::Load &&
+            value.body.back().symbol < program_.symbols.size() &&
+            program_.symbols[value.body.back().symbol].name == "$range_items") {
+            return std::ranges::any_of(value.body, [&](const IrNode& statement) {
+                return statement.op == IrOp::Initialize && statement.symbol == value.body.back().symbol &&
+                       !statement.operands.empty() && statement.operands.back().op == IrOp::RepeatCollection;
+            });
+        }
         return false;
     }
 

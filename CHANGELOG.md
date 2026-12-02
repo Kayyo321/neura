@@ -121,6 +121,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Fixed
 
+- `new SharedPointer(new(0 .. n))` is accepted: a range literal is a new list whose bounds are read by value, so it is a fresh target (E0465). A range bound to a local that is used again, or a list parameter, is still rejected. [E0465](docs/diagnostics/E0465.md)
 - E0608 on a `#ThreadSafe` standard-library method, such as `Guarded.with`, points at the program's call of the method, with the library's tag as a second label, instead of at the tag in library code. [E0608](docs/diagnostics/E0608.md)
 - Building a program whose enums hold one another by value in a large group, such as twenty layers of two enums that each hold both enums of the next layer, no longer takes minutes: whether `to_string`, `hash_code` and `===` support an enum is decided once per enum and set of type-argument capabilities, not once per path through the group. The answers are unchanged.
 - The rule that keeps frame storage out of a generator's state (E0477) and out of a `using` block's returned `Result` (E0473) now follows an enum's payloads to any depth. It stopped after eight levels, so a primitive reference nine enums deep in a generator's parameter was accepted and its read trapped with released storage, and an array that deep was reported as the storage check's `E0451`. It also took minutes on an enum with many payloads of itself, because it followed every payload again at each level.

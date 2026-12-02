@@ -716,6 +716,12 @@ let keep = func(item: Registered) {
             "let take = func -> SharedPointer<Node> {\n    let node = new Node();\n    return new(node);\n};",
             "let take = func -> SharedPointer<int[]> {\n    let data: int[] = [1, 2];\n    return new(data);\n};",
             "let take = func -> SharedPointer<int[list]> => new(new([1, 2]));",
+            # A range literal is a fresh list, whatever its bounds read: they are copied integers (M7b).
+            "let take = func(n: int64) -> SharedPointer<int64[list]> => new(new(0 .. n));",
+            "let take = func(source: SharedPointer<Node>) -> SharedPointer<int64[list]> =>\n"
+            "    new(new(0 .. source.read().value));",
+            "let take = func -> SharedPointer<int64[list]> {\n    let items: int64[list] = new(0 .. 3);\n"
+            "    return new(items);\n};",
         ):
             with self.subTest(accepted=body):
                 self.accept(declarations + body + "\n")
@@ -728,6 +734,11 @@ let keep = func(item: Registered) {
              "'node' is used again elsewhere"),
             ("constructor keeps it", "let take = func -> SharedPointer<Registered> => new(new Registered());",
              "new(new Registered())", "the constructor of 'Registered' keeps its receiver"),
+            ("named range used twice", "let take = func -> SharedPointer<int64[list]> {\n"
+             "    let items: int64[list] = new(0 .. 3);\n    items.append(9);\n    return new(items);\n};",
+             "return new(items)", "'items' is used again elsewhere"),
+            ("list parameter", "let take = func(items: int64[list]) -> SharedPointer<int64[list]> => new(items);",
+             "new(items)", None),
         ):
             with self.subTest(rejected=name):
                 diagnostic = self.reject(declarations + body + "\n", "E0465",
