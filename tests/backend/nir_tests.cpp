@@ -19,6 +19,7 @@
 #include "cli/source_loader.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -706,12 +707,9 @@ NEURA_TEST(nir, started_request_rules_hold_for_nir_input) {
 // states itself. A .nir whose program file claims std/concurrent/pending.nra
 // can therefore hold a request.cancel in its own code and pass the verifier.
 // What refuses it is the check that a .nir's library files are the installed
-// ones (check_artifact_library, E0706/E0707), which this base does not have
-// yet. Until then this test pins today's behaviour: accepted and built. When
-// that check is on the base, set `artifact_library_check` to true: the test
-// then expects the load to refuse the file.
+// ones (check_artifact_library, E0706/E0707), which the .nir build route runs
+// before verification.
 NEURA_TEST(nir, a_nir_claiming_a_started_request_file_needs_the_artifact_check) {
-    constexpr bool artifact_library_check = false;
     const auto concurrency = environment.source_dir / "tests" / "concurrency";
     auto forged = lower_files({concurrency / "started-join-arm.nra"});
     std::size_t main_body = forged.bodies.size();
@@ -742,13 +740,86 @@ NEURA_TEST(nir, a_nir_claiming_a_started_request_file_needs_the_artifact_check) 
     discard.type = IrType{TypeKind::Void, "void", no_symbol, {}};
     instructions.insert(instructions.begin(), discard);
     const auto bytes = write_nir(forged);
-    if constexpr (artifact_library_check) {
-        // Enable with the artifact check: the .nir route must refuse the claim.
-        fail("call the artifact library check on read_nir(bytes) here and expect E0706 or E0707");
+    // The verifier alone trusts the claimed path.
+    check(verify_started_requests(read_nir(bytes, "claims-pending.nir")).empty(),
+          "the verifier trusts the claimed library path");
+    // The artifact check refuses the claim.
+    std::string code;
+    try {
+        check_artifact_library(concurrency / "claims-pending.nir", bytes, environment.source_dir / "stdlib");
+    } catch (const Diagnostic& error) {
+        code = std::string(error.code()) + ": " + error.what();
+    }
+    check(code.starts_with("E0706") || code.starts_with("E0707"),
+          "the artifact check refuses a program file that claims pending.nra: " + code);
+}
+
+// A .nir program body that constructs a Pending with the library's seal:
+// lowered in a library copy where a helper module may name the internal
+// Started.Seal, then made program code by clearing that file's library path,
+// as an edited .nir can be. Every remaining library file is what the
+// installed tree lowers to, so the artifact check accepts it, and nothing
+// yet keeps a program body out of library-internal declarations: today it
+// verifies and builds. When the rule that keeps program code out of
+// library-internal declarations is on the base, set `seal_rule` to true: the
+// test then expects the lowered-IR verification to refuse the file.
+NEURA_TEST(nir, a_nir_program_body_constructing_a_pending_is_accepted_until_the_seal_rule) {
+    constexpr bool seal_rule = false;
+    const auto library = fs::temp_directory_path() / ("neura-nir-seal-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto program_dir = library.string() + "-program";
+    fs::remove_all(library);
+    fs::remove_all(program_dir);
+    fs::create_directories(library / "std" / "zz");
+    fs::create_directories(program_dir);
+    fs::copy(environment.source_dir / "stdlib" / "std", library / "std",
+             fs::copy_options::recursive | fs::copy_options::skip_existing);
+    std::ofstream(library / "std" / "zz" / "forge.nra", std::ios::binary) << R"(let pending = import:Std.Concurrent.Pending;
+let started = import:Std.Concurrent.Internal.Started;
+export let Forge = module (
+    export let forge = func(handle: uint64) -> pending.Pending<int> =>
+        new pending.Pending<int>(started.Seal.Library, handle, func -> int => 0);
+);
+)";
+    const auto main = fs::path(program_dir) / "main.nra";
+    std::ofstream(main, std::ios::binary) << R"(let program = import:Std.Program;
+let forge = import:Std.Zz.Forge;
+export let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        forge.forge(2u64).cancel();
+        return program.ExitCode.Ok;
+    };
+);
+)";
+    IrProgram lowered;
+    try {
+        lowered = lower_sources({fs::canonical(main)}, {fs::canonical(program_dir)}, library);
+    } catch (...) {
+        fs::remove_all(library);
+        fs::remove_all(program_dir);
+        throw;
+    }
+    fs::remove_all(library);
+    fs::remove_all(program_dir);
+    bool cleared = false;
+    for (auto& item : lowered.symbols) {
+        if (item.kind == SymbolKind::File && item.library_path == "std/zz/forge.nra") {
+            item.library_path.clear();
+            cleared = true;
+        }
+    }
+    check(cleared, "the forging module's file was found");
+    const auto read = read_nir(write_nir(lowered), "v2_program.nir");
+    bool refused = false;
+    try {
+        require_valid_lowered_ir(read, "before specialization");
+    } catch (const Diagnostic&) {
+        refused = true;
+    }
+    if constexpr (seal_rule) {
+        check(refused, "a program body that names the seal is refused");
     } else {
-        const auto read = read_nir(bytes, "claims-pending.nir");
-        check(verify_started_requests(read).empty(), "today the verifier trusts the claimed library path");
-        check(!backend::build(read).image.functions.empty(), "and the file builds");
+        check(!refused, "today a program body that names the seal verifies");
+        check(!backend::build(read).image.functions.empty(), "and builds");
     }
 }
 
