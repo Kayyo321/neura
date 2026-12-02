@@ -201,6 +201,7 @@ nil-conditions
 nir-link
 nir-library-identity
 nir-core-roundtrip
+parallel-step-clamp
 nvm-wait-source
 nvm-wait-source-epoll
 nvm-wait-source-io-uring

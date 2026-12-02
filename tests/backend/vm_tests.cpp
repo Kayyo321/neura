@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <limits>
 #include <utility>
 
@@ -930,10 +931,19 @@ NEURA_TEST(vm, hand_built_images_are_refused_where_the_loader_or_the_runtime_che
         const int status = std::stoi(line.substr(0, space));
         const auto detail = line.substr(space + 1);
         const auto image = nvr::load(nvr::encode(decompiler::assemble(text)));
+        // An optional second line `; max-steps: N` gives the run that step limit.
+        std::optional<std::uint64_t> step_limit;
+        {
+            const auto second_start = text.find('\n') + 1;
+            const auto second = text.substr(second_start, text.find('\n', second_start) - second_start);
+            const std::string prefix = "; max-steps: ";
+            if (second.rfind(prefix, 0) == 0) step_limit = std::stoull(second.substr(prefix.size()));
+        }
         for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}}) {
             for (const std::uint32_t workers : {1U, 2U}) {
                 nvm::TierCache cache(image, {});
                 nvm::RunLimits limits;
+                if (step_limit) limits.max_steps = *step_limit;
                 limits.tier = tier;
                 limits.tier_cache = tier == 0 ? nullptr : &cache;
                 limits.parallel_workers = workers;
@@ -1171,4 +1181,107 @@ NEURA_TEST(vm, a_request_past_host_memory_ends_the_process) {
 #endif
 
 } // namespace
+// Gap 34 of docs/design/MemorySafety031.md. A parallel item's step budget is
+// the program's (Parallel.limits), and the run's --max-steps bounds the run:
+// an item gets the fewer of its declared steps and the steps the run has left
+// when it starts, and one that uses up a clamped budget ends the run with the
+// run's step-limit trap (Concurrency.md section 12). The image of the same
+// shape, with a budget of 7.7e11 steps, is runtime-checks/
+// parallel-item-budget-past-the-run-limit.nvra.
+namespace {
+
+struct ParallelProgram {
+    // `body` is the worker's body; `limit_expression` the ItemLimits it runs under.
+    static fs::path write(const std::string& name, const std::string& worker, const std::string& main_body) {
+        const auto path = fs::temp_directory_path() / "neura-vm-tests" / (name + ".nra");
+        fs::create_directories(path.parent_path());
+        std::ofstream(path) << "let program = import:Std.Program;\nlet parallel = import:Std.Concurrent.Parallel;\n\n"
+                            << worker << "\nlet Main = module : program.Entry (\n"
+                            << "    export let.override main = func(args: string[]) -> program.ExitCode {\n"
+                            << main_body << "        return program.ExitCode.Ok;\n    };\n);\n";
+        return path;
+    }
+};
+
+const char* spin_worker = R"(let spin = func(start: int) -> int {
+    let total = start;
+    while (true) {
+        total = total + 1;
+    }
+    return total;
+};
+)";
+
+// Runs `image` under `max_steps` at tier 0 and tier 2, with one and two workers, twice each.
+template <typename Check>
+void in_every_configuration(const nvr::Image& image, std::uint64_t max_steps, const std::string& label, Check check_run) {
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}}) {
+        for (const std::uint32_t workers : {1U, 2U}) {
+            nvm::TierCache cache(image, {});
+            nvm::RunLimits limits;
+            limits.max_steps = max_steps;
+            limits.tier = tier;
+            limits.tier_cache = tier == 0 ? nullptr : &cache;
+            limits.parallel_workers = workers;
+            for (int repeat = 0; repeat < 2; ++repeat) {
+                check_run(run_captured(image, limits),
+                          label + " at tier " + std::to_string(tier) + " with " + std::to_string(workers) + " workers");
+            }
+        }
+    }
+}
+
+} // namespace
+
+NEURA_TEST(vm, a_parallel_items_declared_steps_do_not_outlast_the_runs_step_limit) {
+    // The item may take 5 million steps, the run 4,000: the run's trap, at the join.
+    const auto path = ParallelProgram::write("parallel-clamp", spin_worker,
+        "        let results = parallel.map([1], spin, parallel.limits(5000000, 1000000));\n");
+    const auto image = build_program({path});
+    in_every_configuration(image, 4000, "clamp", [&](const auto& run, const std::string& where) {
+        check(!run.result.completed && run.result.trap.kind == TrapKind::StepLimit, where + ": the run ends on the step limit");
+        check_equal(nvm::exit_status(run.result.trap), 152, where + ": status");
+        check(run.result.trap.detail.rfind("4000 steps", 0) == 0, where + ": the run's limit, not the item's: " + run.result.trap.detail);
+        check(run.result.trap.detail.find("(item") == std::string::npos, where + ": not reported as the item's");
+    });
+}
+
+NEURA_TEST(vm, a_parallel_items_own_smaller_limit_still_traps_as_the_item) {
+    // Control: the item's declared 1,000 steps are fewer than the run's remaining 100,000.
+    const auto path = ParallelProgram::write("parallel-own-limit", spin_worker,
+        "        let results = parallel.map([1], spin, parallel.limits(1000, 1000000));\n");
+    const auto image = build_program({path});
+    in_every_configuration(image, 100000, "own limit", [&](const auto& run, const std::string& where) {
+        check(!run.result.completed && run.result.trap.kind == TrapKind::StepLimit, where + ": step limit");
+        check_equal(nvm::exit_status(run.result.trap), 152, where + ": status");
+        check(run.result.trap.detail.find("1000 steps (item 0 of a parallel map)") != std::string::npos,
+              where + ": the item's own trap: " + run.result.trap.detail);
+    });
+}
+
+NEURA_TEST(vm, parallel_items_inside_their_clamp_but_over_the_sum_trap_at_the_join) {
+    // Control: each of 20 items takes a few hundred steps, well inside what the run has left at its
+    // start; together they pass the run's 20,000. The run's trap comes at the join, as before.
+    const auto path = ParallelProgram::write("parallel-sum", R"(let work = func(start: int) -> int {
+    let total = start;
+    for (let i = 0; i < 300; i++) {
+        total = total + i;
+    }
+    return total;
+};
+)", "        let items: int[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];\n"
+    "        let results = parallel.map(items, work, parallel.limits(5000000, 1000000));\n");
+    const auto image = build_program({path});
+    const auto free = run_captured(image);
+    check(free.result.completed, "the program completes under the default limit");
+    const auto total = free.result.steps;
+    check(total > 3000, "it takes more than 3,000 steps");
+    in_every_configuration(image, total - 1, "sum", [&](const auto& run, const std::string& where) {
+        check(!run.result.completed && run.result.trap.kind == TrapKind::StepLimit, where + ": step limit at the join");
+        check(run.result.trap.detail.rfind(std::to_string(total - 1) + " steps", 0) == 0, where + ": the run's text: " + run.result.trap.detail);
+        check(run.result.trap.detail.find("(item") == std::string::npos, where + ": the run's, not an item's");
+    });
+}
+
+
 } // namespace neura::testing

@@ -1123,7 +1123,10 @@ private:
         std::uint32_t function = 0;
         PortableGraph argument;
         std::shared_ptr<const GlobalsSnapshot> globals;
+        // The steps the item may take: its declared limit, or the steps the run
+        // had left when it started if that is fewer (`clamped`).
         std::uint64_t max_steps = 0;
+        bool clamped = false;
         std::uint64_t max_cells = 0;
         std::uint64_t charged_cells = 0;
         bool started = false;
@@ -2838,7 +2841,20 @@ private:
         auto item = std::make_unique<ParallelItem>();
         item->function = exit.target;
         item->argument = export_value(arguments[0], exit.arguments[0].type);
-        item->max_steps = static_cast<std::uint64_t>(max_steps);
+        // The run's step limit bounds the run, whatever the program declares
+        // for an item (docs/lang/Concurrency.md section 12): an item gets the
+        // fewer of its declared steps and the steps the run has left now. The
+        // run's count at this point does not depend on the number of workers.
+        // An item inside the run's own limit, started with nothing left, would
+        // run with no budget: the run is at its limit, so it ends here. An item
+        // that uses up a clamped budget ends the run with the run's trap, at
+        // the join (finish_parallel_item). A nested map inherits the clamp: an
+        // item's state has this budget as its own limit (run_item), so its
+        // start_parallel_item clamps to what the item has left.
+        const auto remaining = limits_.max_steps - std::min(steps_, limits_.max_steps);
+        if (remaining == 0) fault(TrapKind::StepLimit, std::to_string(limits_.max_steps) + " steps");
+        item->clamped = static_cast<std::uint64_t>(max_steps) > remaining;
+        item->max_steps = std::min(static_cast<std::uint64_t>(max_steps), remaining);
         item->max_cells = static_cast<std::uint64_t>(max_cells);
         item->charged_cells = parallel_item_cells + item->argument.cells();
         const std::vector<std::uint64_t> roots{arguments[0]};
@@ -2909,6 +2925,12 @@ private:
         lock.unlock();
 #endif
         remove_live_cells(finished->charged_cells);
+        // An item that used up the budget the run's limit clamped it to ended
+        // the run, not the item: the run's own trap, as --max-steps gives
+        // anywhere else.
+        if (finished->trapped && finished->clamped && finished->trap.kind == TrapKind::StepLimit) {
+            fault(TrapKind::StepLimit, std::to_string(limits_.max_steps) + " steps");
+        }
         if (finished->trapped) {
             auto trap = finished->trap;
             trap.detail += (trap.detail.empty() ? "" : " ") + std::string("(item ") +

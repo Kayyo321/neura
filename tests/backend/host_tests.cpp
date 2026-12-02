@@ -3242,4 +3242,54 @@ NEURA_TEST(host, tls_accept_default_bounds_a_stalled_handshake) {
 #endif
 
 } // namespace
+// Gap 34: the run that a clamped parallel item ends is recorded and replays.
+// A trace of such a run holds the trap as its outcome; a replay under the same
+// limit reproduces it. A trace recorded before the clamp of a run that did not
+// pass its step limit is unchanged; one of a run whose item outlasted the
+// limit (the only kind the clamp changes) ended in the item's trap or not at
+// all, and would now differ in that outcome.
+NEURA_TEST(host, a_run_ended_by_a_clamped_parallel_item_records_and_replays) {
+    TemporaryDirectory dir("clamped-item");
+    const auto source = dir.path() / "clamped.nra";
+    write_text_file(source, R"(let program = import:Std.Program;
+let parallel = import:Std.Concurrent.Parallel;
+
+let spin = func(start: int) -> int {
+    let total = start;
+    while (true) {
+        total = total + 1;
+    }
+    return total;
+};
+
+let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let results = parallel.map([1], spin, parallel.limits(5000000, 1000000));
+        return program.ExitCode.Ok;
+    };
+);
+)");
+    const auto image = build_with_library(environment, source);
+    Host host(nvm::Capabilities{});
+    const auto bindings = nvm::bind(image, host.registry);
+    nvm::RunLimits limits;
+    limits.max_steps = 4000;
+    const std::vector<std::string> arguments;
+    const auto recorded = nvm::record(image, bindings, arguments, limits);
+    check(!recorded.outcome.completed && recorded.outcome.trap == nvm::TrapKind::StepLimit,
+          "the recorded run ends on the step limit");
+    check(recorded.trap.detail.rfind("4000 steps", 0) == 0 && recorded.trap.detail.find("(item") == std::string::npos,
+          "with the run's text: " + recorded.trap.detail);
+    const auto stored = nvm::read_trace(nvm::write_trace(recorded));
+    check(stored.outcome == recorded.outcome, "the outcome survives the trace file");
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}}) {
+        nvm::RunLimits again = limits;
+        again.tier = tier;
+        const auto replayed = nvm::replay(image, stored, arguments, again);
+        check(replayed.matches, "tier " + std::to_string(tier) + ": the replay matches: " + replayed.difference);
+        check(replayed.trace.outcome == recorded.outcome, "tier " + std::to_string(tier) + ": the same outcome");
+        check_equal(replayed.trace.steps, recorded.steps, "tier " + std::to_string(tier) + ": the same steps");
+    }
+}
+
 } // namespace neura::testing
