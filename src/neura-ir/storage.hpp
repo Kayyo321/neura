@@ -204,6 +204,8 @@ enum class EscapeKind : std::uint8_t {
     ArrayInBoxedPayload,        // kept in the heap box of a recursive enum's payload
     ReferenceInListElement,     // a borrow of frame storage stored in a list element (E0452)
     ReferenceInBoxedPayload,    // a borrow of frame storage kept in a recursive enum's payload box (E0452)
+    ReferenceAssignedToOuterBinding, // a borrow of an inner block's local kept in an outer binding (E0452)
+    ReferenceInLongerLivedElement,   // a borrow stored in an array element that outlives it (E0452)
 };
 
 std::string_view describe_escape_kind(EscapeKind kind);

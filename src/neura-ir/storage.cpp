@@ -848,18 +848,40 @@ private:
         } else if (destination.op == IrOp::Load && local_or_parameter(destination.symbol)) {
             if (is_primitive_reference(destination.type)) return;
             const auto& home = binding_scope(destination.symbol);
-            for (const auto& origin : origins(value, scope)) {
+            const auto set = origins(value, scope);
+            for (const auto& origin : set) {
                 if (origin.kind == Origin::Kind::Owned && home.encloses(origin.scope)) {
                     report(EscapeKind::ArrayAssignedToOuterBinding, at, value, origin, destination.symbol);
+                }
+            }
+            // A borrow of a local of an inner block, held anywhere in the
+            // value, outlives it in a binding of an outer block.
+            if (facts_.holds_reference(value.type)) {
+                for (const auto& origin : owned_graph(set)) {
+                    if (borrows_inner_local(origin, home))
+                        report(EscapeKind::ReferenceAssignedToOuterBinding, at, value, origin, destination.symbol);
                 }
             }
         } else if (destination.op == IrOp::Index && !destination.operands.empty()) {
             if (destination.operands.front().type.kind == TypeKind::List) {
                 arrays_into(EscapeKind::ArrayInListElement, at, value, scope);
                 references_into(EscapeKind::ReferenceInListElement, at, value, scope);
-            } else if (facts_.holds_array(value.type)) {
+            } else if (facts_.tracked(value.type)) {
                 const auto destinations = origins(destination.operands.front(), scope);
-                for (const auto& from : origins(value, scope)) {
+                const auto set = origins(value, scope);
+                for (const auto& from : facts_.holds_reference(value.type) ? owned_graph(set) : set) {
+                    if (from.kind == Origin::Kind::Local) {
+                        // A borrow of a local fits in an array that its own
+                        // block, or a block inside it, owns.
+                        if (!known(from.symbol) || !local_or_parameter(from.symbol)) continue;
+                        const auto& lives = binding_scope(from.symbol);
+                        const bool safe = !destinations.empty() && std::ranges::all_of(destinations, [&](const auto& to) {
+                            return to.kind == Origin::Kind::Owned && (to.scope == lives || lives.encloses(to.scope));
+                        });
+                        if (!safe) report(EscapeKind::ReferenceInLongerLivedElement, at, value, from);
+                        continue;
+                    }
+                    if (!facts_.holds_array(value.type) || !set.contains(from)) continue;
                     const bool safe = !destinations.empty() && std::ranges::all_of(destinations, [&](const auto& to) {
                         if (from == to) return true;
                         if (to.kind != Origin::Kind::Owned) return false;
@@ -870,6 +892,14 @@ private:
                 }
             }
         }
+    }
+
+    // True when `origin` borrows a local or parameter whose block lies inside
+    // `home`, the block of the binding that would keep the borrow.
+    bool borrows_inner_local(const Origin& origin, const StorageOwner& home) const {
+        if (origin.kind != Origin::Kind::Local || !known(origin.symbol) || !local_or_parameter(origin.symbol))
+            return false;
+        return home.encloses(binding_scope(origin.symbol));
     }
 
     void captured(const IrNode& closure, bool task, const StorageOwner& scope) {
@@ -1397,6 +1427,8 @@ std::string_view describe_escape_kind(EscapeKind kind) {
     case EscapeKind::ArrayInBoxedPayload: return "array stored in a boxed payload";
     case EscapeKind::ReferenceInListElement: return "reference to a local stored in a list element";
     case EscapeKind::ReferenceInBoxedPayload: return "reference to a local stored in a boxed payload";
+    case EscapeKind::ReferenceAssignedToOuterBinding: return "reference to a local assigned to a binding of an outer block";
+    case EscapeKind::ReferenceInLongerLivedElement: return "reference to a local stored in a longer-lived array element";
     }
     return "";
 }
@@ -1471,7 +1503,9 @@ void check_storage(const IrProgram& program, StorageStage stage) {
         case EscapeKind::ReferenceCapturedByClosure:
         case EscapeKind::ReferenceRetainedByCall:
         case EscapeKind::ReferenceInListElement:
-        case EscapeKind::ReferenceInBoxedPayload: {
+        case EscapeKind::ReferenceInBoxedPayload:
+        case EscapeKind::ReferenceAssignedToOuterBinding:
+        case EscapeKind::ReferenceInLongerLivedElement: {
             auto diagnostic = with_rebuild_hint(Diagnostic(escape.operation, message).with_code("E0452"));
             if (escape.kind == EscapeKind::ReferenceInBoxedPayload)
                 diagnostic.label("this payload holds its own enum, so it is kept on the heap");
