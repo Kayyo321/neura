@@ -2195,4 +2195,29 @@ NEURA_TEST(concurrency, the_first_of_several_request_arms_on_one_request_commits
     }
 }
 
+NEURA_TEST(concurrency, the_assembler_refuses_a_request_arm_under_nvr_1_13) {
+    std::ifstream file(environment.source_dir / "tests" / "backend" / "concurrency-io" / "started" /
+                       "request-operations.nvra");
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    auto image = decompiler::assemble(text);
+    for (auto& block : image.functions.at(0).blocks) {
+        auto& exit = block.exits.at(0);
+        if (exit.kind == nvr::ExitKind::Scheduler && exit.scheduler != nvr::SchedulerOp::Select) {
+            const auto resume = exit.resume;
+            exit = nvr::Exit{};
+            exit.kind = nvr::ExitKind::Continue;
+            exit.resume = resume;
+        }
+    }
+    auto older = decompiler::disassemble(image);
+    older.replace(older.find("nvr 1.14"), 8, "nvr 1.13");
+    try {
+        decompiler::assemble(older);
+        fail("the assembler accepted a request select arm under NVR 1.13");
+    } catch (const std::exception& error) {
+        check(std::string(error.what()).find("a request select arm requires NVR 1.14") != std::string::npos,
+              std::string("the assembler's reason: ") + error.what());
+    }
+}
+
 } // namespace neura::testing

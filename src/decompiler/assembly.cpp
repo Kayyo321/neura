@@ -811,6 +811,10 @@ nvr::Image assemble(std::string_view text) {
                 in.keyword("target");
                 exit.target = in.index("scheduler target");
                 arguments();
+                if (image.minor_version < nvr::started_request_minor_version && nvr::selects_a_request(image, exit)) {
+                    in.error("a request select arm requires NVR 1." +
+                             std::to_string(nvr::started_request_minor_version));
+                }
                 result();
                 resume();
                 break;

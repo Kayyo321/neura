@@ -458,6 +458,8 @@ struct Image {
 
 // The lowest minor version that can represent `image`.
 std::uint16_t required_minor_version(const Image& image);
+// Whether `exit` is a select with a Request arm (NVR 1.14).
+bool selects_a_request(const Image& image, const Exit& exit);
 
 // Whether the image has tasks: a TRNS table, a scheduler exit, or a poll.
 bool concurrent_image(const Image& image);

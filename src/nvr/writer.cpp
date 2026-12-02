@@ -380,7 +380,7 @@ bool concurrent_image(const Image& image) {
 // Whether `exit` is a select with a Request arm (NVR 1.14). The writer and
 // the loader read arm kinds the same way: a uint32 constant whose payload is
 // the kind in little-endian order.
-static bool selects_a_request(const Image& image, const Exit& exit) {
+bool selects_a_request(const Image& image, const Exit& exit) {
     if (exit.kind != ExitKind::Scheduler || exit.scheduler != SchedulerOp::Select) return false;
     for (std::size_t index = 0; index < exit.arguments.size();) {
         const auto& kind = exit.arguments[index];
