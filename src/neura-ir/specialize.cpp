@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -385,11 +386,12 @@ private:
         }
     }
 
-    void check_limits(const std::string& name, std::size_t nesting, const Span& where, const Origin& origin) {
+    void check_limits(const std::string& full_name, std::size_t nesting, const Span& where, const Origin& origin) {
+        const auto name = bounded(full_name);
         // The instantiation that the program wrote, where the chain starts.
         const auto start = [&](Diagnostic& error) {
             error.label(origin.span, origin.name.empty() ? "the chain of instantiations starts here"
-                                                         : "in this instantiation of '" + origin.name + "'");
+                                                         : "in this instantiation of '" + bounded(origin.name) + "'");
         };
         if (nesting > limits_.max_depth) {
             auto error = Diagnostic(where, "generic specialization does not terminate: the type arguments of '" + name +
@@ -408,15 +410,39 @@ private:
         }
     }
 
-    // The parts of `arguments`: each type with its arguments, at any depth.
-    // The count stops once it passes `limit`.
-    static std::size_t parts(const std::vector<IrType>& arguments, std::size_t limit) {
+    static std::size_t add_parts(std::size_t a, std::size_t b) {
+        return a > std::numeric_limits<std::size_t>::max() - b ? std::numeric_limits<std::size_t>::max() : a + b;
+    }
+
+    // The parts of `type`: the type and its arguments, at any depth. An
+    // instance counts with its own type arguments (instance_parts_), so a
+    // type that grows inside a generic wrapper such as W<[T, T]> is counted
+    // as it grows. The count saturates.
+    std::size_t parts(const IrType& type) const {
+        if (type.arguments.empty() && (type.kind == TypeKind::Object || type.kind == TypeKind::Enum)) {
+            if (const auto found = instance_parts_.find(type.symbol); found != instance_parts_.end())
+                return found->second;
+        }
+        return add_parts(1, parts(type.arguments));
+    }
+
+    std::size_t parts(const std::vector<IrType>& arguments) const {
         std::size_t count = 0;
         for (const auto& argument : arguments) {
-            if (count > limit) break;
-            count += 1 + parts(argument.arguments, limit);
+            count = add_parts(count, parts(argument));
+            if (count > limits_.max_type_size) break;
         }
         return count;
+    }
+
+    // A type name for a diagnostic: an instance's name holds the names of
+    // its arguments, so a long one keeps its start and ends in "...".
+    static std::string bounded(const std::string& name) {
+        constexpr std::size_t budget = 120;
+        if (name.size() <= budget) return name;
+        auto end = budget - 3;
+        while (end > 0 && (static_cast<unsigned char>(name[end]) & 0xC0) == 0x80) --end;
+        return name.substr(0, end) + "...";
     }
 
     // E0808 before an instance's name is built: type arguments that grow at
@@ -424,14 +450,14 @@ private:
     // each level, long before the nesting limit.
     void check_size(const std::string& generic, const std::vector<IrType>& arguments, const Span& where,
                     const Origin& origin) {
-        if (parts(arguments, limits_.max_type_size) <= limits_.max_type_size) return;
-        const auto name = generic + "<...>";
+        if (parts(arguments) <= limits_.max_type_size) return;
+        const auto name = bounded(generic) + "<...>";
         auto error = Diagnostic(where, "generic specialization does not terminate: the type arguments of '" + name +
                                            "' grow past " + std::to_string(limits_.max_type_size) + " parts")
             .with_code("E0808").label("instantiates '" + name + "' with larger type arguments");
         if (!origin.span.file.empty() && origin.span.offset != where.offset)
             error.label(origin.span, origin.name.empty() ? "the chain of instantiations starts here"
-                                                         : "in this instantiation of '" + origin.name + "'");
+                                                         : "in this instantiation of '" + bounded(origin.name) + "'");
         error.note("each instantiation here instantiates one with larger type arguments, so specialization would "
                    "never finish");
         throw error;
@@ -525,6 +551,7 @@ private:
         name += ") -> " + display(signature.arguments.back());
         symbol(layout_id).type = {TypeKind::Object, std::move(name), layout_id, {}};
         instance_depth_[layout_id] = 1 + depth(signature.arguments);
+        instance_parts_[layout_id] = add_parts(1, parts(signature.arguments));
         callable_types_.emplace(signature_key, layout_id);
 
         IrSymbol method{};
@@ -569,6 +596,7 @@ private:
         symbol(instance).type = {kind, display_name, instance, {}};
         instances_.emplace(name, instance);
         instance_depth_[instance] = 1 + depth(arguments);
+        instance_parts_[instance] = add_parts(1, parts(arguments));
         instance_of_[instance] = {generic, arguments};
         if (const auto pointer = pointer_class(program_, instance); pointer != PointerKind::None && !arguments.empty()) {
             program_.pointer_pointees.emplace_back(instance, arguments.front());
@@ -1129,6 +1157,9 @@ private:
     std::map<SymbolId, std::size_t> body_of_;
     std::map<std::string, SymbolId> instances_;
     std::map<SymbolId, std::size_t> instance_depth_;
+    // The parts of each instance's type: itself and its type arguments at
+    // any depth, an instance among them by its own count.
+    std::map<SymbolId, std::size_t> instance_parts_;
     std::map<SymbolId, std::pair<SymbolId, std::vector<IrType>>> instance_of_;
     std::map<SymbolId, std::map<SymbolId, SymbolId>> member_map_;
     // Methods of class instances not copied yet, and where each instance's

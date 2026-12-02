@@ -1983,6 +1983,15 @@ if(BUILD_TESTING AND NEURA_SDK)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/types/polymorphic-doubling.nra")
     set_tests_properties(specialization-growing-arguments PROPERTIES
         PASS_REGULAR_EXPRESSION "error\\[E0808\\]" TIMEOUT 60)
+    # The same growth inside a generic wrapper: an instance counts with its
+    # own type arguments. Before, these ran out of memory or printed a type
+    # name of hundreds of megabytes; no line of the message is that long now.
+    foreach(wrapper IN ITEMS wide wider tuple)
+        add_test(NAME specialization-growing-wrapper-${wrapper} COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/diagnostics/bounded_error.py" "$<TARGET_FILE:neura>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/types/polymorphic-wrapper-${wrapper}.nra" E0808)
+        set_tests_properties(specialization-growing-wrapper-${wrapper} PROPERTIES TIMEOUT 30)
+    endforeach()
     # Whether a type holds frame storage (E0473, E0477) is answered once per
     # enum. Following each payload to a fixed depth took minutes on this test.
     add_test(NAME lifetime-wide-recursive-enum COMMAND neura check
