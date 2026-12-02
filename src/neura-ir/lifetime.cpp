@@ -10,29 +10,27 @@
 namespace neura {
 namespace {
 
-// Storage that belongs to the frame: an array, a primitive reference, or a
-// tuple or enum that holds one at any depth (lowering_lifetime.inc keeps the
-// same rule). Each enum's variants are read once per question, so the answer
-// is whether such storage is reachable, whatever the depth or the order of
-// the payloads, and a recursive enum ends.
-bool frame_owned(const IrProgram& program, const IrType& type, std::set<SymbolId>& expanded) {
+// Storage that belongs to the frame (frame_owned, lifetime.hpp). Each
+// enum's variants are read once per question, so the answer is whether such
+// storage is reachable, whatever the depth or the order of the payloads, and
+// a recursive enum ends. An enum written with type arguments is answered
+// from its arguments first and then from its own declaration's variants,
+// whose type parameters hold nothing by themselves: whatever stands for them
+// is an argument, already asked about. So Gen<int> of
+// Gen = enum<T> (A(&int), B(T)) holds frame storage through A.
+bool frame_owned_in(const IrProgram& program, const IrType& type, std::set<SymbolId>& expanded) {
     if (type.kind == TypeKind::Array || is_primitive_reference(type)) return true;
     if (type.kind != TypeKind::Tuple && type.kind != TypeKind::Enum) return false;
-    if (std::ranges::any_of(type.arguments, [&](const IrType& item) { return frame_owned(program, item, expanded); }))
+    if (std::ranges::any_of(type.arguments,
+                            [&](const IrType& item) { return frame_owned_in(program, item, expanded); }))
         return true;
-    if (type.kind == TypeKind::Enum && type.symbol < program.symbols.size() && type.arguments.empty() &&
-        expanded.insert(type.symbol).second)
+    if (type.kind == TypeKind::Enum && type.symbol < program.symbols.size() && expanded.insert(type.symbol).second)
         for (const auto& item : program.symbols)
             if (item.kind == SymbolKind::Variant && item.owner == type.symbol &&
                 std::ranges::any_of(item.payload_types,
-                                    [&](const IrType& payload) { return frame_owned(program, payload, expanded); }))
+                                    [&](const IrType& payload) { return frame_owned_in(program, payload, expanded); }))
                 return true;
     return false;
-}
-
-bool frame_owned(const IrProgram& program, const IrType& type) {
-    std::set<SymbolId> expanded;
-    return frame_owned(program, type, expanded);
 }
 
 std::string type_text(const IrProgram& program, const IrType& type) {
@@ -111,6 +109,11 @@ void check_cleanups(const IrProgram& program, const IrBody& body, const std::vec
 }
 
 } // namespace
+
+bool frame_owned(const IrProgram& program, const IrType& type) {
+    std::set<SymbolId> expanded;
+    return frame_owned_in(program, type, expanded);
+}
 
 void check_using_results(const IrProgram& program) {
     for (const auto& body : program.bodies)
