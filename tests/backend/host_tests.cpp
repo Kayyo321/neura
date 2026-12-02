@@ -3292,4 +3292,50 @@ let Main = module : program.Entry (
     }
 }
 
+// Gap 35: a run ended by a clamped item's heap budget records and replays the
+// same way.
+NEURA_TEST(host, a_run_ended_by_a_clamped_parallel_items_heap_records_and_replays) {
+    TemporaryDirectory dir("clamped-heap");
+    const auto source = dir.path() / "clamped-heap.nra";
+    write_text_file(source, R"(let program = import:Std.Program;
+let parallel = import:Std.Concurrent.Parallel;
+
+let build = func(count: int) -> int {
+    let values: int[list] = new;
+    for (let i = 0; i < count; i++) {
+        values.append(i);
+    }
+    return values.length;
+};
+
+let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let results = parallel.map([100000], build, parallel.limits(100000000, 100000000000));
+        return program.ExitCode.Ok;
+    };
+);
+)");
+    const auto image = build_with_library(environment, source);
+    Host host(nvm::Capabilities{});
+    const auto bindings = nvm::bind(image, host.registry);
+    nvm::RunLimits limits;
+    limits.max_heap_cells = 1000;
+    const std::vector<std::string> arguments;
+    const auto recorded = nvm::record(image, bindings, arguments, limits);
+    check(!recorded.outcome.completed && recorded.outcome.trap == nvm::TrapKind::HeapLimit,
+          "the recorded run ends on the heap limit");
+    check(recorded.trap.detail.rfind("a parallel item passed the cells the run had left of its 1000-cell limit", 0) == 0,
+          "with the run's text: " + recorded.trap.detail);
+    const auto stored = nvm::read_trace(nvm::write_trace(recorded));
+    check(stored.outcome == recorded.outcome, "the outcome survives the trace file");
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}}) {
+        nvm::RunLimits again = limits;
+        again.tier = tier;
+        const auto replayed = nvm::replay(image, stored, arguments, again);
+        check(replayed.matches, "tier " + std::to_string(tier) + ": the replay matches: " + replayed.difference);
+        check(replayed.trace.outcome == recorded.outcome, "tier " + std::to_string(tier) + ": the same outcome");
+        check_equal(replayed.trace.steps, recorded.steps, "tier " + std::to_string(tier) + ": the same steps");
+    }
+}
+
 } // namespace neura::testing

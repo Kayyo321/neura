@@ -1284,4 +1284,133 @@ NEURA_TEST(vm, parallel_items_inside_their_clamp_but_over_the_sum_trap_at_the_jo
 }
 
 
+// Gap 35: the same for heap cells. An item's heap budget is the fewer of its
+// declared cells and the cells the run has left (the run's limit less its live
+// cells, counted after a collection so that it does not depend on collection
+// timing), and an item that uses up a clamped budget ends the run with the
+// run's heap-limit trap.
+namespace {
+
+const char* build_worker = R"(let build = func(count: int) -> int {
+    let values: int[list] = new;
+    for (let i = 0; i < count; i++) {
+        values.append(i);
+    }
+    return values.length;
+};
+)";
+
+template <typename Check>
+void in_every_heap_configuration(const nvr::Image& image, std::uint64_t max_heap_cells, const std::string& label,
+                                 Check check_run) {
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}}) {
+        for (const std::uint32_t workers : {1U, 2U}) {
+            nvm::TierCache cache(image, {});
+            nvm::RunLimits limits;
+            limits.max_heap_cells = max_heap_cells;
+            limits.tier = tier;
+            limits.tier_cache = tier == 0 ? nullptr : &cache;
+            limits.parallel_workers = workers;
+            for (int repeat = 0; repeat < 2; ++repeat) {
+                check_run(run_captured(image, limits),
+                          label + " at tier " + std::to_string(tier) + " with " + std::to_string(workers) + " workers");
+            }
+        }
+    }
+}
+
+} // namespace
+
+NEURA_TEST(vm, a_parallel_items_declared_heap_does_not_outlast_the_runs_heap_limit) {
+    // The item may hold 100 billion cells and builds a list of 100,000; the run has 1,000.
+    const auto path = ParallelProgram::write("parallel-heap-clamp", build_worker,
+        "        let results = parallel.map([100000], build, parallel.limits(100000000, 100000000000));\n");
+    const auto image = build_program({path});
+    in_every_heap_configuration(image, 1000, "heap clamp", [&](const auto& run, const std::string& where) {
+        check(!run.result.completed && run.result.trap.kind == TrapKind::HeapLimit, where + ": the run ends on the heap limit");
+        check_equal(nvm::exit_status(run.result.trap), 137, where + ": status");
+        check(run.result.trap.detail.rfind("a parallel item passed the cells the run had left of its 1000-cell limit", 0) == 0,
+              where + ": the run's text, not the item's: " + run.result.trap.detail);
+    });
+}
+
+NEURA_TEST(vm, a_parallel_items_own_smaller_heap_limit_still_traps_as_the_item) {
+    // Control: the item's declared 500 cells are fewer than the run's million.
+    const auto path = ParallelProgram::write("parallel-own-heap", build_worker,
+        "        let results = parallel.map([100000], build, parallel.limits(100000000, 500));\n");
+    const auto image = build_program({path});
+    in_every_heap_configuration(image, 1000000, "own heap limit", [&](const auto& run, const std::string& where) {
+        check(!run.result.completed && run.result.trap.kind == TrapKind::HeapLimit, where + ": heap limit");
+        check_equal(nvm::exit_status(run.result.trap), 137, where + ": status");
+        check(run.result.trap.detail.find("(item 0 of a parallel map)") != std::string::npos,
+              where + ": the item's own trap: " + run.result.trap.detail);
+    });
+}
+
+NEURA_TEST(vm, parallel_items_inside_their_heap_clamp_but_over_the_run_limit_trap_at_the_join) {
+    // Control: three items each build a text of 300 bytes inside what the run has left when they start
+    // and return it; the run's limit one cell below its peak is passed when the results are imported,
+    // and the trap is the run's own, as before.
+    const auto path = ParallelProgram::write("parallel-heap-sum", R"(let strings = import:Std.Text.Strings;
+
+let make = func(count: int) -> string {
+    let text = "";
+    for (let i = 0; i < count; i++) {
+        text = text + "x";
+    }
+    return text;
+};
+)", "        let results = parallel.map([300, 300, 300], make, parallel.limits(5000000, 100000000000));\n"
+    "        let total = strings.to_bytes(results[0]).length + strings.to_bytes(results[1]).length + strings.to_bytes(results[2]).length;\n"
+    "        if (total != 900) { return program.ExitCode.Failure; }\n");
+    const auto image = build_program({path});
+    const auto free = run_captured(image);
+    check(free.result.completed && free.result.status == 0, "the program completes under the default limit: " + describe_trap(free.result, image));
+    const auto peak = free.result.peak_heap_cells;
+    in_every_heap_configuration(image, peak - 1, "sum", [&](const auto& run, const std::string& where) {
+        check(!run.result.completed && run.result.trap.kind == TrapKind::HeapLimit, where + ": heap limit at the join");
+        check(run.result.trap.detail.find("(item") == std::string::npos &&
+                  run.result.trap.detail.find("a parallel item passed") == std::string::npos,
+              where + ": the join's own trap, not a clamp: " + run.result.trap.detail);
+    });
+}
+
+// Every heap limit from 1 to the unconstrained peak of a parallel program: each run equals the
+// unconstrained one or ends on the heap limit, and the answer does not depend on the worker count.
+NEURA_TEST(vm, every_heap_limit_of_a_parallel_program_ends_as_the_free_run_did_or_on_the_heap_limit) {
+    const auto path = ParallelProgram::write("parallel-heap-sweep", R"(let make = func(count: int) -> int {
+    let values: int[list] = new;
+    for (let i = 0; i < count; i++) {
+        values.append(i);
+    }
+    return values.length;
+};
+)", "        let results = parallel.map([20, 40, 60], make, parallel.limits(5000000, 100000000000));\n"
+    "        if (results[0] + results[1] + results[2] != 120) { return program.ExitCode.Failure; }\n");
+    const auto image = build_program({path});
+    const auto free = run_captured(image);
+    check(free.result.completed && free.result.status == 0, "the free run completes: " + describe_trap(free.result, image));
+    const auto peak = free.result.peak_heap_cells;
+    check(peak > 1, "the program allocates");
+    for (std::uint64_t limit = 1; limit <= peak; ++limit) {
+        std::optional<std::pair<bool, std::uint64_t>> first;
+        for (const std::uint32_t workers : {1U, 2U}) {
+            nvm::RunLimits limits;
+            limits.max_heap_cells = limit;
+            limits.parallel_workers = workers;
+            const auto run = run_captured(image, limits);
+            const auto label = "limit " + std::to_string(limit) + " with " + std::to_string(workers) + " workers";
+            if (run.result.completed) {
+                check_equal(run.result.status, free.result.status, label + ": status");
+                check_equal(run.result.steps, free.result.steps, label + ": steps");
+            } else {
+                check(run.result.trap.kind == TrapKind::HeapLimit, label + ": ended on the heap limit, not " + run.result.trap.detail);
+            }
+            const std::pair<bool, std::uint64_t> outcome{run.result.completed, run.result.steps};
+            if (!first) first = outcome;
+            check(*first == outcome, label + ": the same outcome as with one worker");
+        }
+    }
+}
+
 } // namespace neura::testing

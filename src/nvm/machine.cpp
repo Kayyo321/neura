@@ -1127,7 +1127,10 @@ private:
         // had left when it started if that is fewer (`clamped`).
         std::uint64_t max_steps = 0;
         bool clamped = false;
+        // The heap cells the item may hold: its declared limit, or the cells the
+        // run had left when it started if that is fewer (`clamped_cells`).
         std::uint64_t max_cells = 0;
+        bool clamped_cells = false;
         std::uint64_t charged_cells = 0;
         bool started = false;
         bool done = false;
@@ -2848,17 +2851,46 @@ private:
         // An item inside the run's own limit, started with nothing left, would
         // run with no budget: the run is at its limit, so it ends here. An item
         // that uses up a clamped budget ends the run with the run's trap, at
-        // the join (finish_parallel_item). A nested map inherits the clamp: an
-        // item's state has this budget as its own limit (run_item), so its
-        // start_parallel_item clamps to what the item has left.
+        // the join (finish_parallel_item). Nothing nested needs the clamp: an
+        // item's state has no scheduler, so an item can start neither an item
+        // nor a task (a scheduler operation in one traps "a parallel item
+        // cannot use tasks", and the compiler refuses a map in a worker).
         const auto remaining = limits_.max_steps - std::min(steps_, limits_.max_steps);
         if (remaining == 0) fault(TrapKind::StepLimit, std::to_string(limits_.max_steps) + " steps");
         item->clamped = static_cast<std::uint64_t>(max_steps) > remaining;
         item->max_steps = std::min(static_cast<std::uint64_t>(max_steps), remaining);
-        item->max_cells = static_cast<std::uint64_t>(max_cells);
         item->charged_cells = parallel_item_cells + item->argument.cells();
         const std::vector<std::uint64_t> roots{arguments[0]};
         ensure_heap_cells(item->charged_cells, "parallel item of ", roots);
+        // The same for the heap: an item gets the fewer of its declared cells
+        // and the cells the run has left, which are the run's limit less its
+        // live cells with this item's own fixed cost counted, the quantity
+        // ensure_heap_cells compares with. That count includes entries that a
+        // collection would reclaim, so it depends on when collections ran. When
+        // the declared cells fit in what is left even so, the clamp cannot
+        // bind and the count is not needed. Otherwise the run collects first,
+        // and the cells left are those of what is reachable, which does not
+        // depend on collection timing, the tier or the number of workers (what
+        // is reachable is the program's; collection timing is not observable).
+        // No reservation: items in flight each get the same count, as for
+        // steps. An item that uses up a clamped budget ends the run with the
+        // run's heap-limit trap at the join.
+        const auto declared_cells = static_cast<std::uint64_t>(max_cells);
+        const auto cells_left = [&] {
+            const auto live = live_cells_ + item->charged_cells;
+            return limits_.max_heap_cells - std::min(live, limits_.max_heap_cells);
+        };
+        auto remaining_cells = cells_left();
+        if (declared_cells > remaining_cells) {
+            collect(roots, nullptr);
+            remaining_cells = cells_left();
+        }
+        if (remaining_cells == 0) {
+            fault(TrapKind::HeapLimit, "no heap cells of the run's " + std::to_string(limits_.max_heap_cells) +
+                                           " are left for a parallel item");
+        }
+        item->clamped_cells = declared_cells > remaining_cells;
+        item->max_cells = std::min(declared_cells, remaining_cells);
         {
 #ifndef NEURA_WASM_RUNTIME
             const std::lock_guard lock(parallel_->mutex);
@@ -2930,6 +2962,10 @@ private:
         // anywhere else.
         if (finished->trapped && finished->clamped && finished->trap.kind == TrapKind::StepLimit) {
             fault(TrapKind::StepLimit, std::to_string(limits_.max_steps) + " steps");
+        }
+        if (finished->trapped && finished->clamped_cells && finished->trap.kind == TrapKind::HeapLimit) {
+            fault(TrapKind::HeapLimit, "a parallel item passed the cells the run had left of its " +
+                                           std::to_string(limits_.max_heap_cells) + "-cell limit");
         }
         if (finished->trapped) {
             auto trap = finished->trap;

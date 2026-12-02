@@ -1782,6 +1782,9 @@ if(BUILD_TESTING AND NEURA_SDK)
     add_test(NAME parallel-step-clamp COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/parallel-step-clamp.py" "$<TARGET_FILE:neura>"
         "${CMAKE_CURRENT_SOURCE_DIR}")
+    # And a parallel item cannot hold more heap than the run has left (gap 35).
+    add_test(NAME parallel-heap-clamp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/parallel-heap-clamp.py" "$<TARGET_FILE:neura>")
 
     add_test(NAME typed-numeric-literals COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/typed-numeric-literals.py" "$<TARGET_FILE:neura>")

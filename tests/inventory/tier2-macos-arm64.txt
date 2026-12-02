@@ -178,6 +178,7 @@ nir-link
 nir-library-identity
 nir-core-roundtrip
 parallel-step-clamp
+parallel-heap-clamp
 nvm-wait-source
 parameters-equivalence
 parser-css-stylesheets
