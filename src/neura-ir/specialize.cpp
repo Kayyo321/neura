@@ -445,19 +445,61 @@ private:
         return name.substr(0, end) + "...";
     }
 
-    // E0808 before an instance's name is built: type arguments that grow at
+    // True when the chain of instantiations that leads to this one, with
+    // `generic` itself, names some generic twice: the chain of instances
+    // being copied, or the owners of a copied method, leads back to an
+    // instance of a generic already on it, as E<W<T>> inside E<T> does. Only
+    // then can type arguments keep growing.
+    bool recurring(SymbolId generic, const Context& context) const {
+        if (!context.copying) return false;
+        std::set<SymbolId> generics{generic};
+        std::set<SymbolId> seen;
+        for (auto at = context.owner; at < program_.symbols.size() && seen.insert(at).second;) {
+            if (const auto link = instantiated_by_.find(at); link != instantiated_by_.end()) {
+                if (!generics.insert(link->second.first).second) return true;
+                at = link->second.second;
+            } else {
+                at = program_.symbols[at].owner;
+            }
+        }
+        return false;
+    }
+
+    // Records that `instance` of `generic` was created while `context` was
+    // copying its owner (recurring).
+    void record_instantiation(SymbolId instance, SymbolId generic, const Context& context) {
+        instantiated_by_[instance] = {generic, context.copying ? context.owner : no_symbol};
+    }
+
+    // E0808 before an instance's name is built. Type arguments that grow at
     // each instantiation (lane lang F2) would otherwise double the work at
-    // each level, long before the nesting limit.
-    void check_size(const std::string& generic, const std::vector<IrType>& arguments, const Span& where,
-                    const Origin& origin) {
-        if (parts(arguments) <= limits_.max_type_size) return;
-        const auto name = bounded(generic) + "<...>";
+    // each level, long before the nesting limit. A finite instantiation
+    // over the limit is told only its size.
+    void check_size(SymbolId generic, const std::vector<IrType>& arguments, const Span& where,
+                    const Context& context) {
+        const auto count = parts(arguments);
+        if (count <= limits_.max_type_size) return;
+        const auto name = bounded(program_.symbols[generic].name) + "<...>";
+        const Origin origin = context.copying ? context.origin : Origin{where, name};
+        const auto start = [&](Diagnostic& error) {
+            if (!origin.span.file.empty() && origin.span.offset != where.offset)
+                error.label(origin.span, origin.name.empty() ? "the chain of instantiations starts here"
+                                                             : "in this instantiation of '" + bounded(origin.name) +
+                                                                   "'");
+        };
+        const auto limit = std::to_string(limits_.max_type_size);
+        if (!recurring(generic, context)) {
+            auto error = Diagnostic(where, "the type arguments of '" + name + "' have " + std::to_string(count) +
+                                               " parts, more than the limit of " + limit)
+                .with_code("E0808").label("instantiates '" + name + "'");
+            start(error);
+            error.note("a type counts once, with each of its type arguments, at any depth");
+            throw error.help("use a smaller type argument, or a class that holds the large value");
+        }
         auto error = Diagnostic(where, "generic specialization does not terminate: the type arguments of '" + name +
-                                           "' grow past " + std::to_string(limits_.max_type_size) + " parts")
+                                           "' grow past " + limit + " parts")
             .with_code("E0808").label("instantiates '" + name + "' with larger type arguments");
-        if (!origin.span.file.empty() && origin.span.offset != where.offset)
-            error.label(origin.span, origin.name.empty() ? "the chain of instantiations starts here"
-                                                         : "in this instantiation of '" + bounded(origin.name) + "'");
+        start(error);
         error.note("each instantiation here instantiates one with larger type arguments, so specialization would "
                    "never finish");
         throw error;
@@ -577,8 +619,7 @@ private:
 
     SymbolId nominal_instance(SymbolId generic, const std::vector<IrType>& arguments, const Span& where,
                               const Context& context) {
-        check_size(symbol(generic).name, arguments, where,
-                   context.copying ? context.origin : Origin{where, symbol(generic).name + "<...>"});
+        check_size(generic, arguments, where, context);
         const auto kind = symbol(generic).type.kind;
         const auto name = key(IrType{kind, "", generic, arguments});
         if (const auto found = instances_.find(name); found != instances_.end()) {
@@ -598,6 +639,7 @@ private:
         instance_depth_[instance] = 1 + depth(arguments);
         instance_parts_[instance] = add_parts(1, parts(arguments));
         instance_of_[instance] = {generic, arguments};
+        record_instantiation(instance, generic, context);
         if (const auto pointer = pointer_class(program_, instance); pointer != PointerKind::None && !arguments.empty()) {
             program_.pointer_pointees.emplace_back(instance, arguments.front());
             check_pointer_target(pointer, display_name, arguments.front(), where, origin);
@@ -712,8 +754,7 @@ private:
     // the declaration's own owner.
     SymbolId function_instance(SymbolId generic, SymbolId owner, const std::vector<IrType>& arguments,
                                const Span& where, const Context& context) {
-        check_size(program_.symbols[generic].name, arguments, where,
-                   context.copying ? context.origin : Origin{where, program_.symbols[generic].name + "<...>"});
+        check_size(generic, arguments, where, context);
         const auto name = "F" + std::to_string(generic) + "@" + std::to_string(owner) +
                           key(IrType{TypeKind::Callable, "", no_symbol, arguments});
         if (const auto found = instances_.find(name); found != instances_.end()) {
@@ -738,6 +779,7 @@ private:
         inner.origin = origin;
         inner.instance = instance_of_.contains(owner) ? owner : no_symbol;
         const auto function = clone_function(generic, owner, substitution, display_name, inner);
+        record_instantiation(function, generic, context);
         instances_.emplace(name, function);
         return function;
     }
@@ -1160,6 +1202,9 @@ private:
     // The parts of each instance's type: itself and its type arguments at
     // any depth, an instance among them by its own count.
     std::map<SymbolId, std::size_t> instance_parts_;
+    // For each instance: its generic, and the instance whose copy created
+    // it (no_symbol from non-generic code).
+    std::map<SymbolId, std::pair<SymbolId, SymbolId>> instantiated_by_;
     std::map<SymbolId, std::pair<SymbolId, std::vector<IrType>>> instance_of_;
     std::map<SymbolId, std::map<SymbolId, SymbolId>> member_map_;
     // Methods of class instances not copied yet, and where each instance's
