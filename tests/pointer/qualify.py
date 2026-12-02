@@ -278,6 +278,48 @@ let nil_text = func(kind: string) -> string {
         self.run_modes(139, "", "nil class reference", ("nil",))
         self.run_modes(139, "", "nil class reference", ("nil-cell",))
 
+    def test_list_pointer_indices_at_the_extremes(self):
+        # Neura0.3.1.md 6.3, item 4: an index of a view is an int32 (Numbers.md: int is int32), so its extremes are
+        # -1, the int32 minimum and maximum, and exactly the length. Each traps with the same reason in every tier
+        # and in both builds, through value_at and set, over an array, a subview and a list.
+        source = program('''
+        let original: int[] = [1, 2, 3, 4];
+        let view: ListPointer<int> = new(original, 1, 4);
+        let items: int[list] = new([1, 2, 3, 4]);
+        let listed: ListPointer<int> = new(items, 1, 4);
+        let inner = view.sub(1, 3);
+        let index = 0;
+        if (args[1] == "neg") { index = -1; }
+        else if (args[1] == "min") { index = -2147483648; }
+        else if (args[1] == "max") { index = 2147483647; }
+        else if (args[1] == "len") { index = 3; }
+        else if (args[1] == "ok") { index = 2; }
+        if (args[0] == "get") { console.println("{}", view.value_at(index)); }
+        else if (args[0] == "set") { view.set(index, 9); console.println("{}", view.value_at(index)); }
+        else if (args[0] == "list-get") { console.println("{}", listed.value_at(index)); }
+        else if (args[0] == "list-set") { listed.set(index, 9); console.println("{}", listed.value_at(index)); }
+        else { console.println("{}", inner.value_at(index - 1)); }
+''')
+        for flags in ((), ("--no-optimize",)):
+            self.build(source, *flags)
+            for access in ("get", "set", "list-get", "list-set"):
+                with self.subTest(flags=flags, access=access, index="ok"):
+                    self.assert_counts_agree(self.run_modes(0, "4\n" if access.endswith("get") else "9\n", None, (access, "ok")))
+                for index in ("neg", "min", "max", "len"):
+                    with self.subTest(flags=flags, access=access, index=index):
+                        self.assert_counts_agree(
+                            self.run_modes(139, "", "source bounds failure (trap reason 2)", (access, index)))
+            # A subview's own length is 2: index 2 of the inner view is one past its end, though still inside the
+            # array it views.
+            with self.subTest(flags=flags, access="sub", index="len"):
+                self.run_modes(139, "", "source bounds failure (trap reason 2)", ("sub", "len"))
+        # An int64 index is not an int32: it is rejected where it is written, so no wider value reaches the view.
+        self.source.write_text(source.replace(
+            "let index = 0;", "let index: int64 = 9223372036854775807;"), encoding="utf-8")
+        checked = self.command("check", "--error-format=json", self.source)
+        self.assertEqual(checked.returncode, 1, checked.stderr)
+        self.assertEqual(json.loads(checked.stderr.splitlines()[0])["code"], "E0403", checked.stderr)
+
     def test_erasure_reflection_and_native_packing(self):
         declarations = "let types = import:Std.Reflect.Type.TypeDescriptor;\n" + FOREIGN + """
 let invoke_erased = func<T>(value: T) {
