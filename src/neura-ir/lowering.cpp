@@ -6029,7 +6029,6 @@ IrProgram Lowering::run(const std::vector<ParsedFile>& files, LinkedImports link
         span.file = file.file;
         auto file_id = add(SymbolKind::File, file.file, span);
         symbol(file_id).library_path = file.library_path;
-        symbol(file_id).generated_source = file.generated;
         if (!file.library_path.empty()) library_files_.emplace(file.library_path, file_id);
         file_ids_.push_back(file_id);
         for (const auto& stmt : file.statements) {

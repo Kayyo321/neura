@@ -765,7 +765,6 @@ std::vector<ParsedFile> read_sources_impl(const std::vector<fs::path>& files, co
         }
         auto syntax = parse(lex(source, name));
         syntax.library_path = library_path(file, trusted);
-        syntax.generated = c_imports && c_imports->sources.contains(file);
         SourceDependencies dependencies{pending.front().parent_path(), {}, {}};
         for (const auto& statement : syntax.statements) {
             collect_imports(statement, dependencies);
@@ -818,7 +817,11 @@ std::vector<ParsedFile> read_sources_impl(const std::vector<fs::path>& files, co
                     libraries.push_back(path_name(fs::canonical(path)));
                 }
                 const auto module = import->text.substr(2);
-                auto generated = header;
+                // A virtual path that no checkout, header directory or machine
+                // can change: the header's directories stay in the name (two
+                // headers of one name stay apart) under <c-import>, which the
+                // source map treats as synthetic like <anonymous class ...>.
+                auto generated = fs::path(c_import_directory) / header.relative_path();
                 generated += "." + module + ".nra";
                 if (!c_imports->sources.contains(generated)) {
                     if (!first_import) continue;
@@ -848,7 +851,6 @@ std::vector<ParsedFile> read_sources_impl(const std::vector<fs::path>& files, co
                             auto updated = parse(lex(source, name));
                             updated.imports = std::move(previous->imports);
                             updated.library_path = std::move(previous->library_path);
-                            updated.generated = true;
                             *previous = std::move(updated);
                         }
                     }

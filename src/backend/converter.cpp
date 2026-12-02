@@ -1752,11 +1752,7 @@ std::string source_label(const IrProgram& program, const std::string& file) {
     // A trusted standard library file is labeled by its path below the
     // library root, such as std/core/optional.nra, so an image never records
     // where the library was installed. Program files are labeled relative to
-    // the common directory of the program's own files. A module generated for
-    // a C import has the path of its header, often outside the program's
-    // directories (/usr/include/stdlib.h.Stdlib.nra): it takes no part in the
-    // common directory, or the directory would be the file system root and
-    // every label would hold the directory the program was built in.
+    // the common directory of the program's own files.
     for (const auto& item : program.symbols) {
         if (item.kind == SymbolKind::File && item.name == file && !item.library_path.empty()) {
             return item.library_path;
@@ -1766,8 +1762,7 @@ std::string source_label(const IrProgram& program, const std::string& file) {
     for (const auto& item : program.symbols) {
         // A generated file, such as the one of an anonymous class, is no
         // source file and has no directory.
-        if (item.kind != SymbolKind::File || !item.library_path.empty() || item.name.starts_with('<') ||
-            item.generated_source) {
+        if (item.kind != SymbolKind::File || !item.library_path.empty() || item.name.starts_with('<')) {
             continue;
         }
         const auto directory = fs::path(item.name).parent_path();
@@ -1783,18 +1778,18 @@ std::string source_label(const IrProgram& program, const std::string& file) {
         }
         root = common;
     }
+    // A module generated for a C import is named <c-import>/<header path>.<Module>.nra
+    // (the source loader): its label keeps the file name and not the header's
+    // directories, which belong to the machine that built the image.
+    if (file.starts_with(c_import_directory) && file.size() > c_import_directory.size() &&
+        file[c_import_directory.size()] == '/') {
+        return std::string(c_import_directory) + "/" + fs::path(file).filename().generic_string();
+    }
     const auto path = fs::path(file);
     if (!root || root->empty()) {
         return path.filename().generic_string();
     }
-    auto label = path.lexically_relative(*root);
-    // A generated module whose header lies outside the program's directories
-    // is labeled by its file name alone; a path out of the root or an absolute path would
-    // name the machine it was built on.
-    if (label.empty() || *label.begin() == ".." || path.root_name() != root->root_name()) {
-        return path.filename().generic_string();
-    }
-    return label.generic_string();
+    return path.lexically_relative(*root).generic_string();
 }
 
 namespace {

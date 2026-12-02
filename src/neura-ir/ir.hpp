@@ -127,9 +127,6 @@ struct IrSymbol {
     std::vector<IrAttribute> attributes{};
     // Written field names of a named enum variant, in payload order (NeuraIR 1.13).
     std::vector<std::string> payload_names{};
-    // A file symbol for the module the C import stage generated from a header.
-    // In memory only, like native_units: it is not part of a .nir file.
-    bool generated_source = false;
 };
 
 // Class-owned namespace for class-level storage and receiver-free functions.
@@ -309,6 +306,11 @@ struct IrStaticConstant {
     SymbolId field;
     IrNode value;
 };
+
+// The directory of the virtual file names of the modules the C import stage
+// generates: <c-import>/<header's path>.<Module>.nra. A name starting with '<'
+// is synthetic, so no source map takes a directory from it.
+inline constexpr std::string_view c_import_directory = "<c-import>";
 
 // What a C import needs linked into the image (ForeignInterop.md): the
 // header, the static libraries and object files given with it, the C source
