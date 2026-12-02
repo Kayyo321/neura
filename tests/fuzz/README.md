@@ -9,7 +9,7 @@ For each input it:
 1. Loads the image with the production loader. A `LoadError` is a correct rejection. Any other exception is a finding.
 2. Runs it at tier 0 under small limits: 4,000 steps, 64 frames, 2^16 heap cells, 2^16 handles and 32 tasks.
    - Every host import is bound to a stub. An import whose success type is void succeeds, so programs run past their console output; every other import fails with error 1. No capability is reachable.
-3. Runs it again at tier 2, with every block lifted and every program formed at once, and tier 3 on its IR interpreter. Half the inputs use two parallel workers.
+3. Runs it again at tier 2, with every block lifted and every program formed at once, and tier 3 on its IR interpreter. Half the inputs use two parallel workers. With `--native` (Linux x86-64 only), tier 3 runs as machine code and the region JIT is on. The dispatch-only CI workflow `image-fuzz.yml` uses this mode.
 
 **What counts as a finding:**
 
@@ -48,7 +48,7 @@ The rest insert, erase or truncate.
 | Focus | What it does |
 | --- | --- |
 | `results` | Overwrites the result type and result-word fields of the first function record in the `FUNC` section, which the writer never encodes out of range |
-| `append-run` | Swaps an operand of an existing `append-run` exit for another value of its type, or changes its kind; otherwise plants one with typed operands |
+| `append-run` | Swaps an operand of an existing `append-run` exit for another value of its type, or changes its kind; otherwise plants one with typed operands. Since the loader checks that a run is its loop's (NVR.md, "Managed list runs"), most of these are rejected there, so this focus now mostly tests that check; `clamps` covers the runtime's batches |
 | `kernels` | Swaps an operand of an existing kernel exit, or plants a kernel exit and a `KERN` entry naming a real kernel with random types |
 | `hooks` | Plants `hook-enter` and `hook-leave` exits with typed operands |
 
@@ -78,10 +78,10 @@ Each input runs in a child process. Everything is a function of `--seed` and the
 
 ## Managed list runs
 
-`neura_image_fuzz clamps [--seed N] [--iterations N] <seeds>...` checks the clamps of a batched managed list run (docs/runtime/NVM.md, "Managed list runs"): a batch must stop where the element-wise loop stops, whatever limit ends the run. It mutates the seeds with the `append-run` focus, in this process, and runs the seeds and each mutant that loads at tier 1 twice: once as it is, and once with a block observer, under which every `append-run` takes the element-wise path. It compares the two runs under the fuzzer's limits, then under `--max-steps` and `--max-heap-cells` at up to 200 values from 1 to the run's total plus 2. The outcome, the trap detail, the steps and the peak heap cells must be equal.
+`neura_image_fuzz clamps [--seed N] [--iterations N] [--keep DIR] <seeds>...` checks the clamps of a batched managed list run (docs/runtime/NVM.md, "Managed list runs"): a batch must stop where the element-wise loop stops, whatever limit ends the run. It mutates the seeds with the `append-run` focus, in this process, and runs the seeds and each mutant that loads at tier 1 twice: once as it is, and once with a block observer, under which every `append-run` takes the element-wise path. It compares the two runs under the fuzzer's limits, then under `--max-steps` and `--max-heap-cells` at up to 200 values from 1 to the run's total plus 2. The outcome, the trap detail, the steps and the peak heap cells must be equal.
 
 - **Strict comparisons.** A seed must match, and so must a mutant that keeps its seed's loops around the `append-run` exits: the functions that hold them, and every graph, constant and type, as in the seed.
-- **Changed loops.** A mutant that changed such a loop, or an exit's operands, can describe a batch the loop does not make: an end the loop does not test, for example. The two paths then differ by design (gap 33 of the safety case). For such a mutant the command checks only that the runtime raised no internal error and that the observer took the element-wise path. It reports how many comparisons differed.
+- **Changed loops.** The loader rejects an exit whose index, end or kind is not its loop's (NVR.md, "Managed list runs"). It does not check the graphs' arithmetic, though, so a mutant that changes the head's test or the latch's increment can still describe a batch the loop does not make. `--keep DIR` writes each such mutant to `DIR`. Before the loader checked loops, such mutants differed (gap 33 of the safety case). For a mutant that changed a loop the command checks only that the runtime raised no internal error and that the observer took the element-wise path. It reports how many comparisons differed.
 - **Failures.** It fails on a finding, when fewer mutants than seeds batched a run, or when no step or heap limit trap followed a batch.
 
 `image-fuzz-append-runs` (`append-runs.cmake`) builds `seeds/append-runs.nra` and `seeds/append-run-clamps.nra` and runs 150 mutants. Removing the step clamp or the heap clamp from `append_run` (`src/nvm/machine.cpp`) makes it fail. The storage clamp (`Heap::max_elements`) cannot bind before the heap limit on a 64-bit host and is not reached.

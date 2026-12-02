@@ -1,5 +1,6 @@
 #include "host_memory.hpp"
 
+#include <cstddef>
 #include <cstdlib>
 #include <new>
 
@@ -12,9 +13,10 @@
 
 namespace neura::platform {
 
-void exit_out_of_host_memory() noexcept {
-    const char* next = host_memory_diagnostic.data();
-    auto left = host_memory_diagnostic.size();
+namespace {
+
+// All of `text` to standard error, without allocating.
+void write_all(const char* next, std::size_t left) noexcept {
     while (left != 0) {
 #ifdef _WIN32
         const auto written = ::_write(2, next, static_cast<unsigned>(left));
@@ -27,7 +29,25 @@ void exit_out_of_host_memory() noexcept {
         next += written;
         left -= static_cast<std::size_t>(written);
     }
+}
+
+} // namespace
+
+void exit_out_of_host_memory() noexcept {
+    write_all(host_memory_diagnostic.data(), host_memory_diagnostic.size());
     std::_Exit(host_memory_exit_status);
+}
+
+void exit_on_internal_error(const char* what) noexcept {
+    // One buffer, so that the line is one write; a long text is cut short.
+    char line[512];
+    constexpr std::string_view prefix = "neura: fatal: internal error: ";
+    std::size_t size = 0;
+    for (const char c : prefix) line[size++] = c;
+    for (const char* c = what ? what : ""; *c != '\0' && size < sizeof line - 1; ++c) line[size++] = *c;
+    line[size++] = '\n';
+    write_all(line, size);
+    std::_Exit(internal_error_exit_status);
 }
 
 namespace {
