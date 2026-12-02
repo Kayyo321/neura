@@ -416,11 +416,7 @@ export let Light = enum (Red, Yellow, Green);           // fieldless
 let Optional = enum<T> (None, Some(T));                 // generic
 let IntOptional = Optional<int>;                        // overlay of an instance
 
-let TreeLink = class (                                  // an enum is stored inline: hold a link in a class
-    export last tree: Tree;
-    export let init = func(value: Tree) { tree = value; };
-);
-let Tree = enum (Empty, Leaf(int), Branch { left: TreeLink, right: TreeLink });  // payloads
+let Tree = enum (Empty, Leaf(int), Branch { left: Tree, right: Tree });  // payloads; a recursive one is boxed
 
 let next = func(current: Light) -> Light {
     if (current == Light.Red) {                         // fieldless enums support ==
@@ -435,7 +431,7 @@ let sum = func(tree: Tree) -> int {
     return match (tree) {                               // match expression
         Tree.Empty => 0,
         Tree.Leaf(value) => value,
-        Tree.Branch { left, right } => sum(left.tree) + sum(right.tree),
+        Tree.Branch { left, right } => sum(left) + sum(right),
     };
 };
 
@@ -453,7 +449,7 @@ let describe = func(tree: Tree) -> string {
     }
 };
 
-let tree = Tree.Branch { right: new TreeLink(Tree.Leaf(2)), left: new TreeLink(Tree.Leaf(1)) };
+let tree = Tree.Branch { right: Tree.Leaf(2), left: Tree.Leaf(1) };
 let maybe: IntOptional = IntOptional.Some(4);
 let five = Optional<int>.Some(5);                       // generic constructor needs <int>
 ```
@@ -464,7 +460,7 @@ let five = Optional<int>.Some(5);                       // generic constructor n
 - No nested patterns (`Some(Leaf(x))` is a syntax error) and no guards (`pattern if cond`). Bind, then `match` or `if` again.
 - Pattern bindings are constants scoped to their arm.
 - Payload enums have no built-in `==` and no `as` conversion.
-- An enum value is stored inline, so an enum cannot contain itself, directly or through tuples and other enums (`E0448`). Hold the link in a class, which is a reference, or in a list.
+- An enum value is stored inline. A payload that holds its own enum, directly or through tuples and other enums, is boxed by the compiler (0.3.1), so `Tree` above needs no link class and keeps value semantics. An activation array cannot be kept in such a payload (`E0451`).
 
 ## Classes
 

@@ -142,6 +142,16 @@ Whatever is an error with `#` is the same error with `.`: a dot tag before a sta
 
 0.3.1 ships Phase 1 of [laws and mathematical proofs](../design/Laws031.md): module-level `law (...)` declarations with `| proof:` and `let.proof`, checked at compile time and erased before optimization and circuit conversion. Phases 2 to 4 of that design stay on the roadmap. The design page records the grammar, the proof rules, the NeuraIR revision, the diagnostics, and what 0.3.1 must demonstrate.
 
+## Recursive enums
+
+A payload enum may hold itself, directly or through tuples and other enums, with no link class: `let Tree = enum (Leaf(int), Node(Tree, Tree));` builds, runs and compares as a value ([Types](Types.md#recursive-enums)). Each payload whose type holds its own enum is boxed: the enum keeps one word for it, which refers to a heap object holding the payload's words. The compiler writes a box only while it builds the value, so copies share boxes without any observable aliasing, and `===`, `hash_code` and `to_string` give the results of the same value stored inline.
+
+- **Which payloads.** Exactly those whose type holds the payload's own enum by value, decided on the specialized program from the containment graph, independently of declaration and link order. A program without such an enum gets the same image as before.
+- **Cost.** Building a variant allocates one box for each boxed payload, which `--max-heap-cells` and `--stats` count in every tier as any allocation. Building, matching and copying take the same steps at any depth; a recursive function over the value, including the generated `===`, `hash_code` and `to_string`, adds a frame per level and stops at `--max-frames`.
+- **Tasks.** A recursive enum is transferable when its other payloads are. Its boxes are the fifth kind of object that tasks share ([Concurrency 8.1](Concurrency.md#81-monitors)), as `#Immutable` instances are, because nothing writes them after the value is built; a parallel item copies them.
+- **Still rejected.** An array in a boxed payload, a global one included ([E0451](../diagnostics/E0451.md)), more than 64 value words with a box counting as one ([E0449](../diagnostics/E0449.md)), type arguments that grow at each instantiation ([E0808](../diagnostics/E0808.md), now with a size bound that stops them at once), and `derive json` of a recursive enum ([E0590](../diagnostics/E0590.md)). [E0448](../diagnostics/E0448.md) is no longer reported.
+- **Formats.** No NeuraIR, NVR or trace format changes: boxes are ordinary object layouts and the existing allocation and field operations.
+
 ## Standard library completion and its exceptions
 
 Neura 0.3.1 completes the first networking slice in `Std.Net.Core`, `Dns`, `Socket` and `Tls`. The release notes list the deferred cryptography providers below.
