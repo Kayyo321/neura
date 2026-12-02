@@ -99,7 +99,7 @@ NEURA_TEST(tier, programs_match_the_reference_tier) {
     std::uint64_t lifted = 0;
     std::uint64_t hinted = 0;
     for (const auto* name : {"computation", "collections", "integers", "floats", "objects", "interfaces",
-                             "control-and-updates", "closures", "generics"}) {
+                             "control-and-updates", "closures", "generics", "recursive-enums"}) {
         const auto image = build_program({program_path(environment, name)});
         const auto statistics = compare_tiers(image, name);
         lifted += statistics.steps.lifted;
@@ -117,7 +117,7 @@ NEURA_TEST(tier, programs_match_the_reference_tier) {
 
 NEURA_TEST(tier, traps_and_limits_match_the_reference_tier) {
     for (const auto* name : {"overflow", "index-out-of-bounds", "deep-recursion", "endless-loop", "message-trap",
-                             "nil-receiver", "use-after-destroy", "uninitialized-field"}) {
+                             "nil-receiver", "use-after-destroy", "uninitialized-field", "recursive-enum-depth"}) {
         const auto path = backend_dir(environment) / "traps" / (std::string(name) + ".nra");
         const auto image = build_program({path});
         for (const std::uint64_t steps : {1ULL, 7ULL, 100ULL, 1'000ULL, 20'000'000ULL}) {

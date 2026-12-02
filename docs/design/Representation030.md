@@ -32,7 +32,7 @@ Inline layouts, frame and static regions, and the NVR revision belong to the sto
 | Rule | Status |
 | --- | --- |
 | After specialization, the compiler builds the containment graph of value types. A tuple contains each of its element types. A payload enum contains each payload type of each variant. A class, list, array, string, function value or type parameter contains nothing: it is a reference, or its storage is separate. | frozen |
-| A cycle in the graph is an error, `E0448`, at the declaration that closes it. The message lists the path, for example `Tree -> Tree.Branch.left: Tree`, and suggests an explicit owner class for the link. | frozen |
+| A cycle in the graph is an error, `E0448`, at the declaration that closes it. The message lists the path, for example `Tree -> Tree.Branch.left: Tree`, and suggests an explicit owner class for the link. | frozen in 0.3.0; amended in 0.3.1: each payload that closes a cycle is boxed instead, and `E0448` is no longer reported ([Types](../lang/Types.md#recursive-enums)) |
 | The cycle error is enforced in the same change that gives tuples and payload enums inline layouts, not earlier. Until then the analysis runs in tests only, because today's heap layout executes a recursive enum correctly. | frozen |
 | An inline layout holds at most 64 value words. A larger shape is an error that names the shape and its size; it is never moved to the heap silently. | frozen |
 | The analysis runs on the specialized program, so `Optional<Tree>` and a generic enum instantiated with itself are checked per instance. | frozen |

@@ -6,6 +6,15 @@ The release aims to verify this memory-safety property end to end.
 
 ### "Every valid, safe Neura program must be unable to access memory outside a live, authorized allocation, regardless of its inputs or execution schedule."
 
+The words of the property mean the following for 0.3.1.
+
+- **Safe.** A run is safe when native code cannot run in it. That holds when either of these is true:
+  - the image has no `NATV` or `CALB` section and imports no `neura.ffi.*` service, which is the case for every program that uses neither `Std.DynamicForeign` nor a C import; or
+  - the run has the native capability denied (`--deny-native` or `--deny-all`). The native group is granted by default, so a run that must be safe and does not know its image should deny it. With the capability denied, every `neura.ffi.*` request is answered as denied and the library traps, so native code never runs.
+
+  JIT machine code, which Tier 2 and Tier 3 generate from the image, is not native code in this sense. It is inside the trusted base, and `--deny-native` leaves it on. C imports and `Std.DynamicForeign` are outside the property. [Foreign interop](ForeignInterop.md)
+- **Live, authorized allocation.** At the image level, an access is authorized when its handle names a live entry of the running heap whose kind and type are compatible with the access, reached through the checked lookup. The runtime enforces that for every image, including one built by hand. The stronger claim, that a program built by the compiler reaches only what its references allow, is **argued and not verified**.
+
 The release also adds language features and one new standard library module, `Std.Core.Pointer`.
 
 ## Typed numeric literals
@@ -141,6 +150,16 @@ Whatever is an error with `#` is the same error with `.`: a dot tag before a sta
 ## Laws
 
 0.3.1 ships Phase 1 of [laws and mathematical proofs](../design/Laws031.md): module-level `law (...)` declarations with `| proof:` and `let.proof`, checked at compile time and erased before optimization and circuit conversion. Phases 2 to 4 of that design stay on the roadmap. The design page records the grammar, the proof rules, the NeuraIR revision, the diagnostics, and what 0.3.1 must demonstrate.
+
+## Recursive enums
+
+A payload enum may hold itself, directly or through tuples and other enums, with no link class: `let Tree = enum (Leaf(int), Node(Tree, Tree));` builds, runs and compares as a value ([Types](Types.md#recursive-enums)). Each payload whose type holds its own enum is boxed: the enum keeps one word for it, which refers to a heap object holding the payload's words. The compiler writes a box only while it builds the value, so copies share boxes without any observable aliasing, and `===`, `hash_code` and `to_string` give the results of the same value stored inline.
+
+- **Which payloads.** Exactly those whose type holds the payload's own enum by value, decided on the specialized program from the containment graph, independently of declaration and link order. A program without such an enum gets the same image as before.
+- **Cost.** Building a variant allocates one box for each boxed payload, which `--max-heap-cells` and `--stats` count in every tier as any allocation. Building, matching and copying take the same steps at any depth; a recursive function over the value, including the generated `===`, `hash_code` and `to_string`, adds a frame per level and stops at `--max-frames`.
+- **Tasks.** A recursive enum is transferable when its other payloads are. Its boxes are the fifth kind of object that tasks share ([Concurrency 8.1](Concurrency.md#81-monitors)), as `#Immutable` instances are, because nothing writes them after the value is built; a parallel item copies them.
+- **Still rejected.** An array in a boxed payload, a global one included ([E0451](../diagnostics/E0451.md)), more than 64 value words with a box counting as one ([E0449](../diagnostics/E0449.md)), type arguments that grow at each instantiation ([E0808](../diagnostics/E0808.md), now with a size bound that stops them at once), and `derive json` of a recursive enum ([E0590](../diagnostics/E0590.md)). [E0448](../diagnostics/E0448.md) is no longer reported.
+- **Formats.** No NeuraIR, NVR or trace format changes: boxes are ordinary object layouts and the existing allocation and field operations.
 
 ## Standard library completion and its exceptions
 

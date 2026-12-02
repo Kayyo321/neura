@@ -6,7 +6,7 @@
 //   neura_image_fuzz replay <file-or-directory>...
 //       Runs every .nvr once in this process, twice per tier, and fails on an
 //       internal error or a difference. The CTest entry image-fuzz-corpus.
-//   neura_image_fuzz clamps [--seed N] [--iterations N] <file-or-directory>...
+//   neura_image_fuzz clamps [--seed N] [--iterations N] [--keep DIR] <file-or-directory>...
 //       Mutates the seeds with the append-run focus, in this process, and
 //       checks that each loaded mutant ends the same at tier 1 with managed
 //       list runs batched and taken element by element (a block observer),
@@ -14,7 +14,7 @@
 //       Fails on a difference or when no mutant batched a run. The CTest entry
 //       image-fuzz-append-runs.
 //   neura_image_fuzz run --seeds <directory> --out <directory> [--seed N]
-//                        [--iterations N] [--hours H] [--focus NAME]
+//                        [--iterations N] [--hours H] [--focus NAME] [--native]
 //       Mutates the seeds, each input in a child process with a time limit.
 //       Findings go to <out>/findings with the child's log. A summary of the
 //       executions and findings is printed at the end; no timing of the
@@ -102,6 +102,10 @@ struct Outcome {
     }
 };
 
+// --native: tier 3 as machine code (Linux x86-64 only) and the region JIT on,
+// instead of tier 3's IR interpreter with the JIT off.
+bool native_code = false;
+
 nvm::RunLimits small_limits() {
     nvm::RunLimits limits;
     limits.max_steps = 4000;
@@ -112,7 +116,7 @@ nvm::RunLimits small_limits() {
     limits.max_tasks = 32;
     limits.max_queued_messages = 64;
     limits.max_pending_requests = 16;
-    limits.jit = jit::Mode::Off;
+    limits.jit = native_code ? jit::Mode::On : jit::Mode::Off;
     return limits;
 }
 
@@ -122,7 +126,7 @@ nvm::TierOptions eager_tiers() {
     options.search_after = 1;
     options.region_after = 1;
     options.programs = nvm::TierOptions::Programs::On;
-    options.tier3 = nvm::TierOptions::Tier3::Interp;
+    options.tier3 = native_code ? nvm::TierOptions::Tier3::Native : nvm::TierOptions::Tier3::Interp;
     options.native_after = 1;
     return options;
 }
@@ -839,7 +843,7 @@ bool keeps_list_run_loops(const nvr::Image& mutant, const nvr::Image& seed) {
     return true;
 }
 
-int clamps(const std::vector<std::string>& places, std::uint64_t seed, std::uint64_t iterations) {
+int clamps(const std::vector<std::string>& places, std::uint64_t seed, std::uint64_t iterations, const fs::path& keep) {
     std::vector<Bytes> seeds;
     for (const auto& path : images_in(places)) seeds.push_back(read_file(path));
     if (seeds.empty()) {
@@ -883,13 +887,21 @@ int clamps(const std::vector<std::string>& places, std::uint64_t seed, std::uint
         const auto label = i < seeds.size() ? "seed " + std::to_string(i) : "mutant " + std::to_string(i - seeds.size());
         bool batched_here = false;
         bool reported = false;
+        bool kept = false;
         const auto compare = [&](const nvm::RunLimits& limits, const std::string& where) {
             const auto batched = run_list_runs(image, limits, false);
             const auto single = run_list_runs(image, limits, true);
             ++compared;
             if (batched.batched != 0) batched_here = true;
             const bool internal = batched.outcome.kind == Outcome::Kind::Internal || single.outcome.kind == Outcome::Kind::Internal;
-            if (!batched.same_as(single) && !same_runs) ++changed_differences;
+            if (!batched.same_as(single) && !same_runs) {
+                ++changed_differences;
+                if (!keep.empty() && !kept) {
+                    fs::create_directories(keep);
+                    write_file(keep / ("changed-" + std::to_string(seed) + "-" + std::to_string(i) + ".nvr"), input);
+                    kept = true;
+                }
+            }
             if (single.batched != 0 || internal || (same_runs && !batched.same_as(single))) {
                 ++differences;
                 std::cout << label << " (seed " << seed << ")" << where << ": batched " << batched.describe()
@@ -1044,8 +1056,8 @@ int campaign(const fs::path& seeds_dir, const fs::path& out, std::uint64_t seed,
 int usage() {
     std::cerr << "usage: neura_image_fuzz replay <file-or-directory>...\n"
                  "       neura_image_fuzz run --seeds DIR --out DIR [--seed N] [--iterations N] [--hours H]"
-                 " [--focus none|append-run|results|kernels|hooks]\n"
-                 "       neura_image_fuzz clamps [--seed N] [--iterations N] <file-or-directory>...\n";
+                 " [--focus none|append-run|results|kernels|hooks] [--native]\n"
+                 "       neura_image_fuzz clamps [--seed N] [--iterations N] [--keep DIR] <file-or-directory>...\n";
     return 2;
 }
 
@@ -1064,16 +1076,19 @@ int main(int argc, char** argv) {
         std::uint64_t seed = 1;
         std::uint64_t iterations = 200;
         std::vector<std::string> places;
+        fs::path keep;
         for (int i = 2; i < argc; ++i) {
             const std::string option = argv[i];
             if ((option == "--seed" || option == "--iterations") && i + 1 < argc) {
                 (option == "--seed" ? seed : iterations) = std::stoull(argv[++i]);
+            } else if (option == "--keep" && i + 1 < argc) {
+                keep = argv[++i];
             } else {
                 places.push_back(option);
             }
         }
         if (places.empty()) return usage();
-        return clamps(places, seed, iterations);
+        return clamps(places, seed, iterations, keep);
     }
     if (command != "run") return usage();
 #ifdef _WIN32
@@ -1086,8 +1101,19 @@ int main(int argc, char** argv) {
     std::uint64_t iterations = UINT64_MAX;
     double hours = 1e4;
     Focus focus = Focus::None;
-    for (int i = 2; i + 1 < argc; i += 2) {
+    for (int i = 2; i < argc; i += 2) {
         const std::string option = argv[i];
+        if (option == "--native") {
+#if defined(__linux__) && defined(__x86_64__)
+            native_code = true;
+            --i;
+            continue;
+#else
+            std::cerr << "neura_image_fuzz: --native needs Linux x86-64, where tier 3 has a code generator\n";
+            return 2;
+#endif
+        }
+        if (i + 1 >= argc) return usage();
         const std::string value = argv[i + 1];
         if (option == "--seeds") seeds = value;
         else if (option == "--out") out = value;
