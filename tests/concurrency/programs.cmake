@@ -783,6 +783,27 @@ foreach(tier IN LISTS timer_tiers)
     endif()
 endforeach()
 
+# Misuses the compiler allows and the runtime traps (Concurrency.md section
+# 6.1): a Pending reaching another task through a join result or a Guarded
+# state (132), and a wait after abandon (134); the same in every tier.
+must("started-misuse" build "${SOURCE_DIR}/tests/concurrency/started-misuse.nra" -o started-misuse.nvr)
+set(misuse_join_status 132)
+set(misuse_join_message "invalid task operation: not a started host request")
+set(misuse_guarded_status 132)
+set(misuse_guarded_message "invalid task operation: a started host request belongs to the task that started it")
+set(misuse_abandon_status 134)
+set(misuse_abandon_message "invalid state: the started request was abandoned")
+foreach(tier IN LISTS timer_tiers)
+    string(REPLACE "|" ";" tier_options "${tier}")
+    foreach(mode IN ITEMS join guarded abandon)
+        neura(misuse run --allow-clock --virtual-time ${tier_options} started-misuse.nvr -- ${mode})
+        if(NOT misuse_status STREQUAL "${misuse_${mode}_status}" OR NOT misuse_stdout STREQUAL "" OR
+           NOT misuse_stderr MATCHES "${misuse_${mode}_message}")
+            message(FATAL_ERROR "started-misuse ${mode} ${tier}: status ${misuse_status}\n${misuse_stdout}\n${misuse_stderr}")
+        endif()
+    endforeach()
+endforeach()
+
 # Native code beside a start, a select arm and a wait: the same output, steps
 # and trace in every tier, and under --jit=on the loop's region runs as
 # machine code (--tier-stats).
