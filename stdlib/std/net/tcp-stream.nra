@@ -170,18 +170,22 @@ export let TcpStream = module (
         export let read_failed = func(code: uint32) -> Result<uint8[list]> => code == 1 ? read_closed()
             : Result<uint8[list]>.Err(host_error.io(code, "stream read failed", handle.address));
 
-        /// @brief The result of a started write of `data` whose first host write took `count` bytes: the rest is
-        /// written as `write` does; for `Std.Net.TcpPending`.
+        /// @brief A started write that stopped after `count` bytes because it was cancelled, as `write` reports
+        /// it; for `Std.Net.TcpPending`.
         .Hidden
-        export let write_answered = func(count: int, data: uint8[list]) -> Result<Unit> {
-            if (count <= 0) {
-                return Result<Unit>.Err(bytes.no_progress("stream write failed", handle.address));
-            }
-            if (count >= data.length) {
-                return bytes.ok();
-            }
-            return write(bytes.copy_range(data, count, data.length));
-        };
+        export let write_cancelled_after = func(count: int) -> Result<Unit> => Result<Unit>.Err(host_error.io(15,
+            "stream write cancelled after " .. count.to_string() .. " bytes", handle.address));
+
+        /// @brief A host write that took no bytes, as `write` reports it; for `Std.Net.TcpPending`.
+        .Hidden
+        export let write_no_progress = func -> Result<Unit> =>
+            Result<Unit>.Err(bytes.no_progress("stream write failed", handle.address));
+
+        /// @brief A host write that reported more bytes than it was given: an error, never trusted.
+        .Hidden
+        export let write_overcount = func(count: int, given: int) -> Result<Unit> =>
+            Result<Unit>.Err(errors.Error.Io { kind: errors.IoErrorKind.Other, message: "stream write reported "
+                .. count.to_string() .. " bytes written of " .. given.to_string(), path: handle.address });
 
         /// @brief The error of a failed started write, as `write` returns it; for `Std.Net.TcpPending`.
         .Hidden

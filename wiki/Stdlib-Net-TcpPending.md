@@ -19,11 +19,11 @@ These declarations are extracted from the module source. Notes reproduce adjacen
 <!-- BEGIN SOURCE API -->
 The following public declarations are taken from the module source; each links to its definition. Notes reproduce adjacent source comments where present. Inherited members are documented on their declaring types. Consult the contracts and source for behavior, preconditions, and failures that are not stated here.
 
-- **TcpPending** · [`export let start_read = func(stream: TcpStream, max: int) -> pending.Pending<Result<uint8[list]>>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/tcp-pending.nra#L25)
+- **TcpPending** · [`export let start_read = func(stream: TcpStream, max: int) -> pending.Pending<Result<uint8[list]>>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/tcp-pending.nra#L26)
   Starts `stream.read(max)`. A maximum below 1 traps. Tagged `#NoDiscard`.
-- **TcpPending** · [`export let start_write = func(stream: TcpStream, data: uint8[list]) -> pending.Pending<Result<Unit>>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/tcp-pending.nra#L42)
+- **TcpPending** · [`export let start_write = func(stream: TcpStream, data: uint8[list]) -> pending.Pending<Result<Unit>>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/tcp-pending.nra#L43)
   Starts `stream.write(data)`. Tagged `#NoDiscard`.
-- **TcpPending** · [`export let start_accept = func(listener: TcpListener) -> pending.Pending<Result<TcpStream>>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/tcp-pending.nra#L61)
+- **TcpPending** · [`export let start_accept = func(listener: TcpListener) -> pending.Pending<Result<TcpStream>>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/tcp-pending.nra#L111)
   Starts `listener.accept()`. Tagged `#NoDiscard`.
 <!-- END SOURCE API -->
 

@@ -11,9 +11,10 @@ let.promote _ = import:Std.Core.Unit;
 /// and returns a `Std.Concurrent.Pending` of what the blocking form returns, so a task goes on, or waits in a
 /// `select` beside channels and timers, while the host works.
 ///
-/// A started read uses the stream's read timeout. A started write issues one host write; if the host takes only
-/// part of the bytes, `wait()` writes the rest as `TcpStream.write` does, waiting. On a closed stream or listener
-/// the operation is not started and `wait()` returns `Closed`; closing it while an operation is pending settles
+/// A started read uses the stream's read timeout. A started write goes out in as many host writes as the socket
+/// takes, each a started request under the same `Pending`, so `cancel` and `abandon` reach it to its end: after
+/// `cancel`, `wait()` returns `Cancelled` with how many bytes were sent. On a closed stream or listener the
+/// operation is not started and `wait()` returns `Closed`; closing it while an operation is pending settles
 /// that operation with `Closed` at the next scheduling point, and on POSIX hosts releases the socket at the close,
 /// so a later connect to a closed listener's port is refused. A program that imports this module is a task
 /// image; one that imports only `TcpStream` or `TcpListener` is not.
@@ -48,13 +49,62 @@ export let TcpPending = module (
             return pending.of<Result<Unit>>(started.Seal.Library, 0, new func() -> Result<Unit> => bytes.ok());
         }
         last request = calls.start_write(socket, data);
-        return pending.of<Result<Unit>>(started.Seal.Library, request.handle(), new func() -> Result<Unit> {
-            return match (request.wait()) {
-                started.HostOutcome.Ok(count) => stream.write_answered(count, data),
-                started.HostOutcome.Error(code) => stream.write_failed(code),
-            };
-        });
+        last progress = new WriteProgress(stream, socket, data);
+        last result = pending.of<Result<Unit>>(started.Seal.Library, request.handle(),
+            new func() -> Result<Unit> => progress.finish(request));
+        progress.owner.append(result);
+        return result;
     };
+
+    /// @brief A started write that continues: a host write may take only part of the bytes, and the rest goes
+    /// out as further started requests under the same `Pending`, which `cancel` and `abandon` then reach. After
+    /// `cancel`, no further request is started, and `wait` reports how many bytes went out.
+    .[Final, NotThreadSafe]
+    let WriteProgress = class (
+        last stream: TcpStream;
+        last socket: int64;
+        last data: uint8[list];
+        /// @brief The Pending this write answers, once it exists.
+        export let owner: pending.Pending<Result<Unit>>[list];
+
+        export let init = func(target: TcpStream, id: int64, bytes_to_write: uint8[list]) {
+            stream = target;
+            socket = id;
+            data = bytes_to_write;
+            owner = new;
+        };
+
+        /// @brief Waits for each host write in turn until every byte went out, an error, or a cancel.
+        export let finish = func(first: started.Started<int>) -> Result<Unit> {
+            let current = first;
+            let written = 0;
+            while (true) {
+                match (current.wait()) {
+                    started.HostOutcome.Error(code) => {
+                        return written > 0 && code == 15 ? stream.write_cancelled_after(written)
+                            : stream.write_failed(code);
+                    },
+                    started.HostOutcome.Ok(count) => {
+                        if (count <= 0) {
+                            return stream.write_no_progress();
+                        }
+                        if (count > data.length - written) {
+                            return stream.write_overcount(count, data.length - written);
+                        }
+                        written = written + count;
+                        if (written == data.length) {
+                            return bytes.ok();
+                        }
+                        if (owner[0].cancel_requested()) {
+                            return stream.write_cancelled_after(written);
+                        }
+                        current = calls.start_write(socket, bytes.copy_range(data, written, data.length));
+                        owner[0].follow_with(current.handle());
+                    },
+                }
+            }
+        };
+    );
 
     /// @brief Starts `listener.accept()`.
     .NoDiscard
