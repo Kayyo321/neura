@@ -5,6 +5,7 @@
 #include "ir-optimization/concurrency_support.hpp"
 #include "lexer/lexer.hpp"
 #include "neura-ir/attributes.hpp"
+#include "neura-ir/host_binding.hpp"
 #include "neura-ir/linker.hpp"
 #include "neura-ir/nir_format.hpp"
 #include "neura-ir/reference_storage.hpp"
@@ -15,6 +16,7 @@
 #include "platform/text.hpp"
 
 #include "backend/converter.hpp"
+#include "cli/source_loader.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -1511,6 +1513,120 @@ NEURA_TEST(nir, class_hooks_are_written_with_their_minor_version) {
     const auto unhooked = lower_files({backend_dir(environment) / "nir-versions" / "attributes.nra"});
     const auto plain = write_nir(unhooked);
     check_equal(static_cast<int>(plain[6]), expected_minor(unhooked, 10), "a program without hooks keeps its version");
+}
+
+// Gap 11 and the check of an artifact's library files (docs/lang/Tooling.md,
+// E0707). Lowering attaches static.implements to a primitive's companion
+// function only when a program asks whether the primitive conforms to a
+// contract, so an artifact can carry what the library file read from source
+// does not. The linker accepts that, and only that: a static.implements the
+// library file could itself state (the same name and arity in the companion
+// module, for a primitive whose type the signature takes), never one that
+// makes another function implement the requirement or the function implement
+// it for another primitive.
+NEURA_TEST(nir, an_artifact_may_add_only_conformance_facts_the_library_could_state) {
+    const auto directory = fs::temp_directory_path() / "neura-nir-derived-conformance";
+    fs::create_directories(directory);
+    const auto source = directory / "sum.nra";
+    std::ofstream(source) << R"(let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let.promote _ = import:Std.Core.Arithmetic;
+
+let sum = func<T: Additive<T>>(items: T[]) -> T {
+    let total = T.zero();
+    for (let i = 0; i < items.length; i++) {
+        total = T.add(total, items[i]);
+    }
+    return total;
+};
+
+export let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let items: int8[] = [100, 20, 7];
+        console.print_line(sum(items).to_string());
+        return program.ExitCode.Ok;
+    };
+);
+)";
+    const auto library = environment.source_dir / "stdlib";
+    const auto canonical = fs::canonical(source);
+    const auto lowered = [&] {
+        return lower_sources({canonical}, {canonical.parent_path()}, library);
+    };
+    const auto build_error = [&](const IrProgram& program) -> std::string {
+        try {
+            check_artifact_library(canonical.string() + ".nir", write_nir(program), library);
+        } catch (const Diagnostic& error) {
+            return std::string(error.code()) + ": " + error.what();
+        }
+        return {};
+    };
+    const auto library_file = [&](const IrProgram& program, SymbolId id) {
+        const auto file = source_file(program, id);
+        return file == no_symbol ? std::string() : program.symbols[file].library_path;
+    };
+    const auto implementing = [&](const IrProgram& program) {
+        for (SymbolId id = 0; id < program.symbols.size(); ++id) {
+            if (program.symbols[id].kind == SymbolKind::Function &&
+                library_file(program, id) == "std/core/int8.nra" &&
+                find_attribute(program.symbols[id], AttributeId::StaticImplements))
+                return id;
+        }
+        return no_symbol;
+    };
+
+    const auto honest = lowered();
+    check_equal(build_error(honest), std::string(), "the honest artifact is accepted");
+    const auto victim = implementing(honest);
+    check(victim != no_symbol, "the program makes Int8 implement a contract");
+    if (victim == no_symbol) return;
+
+    const auto rejected = [&](const IrProgram& program, std::string_view label) {
+        const auto message = build_error(program);
+        check(message.starts_with("E0707"), std::string(label) + ": expected E0707, got '" + message + "'");
+    };
+
+    // The fact on another function of the module, which has another name.
+    auto moved = honest;
+    SymbolId other = no_symbol;
+    for (SymbolId id = 0; id < moved.symbols.size(); ++id) {
+        const auto& symbol = moved.symbols[id];
+        if (id != victim && symbol.kind == SymbolKind::Function && symbol.has_body && symbol.exported &&
+            symbol.name != moved.symbols[victim].name && symbol.owner == moved.symbols[victim].owner &&
+            symbol.attributes.size() == moved.symbols[victim].attributes.size() - 1 &&
+            symbol.parameters.size() == moved.symbols[victim].parameters.size() &&
+            library_file(moved, id) == "std/core/int8.nra") {
+            other = id;
+            break;
+        }
+    }
+    check(other != no_symbol, "another exported function of Int8 with the same arity and without the fact exists");
+    if (other != no_symbol) {
+        moved.symbols[other].attributes.push_back(*find_attribute(moved.symbols[victim], AttributeId::StaticImplements));
+        rejected(moved, "the fact on a function of another name");
+    }
+
+    // The fact for another primitive: the signature takes int8, not int16.
+    auto other_primitive = honest;
+    for (auto& attribute : other_primitive.symbols[victim].attributes) {
+        if (attribute.id != AttributeId::StaticImplements) continue;
+        auto& type = attribute.value.items[1].type;
+        type.name = "int16";
+        type.arguments.clear();
+    }
+    rejected(other_primitive, "the fact for another primitive");
+
+    // A fact whose requirement is not a requirement: the function itself.
+    auto not_a_requirement = honest;
+    for (auto& attribute : not_a_requirement.symbols[victim].attributes) {
+        if (attribute.id == AttributeId::StaticImplements) attribute.value.items[0].symbol = victim;
+    }
+    {
+        // The verifier refuses this one before the comparison does.
+        const auto message = build_error(not_a_requirement);
+        check(message.starts_with("E0706"), "the fact naming a function that is no requirement: got '" + message + "'");
+    }
+    fs::remove_all(directory);
 }
 
 } // namespace neura::testing

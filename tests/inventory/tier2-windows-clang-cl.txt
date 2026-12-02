@@ -184,6 +184,7 @@ neura-libclang-missing
 nil-conditions
 nir-link
 nir-library-identity
+nir-core-roundtrip
 nvm-wait-source
 parameters-equivalence
 parser-css-stylesheets
