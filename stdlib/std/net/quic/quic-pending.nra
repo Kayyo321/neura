@@ -16,8 +16,8 @@ let.promote _ = import:Std.Core.Unit;
 ///
 /// The rules of the blocking forms hold: one pending read and one pending write per stream, one accept per
 /// endpoint and one stream accept per connection, a second one in a direction failing at once with `quic.busy`.
-/// A started operation holds its direction until its answer is delivered, not until the program waits for it,
-/// and a cancelled or abandoned one frees it when the provider has settled it. Without an explicit timeout an
+/// A started operation holds its direction until the provider answers it, not until the program waits for it;
+/// a cancel reaches the provider at the next scheduling point, which settles it at once. Without a timeout an
 /// operation uses its handle's default, as the blocking form does. A program that imports this module is a task
 /// image (it links the scheduler operations of `Pending`); importing the handle modules alone is not.
 /// @see [Std.Net.Quic.QuicPending](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Quic-QuicPending)
