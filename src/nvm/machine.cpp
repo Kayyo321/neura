@@ -1338,13 +1338,17 @@ private:
         scheduler_->peak_requests = std::max(scheduler_->peak_requests, pending_request_count());
         if (!record.waited) return;
         record.waited = false;
-        auto& task = scheduler_->tasks.at(record.task);
+        const auto owner = record.task;
+        auto& task = scheduler_->tasks.at(owner);
         if (record.arm == nvr::absent) {
             task.started_wait = false;
-            write_result(task.frames.back(), task.join_slot, request_outcome(record));
-            make_runnable(record.task, task);
+            const auto outcome = request_outcome(record);
+            write_result(task.frames.back(), task.join_slot, outcome);
+            // The outcome of an error carries the whole answer: the record goes.
+            if (!record.completion.success) drop_started(found);
+            make_runnable(owner, task);
         } else {
-            commit_select(record.task, task, record.arm, nvr::SchedulerOutcome::Done);
+            commit_select(owner, task, record.arm, nvr::SchedulerOutcome::Done);
         }
     }
 
@@ -3561,6 +3565,7 @@ private:
         case Op::RequestWait:
         case Op::RequestTake:
         case Op::RequestCancel:
+        case Op::RequestDrop:
             // commit_exit and request_exit take these.
             throw std::logic_error("scheduler_exit() called for a request operation");
         }
@@ -3570,7 +3575,10 @@ private:
     // task. Handle 0 names no request.
     std::map<std::uint64_t, Started>::iterator owned_request(std::uint64_t handle) {
         const auto found = handle == 0 ? scheduler_->started.end() : scheduler_->started.find(handle - 1);
-        if (found == scheduler_->started.end()) fault(TrapKind::InvalidTaskOperation, "not a started host request");
+        // A dropped request whose answer is still to come is no longer the program's.
+        if (found == scheduler_->started.end() || found->second.orphaned) {
+            fault(TrapKind::InvalidTaskOperation, "not a started host request");
+        }
         if (found->second.task != scheduler_->current) {
             fault(TrapKind::InvalidTaskOperation, "a started host request belongs to the task that started it");
         }
@@ -3594,6 +3602,9 @@ private:
             auto& record = found->second;
             if (record.delivered) {
                 write_result(frame, exit.result_slot, request_outcome(record));
+                // An error's outcome carries the whole answer: the record goes,
+                // and the handle names no request any more.
+                if (!record.completion.success) drop_started(found);
                 break;
             }
             // Not cancellable itself: the cancellation of the task's context
@@ -3644,6 +3655,24 @@ private:
                 record.cancel_sent = true;
                 scheduler_->cancellations.push_back(found->first);
             }
+            break;
+        }
+        case Op::RequestDrop: {
+            // The task gives the request up. A delivered answer goes now; a
+            // pending request is cancelled if its service can be, and its
+            // answer is dropped when it arrives, as at the end of a task.
+            if (handle == 0) break;
+            const auto found = owned_request(handle);
+            auto& record = found->second;
+            if (record.delivered) {
+                drop_started(found);
+                break;
+            }
+            if (record.cancellable && !record.cancel_sent) {
+                record.cancel_sent = true;
+                scheduler_->cancellations.push_back(found->first);
+            }
+            record.orphaned = true;
             break;
         }
         default:

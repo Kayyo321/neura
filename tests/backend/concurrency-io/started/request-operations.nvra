@@ -3,7 +3,8 @@
 ; request select arm once, in an order that runs to completion when the
 ; console does not overlap. The start writes "x"; its answer is kept, the wait
 ; reports success (0), the arm is ready, the cancel finds it delivered and does
-; nothing, and the take of its void success releases it.
+; nothing, and the take of its void success releases it. The drop is of slot 3,
+; the select's result: arm 0, Done, so handle 0, which names no request.
 nvr 1.14 profile 1
 entry 0
 
@@ -36,4 +37,6 @@ function 0 parameters 1 result 2 frame [ 1 5 5 5 ]
   block 4 graph 0 selector 0 inputs [ ]
     exit scheduler request-take target 4 arguments [ slot:5:1 ] result - resume 5 assign [ ]
   block 5 graph 0 selector 0 inputs [ ]
+    exit scheduler request-drop target 0 arguments [ slot:5:3 ] result - resume 6 assign [ ]
+  block 6 graph 0 selector 0 inputs [ ]
     exit return arguments [ constant:2:0 ] assign [ ]

@@ -1741,9 +1741,10 @@ StartedRun started_scenario(const Environment& environment, const std::string& n
     check_equal(nvm::write_trace(parsed), reference->text, name + ": the trace reads back to the same bytes");
     nvm::StringSink output;
     nvm::StringSink error;
-    // The heap limit is not in a trace's settings: the replay is given the run's.
+    // The heap and step limits are not in a trace's settings: the replay is given the run's.
     nvm::RunLimits replay_limits;
     replay_limits.max_heap_cells = limits.max_heap_cells;
+    replay_limits.max_steps = limits.max_steps;
     const auto replayed = nvm::replay(image, parsed, std::vector<std::string>{}, replay_limits, [&](const nvm::TraceEntry& entry) {
         nvm::replay_console_output(entry.import, entry.version, entry.arguments, entry.completion, output, error);
     });
@@ -1839,7 +1840,8 @@ NEURA_TEST(concurrency, a_started_request_keeps_its_answer_until_its_task_takes_
     }
     {
         const auto run = started_scenario(environment, "failed-take");
-        check_trap(run, nvm::TrapKind::InvalidTaskOperation, "started host request taken after it failed", "failed-take");
+        // The wait that reported the error released the record (RULINGS-30, decision 1).
+        check_trap(run, nvm::TrapKind::InvalidTaskOperation, "not a started host request", "failed-take");
     }
 }
 
@@ -2048,6 +2050,77 @@ NEURA_TEST(concurrency, request_operations_assemble_losslessly_and_need_nvr_1_14
     without.functions.at(0).blocks.at(2).exits.at(0).resume = 3;
     check_equal(nvr::load(nvr::encode(without)).minor_version, std::uint16_t{5},
                 "without request operations or arms the version stays");
+}
+
+// S2b (RULINGS-30): what releases a started record, the answers that cannot
+// be observed, duplicate request arms, collection while a task is parked on
+// a request, and a cancel that meets an answer not yet delivered.
+NEURA_TEST(concurrency, a_failed_wait_or_a_drop_releases_a_started_request_and_kills_its_handle) {
+    const auto error = [](std::uint64_t code) { return std::to_string(1 | (code << 32)) + "\n"; };
+    {
+        const auto run = started_scenario(environment, "release-failed-wait");
+        check_equal(run.output, error(nvm::host_error::cancelled), "release-failed-wait: the error is reported once");
+        check_trap(run, nvm::TrapKind::InvalidTaskOperation, "not a started host request", "release-failed-wait");
+        check(run.trace.trap.block == 5, "release-failed-wait: the second wait traps");
+    }
+    {
+        nvm::RunLimits limits;
+        limits.task_quantum = 1;
+        const auto run = started_scenario(environment, "release-delivered-error", limits);
+        check_equal(run.output, error(nvm::host_error::connection_refused),
+                    "release-delivered-error: the delivered error is reported");
+        check_trap(run, nvm::TrapKind::InvalidTaskOperation, "not a started host request", "release-delivered-error");
+        check(run.trace.trap.block == 5, "release-delivered-error: the take after the wait traps");
+    }
+    {
+        nvm::RunLimits limits;
+        limits.task_quantum = 1;
+        const auto run = started_scenario(environment, "drop-pending", limits);
+        check_trap(run, nvm::TrapKind::InvalidTaskOperation, "not a started host request", "drop-pending");
+        check(run.state.cancelled == std::vector<std::int64_t>{5}, "drop-pending: the dropped read was cancelled");
+        check_equal(occurrences(run.text, " cancelled\n"), std::size_t{1},
+                    "drop-pending: its cancelled answer was delivered (and dropped): " + run.text);
+    }
+    check_trap(started_scenario(environment, "drop-delivered"), nvm::TrapKind::InvalidTaskOperation,
+               "not a started host request", "drop-delivered");
+    // A drop of handle 0 does nothing (the twin's last operation).
+    check_equal(started_scenario(environment, "request-operations").output, std::string("x\n"), "request-operations");
+}
+
+NEURA_TEST(concurrency, loops_of_released_started_requests_run_in_bounded_heap_and_pending_requests) {
+    struct Loop {
+        std::string name;
+        std::uint64_t quantum;
+        bool cancellable;
+    };
+    for (const auto& loop : {Loop{"loop-cancel", 1024, true}, Loop{"loop-fail", 1024, true},
+                             Loop{"loop-drop", 1, true}, Loop{"loop-drop", 1, false}}) {
+        const auto label = loop.name + (loop.cancellable ? "" : ", not cancellable") + ", quantum " +
+                           std::to_string(loop.quantum);
+        std::uint64_t peak = 0;
+        for (const std::uint64_t steps : {45'000ULL, 90'000ULL}) {
+            nvm::RunLimits limits;
+            limits.task_quantum = loop.quantum;
+            limits.max_pending_requests = 2;
+            limits.max_steps = steps;
+            const auto run = started_scenario(environment, loop.name, limits, loop.cancellable);
+            check_trap(run, nvm::TrapKind::StepLimit, "", label + ", " + std::to_string(steps) + " steps");
+            const auto starts = std::ranges::count_if(run.trace.entries,
+                                                      [](const nvm::TraceEntry& entry) { return entry.started; });
+            std::cout << label << ", " << steps << " steps: " << starts << " started requests, peak heap cells "
+                      << run.trace.peak_heap_cells << "\n";
+            check(starts >= 10'000, label + ": at least 10,000 iterations ran");
+            if (peak == 0) peak = run.trace.peak_heap_cells;
+            check_equal(run.trace.peak_heap_cells, peak, label + ": the peak heap cells stay flat");
+        }
+    }
+    // Without a scheduling point at every iteration, dropped requests that
+    // are still in flight count, and the limit is reached.
+    nvm::RunLimits limits;
+    limits.max_pending_requests = 2;
+    limits.max_steps = 45'000;
+    check_trap(started_scenario(environment, "loop-drop", limits, false), nvm::TrapKind::RequestLimit,
+               "starting another host request", "loop-drop, not cancellable, quantum 1024");
 }
 
 } // namespace neura::testing

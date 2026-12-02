@@ -163,12 +163,12 @@ enum class SchedulerOp : std::uint8_t {
     ParallelStart = 24, ParallelFinish = 25,
     // NVR 1.14. A started host request: start it without parking (the
     // target is the import), wait for it, take its success value (the
-    // target is the value's type), or ask to cancel it. The handle is the
-    // request's sequence number plus 1; 0 names no request.
-    RequestStart = 26, RequestWait = 27, RequestTake = 28, RequestCancel = 29
+    // target is the value's type), ask to cancel it, or drop it. The handle
+    // is the request's sequence number plus 1; 0 names no request.
+    RequestStart = 26, RequestWait = 27, RequestTake = 28, RequestCancel = 29, RequestDrop = 30
 };
 
-inline constexpr std::uint8_t scheduler_op_count = 30;
+inline constexpr std::uint8_t scheduler_op_count = 31;
 
 inline constexpr std::array<std::string_view, scheduler_op_count> scheduler_op_names{
     "scope-enter", "scope-exit", "spawn", "join", "is-finished",
@@ -178,11 +178,11 @@ inline constexpr std::array<std::string_view, scheduler_op_count> scheduler_op_n
     "timer-open", "timer-wait", "select",
     "guard-open", "guard-enter", "guard-exit",
     "parallel-start", "parallel-finish",
-    "request-start", "request-wait", "request-take", "request-cancel",
+    "request-start", "request-wait", "request-take", "request-cancel", "request-drop",
 };
 
 inline constexpr bool is_request_operation(SchedulerOp operation) {
-    return operation >= SchedulerOp::RequestStart && operation <= SchedulerOp::RequestCancel;
+    return operation >= SchedulerOp::RequestStart && operation <= SchedulerOp::RequestDrop;
 }
 
 // The uint32 result of an operation that can park or find nothing to do.

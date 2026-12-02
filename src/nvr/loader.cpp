@@ -1229,6 +1229,7 @@ void Validator::scheduler(const Function& function, const Exit& exit, const std:
         result(function, exit.result_slot, exit.target, where + " request-take");
         break;
     case SchedulerOp::RequestCancel:
+    case SchedulerOp::RequestDrop:
         arity(1);
         typed_operand(0, unsigned64, "uint64");
         no_result();
