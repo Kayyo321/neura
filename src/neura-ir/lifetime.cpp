@@ -118,6 +118,24 @@ bool frame_owned(const IrProgram& program, const IrType& type) {
 void check_using_results(const IrProgram& program) {
     for (const auto& body : program.bodies)
         if (uses_lifetime_operations(body.instructions)) check_cleanups(program, body, body.instructions);
+    // A generator keeps its parameters, and the locals in scope at a
+    // `yield`, in fields of its state class (lowering_lifetime.inc). Lowering
+    // rejects frame storage there (E0477) for the types it sees; a generic
+    // generator's state gets its types only now, so each specialized state
+    // field is held to the same rule.
+    for (const auto& field : program.symbols) {
+        if (field.kind != SymbolKind::Field || field.owner >= program.symbols.size()) continue;
+        if (!program.symbols[field.owner].name.starts_with("$generator")) continue;
+        if (!field.name.starts_with("$local") && !field.name.starts_with("$temp")) continue;
+        if (!frame_owned(program, field.type)) continue;
+        const auto colon = field.name.find(':');
+        const auto name = colon == std::string::npos ? std::string("a value") : "'" + field.name.substr(colon + 1) + "'";
+        throw Diagnostic(field.span, name + " would live in a generator's state across a 'yield', but its type '" +
+                                         type_text(program, field.type) + "' holds storage that belongs to the frame")
+            .with_code("E0477")
+            .label("a generic generator with this type argument keeps it across a 'yield'")
+            .help("use a list, which the generator's state can hold, or a type argument without arrays or borrows");
+    }
 }
 
 bool uses_lifetime_operations(const std::vector<IrNode>& nodes) {
