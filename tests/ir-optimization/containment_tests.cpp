@@ -1,9 +1,9 @@
 // The containment analysis of value types (src/neura-ir/containment.hpp,
-// docs/design/Representation030.md "Finite aggregates"). Each case lowers and
-// specializes a program from tests/ir-optimization/containment and checks the
-// cycles it closes: the path, and the code, place and text of E0448. `neura
-// build`, `neura test` and the debugger enforce it before conversion, now that
-// payload enums are stored inline.
+// docs/design/Representation030.md "Finite aggregates") and the payloads that
+// recursive-enum boxing stores on the heap (docs/lang/Types.md, "Recursive
+// enums"). Each case lowers and specializes a program from
+// tests/ir-optimization/containment and checks the cycles it closes, the
+// payloads that break them, and the value layouts with those payloads boxed.
 #include "neura-ir/containment.hpp"
 #include "neura-ir/inline_limit.hpp"
 #include "neura-ir/specialize.hpp"
@@ -49,31 +49,17 @@ NEURA_TEST(structure, containment_accepts_references_and_separate_storage) {
     check(std::ranges::any_of(program.symbols, [](const IrSymbol& item) { return item.name == "Box<Box<int32>>"; }),
           "Box<Box<int32>> is instantiated");
     check(find_containment_cycles(program).empty(), "accepted.nra closes no cycle: " + joined(paths(program)));
-    check_containment(program);
 }
 
-NEURA_TEST(structure, containment_reports_a_direct_cycle) {
+NEURA_TEST(structure, containment_finds_a_direct_cycle) {
     // The first payload that closes the cycle names it; the second is the
-    // same cycle and is not reported again.
+    // same cycle and is not listed again.
     expect_paths(environment, "self.nra", {"Tree -> Tree.Branch.0: Tree"});
     const auto program = specialized(environment, "self.nra");
-    const auto cycles = find_containment_cycles(program);
-    check_equal(cycles.size(), std::size_t{1}, "one cycle");
-    const auto error = containment_diagnostic(program, cycles.front());
-    check_equal(std::string(error.code()), std::string("E0448"), "code");
-    check_equal(error.span.line, std::size_t{2}, "the error is at the variant that closes the cycle");
-    check_equal(std::string(error.what()), std::string("enum 'Tree' contains itself, so its values have no finite size"),
-                "message");
-    bool threw = false;
-    try {
-        check_containment(program);
-    } catch (const Diagnostic& thrown) {
-        threw = std::string(thrown.code()) == "E0448";
-    }
-    check(threw, "check_containment throws E0448");
+    check_equal(find_containment_cycles(program).size(), std::size_t{1}, "one cycle");
 }
 
-NEURA_TEST(structure, containment_reports_a_mutual_cycle_once) {
+NEURA_TEST(structure, containment_finds_a_mutual_cycle_once) {
     expect_paths(environment, "mutual.nra",
                  {"Expression -> Expression.Group.0: Statement -> Statement.Value.1: Expression"});
 }
@@ -149,18 +135,9 @@ NEURA_TEST(structure, a_boxed_payload_is_one_word) {
     {
         const auto program = specialized(environment, "self.nra");
         const auto& tree = enum_type(program, "Tree");
-        // Without boxing, the layout code reports the cycle.
-        ValueLayouts inline_only(program);
-        bool threw = false;
-        try {
-            inline_only.value_words(tree);
-        } catch (const Diagnostic& error) {
-            threw = std::string(error.code()) == "E0448";
-        }
-        check(threw, "an unboxed recursive enum is E0448");
-        // With boxing, each subtree is one word: a tag, the Leaf's int32, and
-        // two box words that hold Tree.
-        ValueLayouts layouts(program, true);
+        // Each subtree is one word: a tag, the Leaf's int32, and two box
+        // words that hold Tree.
+        ValueLayouts layouts(program);
         check_equal(layouts.value_words(tree), std::size_t{4}, "Tree words");
         check_equal(words_of(layouts, tree), std::string(".tag .Leaf.0 .Branch.0 .Branch.1"), "Tree word names");
         const auto& layout = layouts.layout(tree, Span{});
@@ -179,12 +156,12 @@ NEURA_TEST(structure, a_boxed_payload_is_one_word) {
     {
         // A tuple payload that holds the enum is one box, whatever it holds.
         const auto program = specialized(environment, "tuple.nra");
-        ValueLayouts layouts(program, true);
+        ValueLayouts layouts(program);
         check_equal(words_of(layouts, enum_type(program, "Pair")), std::string(".tag .One.0|Two.0 .Two.1"), "Pair words");
     }
     {
         const auto program = specialized(environment, "mutual.nra");
-        ValueLayouts layouts(program, true);
+        ValueLayouts layouts(program);
         check_equal(words_of(layouts, enum_type(program, "Expression")), std::string(".tag .Number.0 .Group.0"),
                     "Expression words");
         check_equal(words_of(layouts, enum_type(program, "Statement")), std::string(".tag .Value.0 .Value.1"),
@@ -192,20 +169,21 @@ NEURA_TEST(structure, a_boxed_payload_is_one_word) {
     }
     {
         const auto program = specialized(environment, "through-generic.nra");
-        ValueLayouts layouts(program, true);
+        ValueLayouts layouts(program);
         check_equal(words_of(layouts, enum_type(program, "Tree")), std::string(".tag .Leaf.0|Branch.0 .Branch.1"),
                     "Tree words");
         check_equal(words_of(layouts, enum_type(program, "Optional<Tree>")), std::string(".tag .Some.0"),
                     "Optional<Tree> words");
     }
     {
-        // Boxing changes nothing for a program without a recursive enum.
+        // A program without a recursive enum has no box word: its layouts
+        // are those of an inline enum.
         const auto program = specialized(environment, "accepted.nra");
-        ValueLayouts plain(program);
-        ValueLayouts boxing(program, true);
+        ValueLayouts layouts(program);
         for (const auto& item : program.symbols) {
-            if (item.kind != SymbolKind::Enum || !item.generics.empty() || !plain.inline_value(item.type)) continue;
-            check_equal(words_of(boxing, item.type), words_of(plain, item.type), item.name + " words");
+            if (item.kind != SymbolKind::Enum || !item.generics.empty() || !layouts.inline_value(item.type)) continue;
+            for (const auto& word : layouts.layout(item.type, Span{}).words)
+                check(boxed_payload(word) == nullptr, item.name + " has no box word");
         }
     }
 }
@@ -242,9 +220,10 @@ NEURA_TEST(structure, containment_of_the_standard_library) {
 }
 
 NEURA_TEST(structure, containment_of_the_backend_programs) {
-    // Every program in tests/backend/programs, each lowered on its own: none
-    // declares an enum that contains itself. The Tree of aggregates.nra holds
-    // its subtrees through TreeLink, and Tree in generic-enums.nra recurses
+    // Every program in tests/backend/programs, each lowered on its own. Only
+    // the recursive-enum programs declare an enum that contains itself, and
+    // boxing breaks each of their cycles. The Tree of aggregates.nra holds its
+    // subtrees through TreeLink, and Tree in generic-enums.nra recurses
     // through a list.
     std::vector<fs::path> files;
     for (const auto& entry : fs::directory_iterator(environment.source_dir / "tests" / "backend" / "programs")) {
@@ -256,12 +235,15 @@ NEURA_TEST(structure, containment_of_the_backend_programs) {
     for (const auto& file : files) {
         auto program = lower_files({file});
         specialize(program);
-        for (const auto& cycle : find_containment_cycles(program)) {
-            found.insert(file.filename().string() + ": " + describe_containment_cycle(program, cycle));
-        }
-        if (const auto boxed = plan(program); !boxed.empty()) found.insert(file.filename().string() + ": boxes " + boxed);
+        const auto name = file.filename().string();
+        const bool cycles = !find_containment_cycles(program).empty();
+        check(cycles == !plan(program).empty(), name + ": a payload is boxed exactly when an enum contains itself");
+        if (cycles) found.insert(name);
     }
-    check_equal(joined({found.begin(), found.end()}), std::string(), "cycles declared by the backend programs");
+    check_equal(joined({found.begin(), found.end()}),
+                std::string("recursive-enum.nra | recursive-enums-deep.nra | recursive-enums-tasks.nra | "
+                            "recursive-enums.nra"),
+                "the programs that declare an enum that contains itself");
 }
 
 } // namespace

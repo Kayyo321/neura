@@ -65,13 +65,11 @@ struct ValueLayout {
 // gain or lose symbols while this object is in use.
 class ValueLayouts {
 public:
-    // With `box_recursive_payloads`, each payload that recursive_payloads
-    // names (one whose type holds its own enum by value) is one box word, a
-    // reference to a heap object that holds the payload's value words, so a
-    // recursive enum has a finite layout. Without it, such an enum is E0448.
-    // The converter does not box payloads yet, so only the analyses that are
-    // ready for box words ask for them.
-    explicit ValueLayouts(const IrProgram& program, bool box_recursive_payloads = false);
+    // Each payload that recursive_payloads names (one whose type holds its
+    // own enum by value) is one box word, a reference to a heap object that
+    // holds the payload's value words, so every enum has a finite layout
+    // (docs/lang/Types.md, "Recursive enums").
+    explicit ValueLayouts(const IrProgram& program);
 
     // True when a value of `type` is stored as value words rather than as
     // one word (ValueLayout::inline_value): a tuple or a payload enum.
@@ -79,13 +77,12 @@ public:
 
     // The value words a value of `type` occupies: one for a type that is not
     // inline. The count saturates at 2^32, so a hostile type cannot overflow
-    // it. Throws E0448 for an enum that contains itself.
+    // it.
     std::size_t value_words(const IrType& type);
 
     // The layout of `type`. A caller checks value_words against the inline
     // limit first; the layout of a larger type is never built. Throws E0802
-    // for a tuple without elements and E0448 for an enum that contains
-    // itself.
+    // for a tuple without elements.
     const ValueLayout& layout(const IrType& type, const Span& where);
 
     // The variants of an enum, in ordinal order.

@@ -93,7 +93,7 @@ std::string describe_shape(const IrProgram& program, const IrType& type) {
 
 Diagnostic inline_limit_diagnostic(const IrProgram& program, const IrType& type, const Span& span) {
     const auto shape = describe_shape(program, type);
-    const auto words = ValueLayouts(program, true).value_words(type);
+    const auto words = ValueLayouts(program).value_words(type);
     const auto kind = type.kind == TypeKind::Enum ? "the enum " : "the tuple ";
     auto error = Diagnostic(span, kind + shape + " has " + std::to_string(words) +
                                       " value words, more than the inline limit of " + std::to_string(max_inline_words))
@@ -109,9 +109,9 @@ Diagnostic inline_limit_diagnostic(const IrProgram& program, const IrType& type,
 }
 
 void check_inline_limit(const IrProgram& program) {
-    // A recursive payload is one box word. Each pipeline runs the containment
-    // check first, so until the converter boxes payloads no cycle reaches here.
-    ValueLayouts layouts(program, true);
+    // A recursive payload is one box word, so a recursive enum counts its
+    // boxed payloads as one word each.
+    ValueLayouts layouts(program);
     for (SymbolId id = 0; id < program.symbols.size(); ++id) {
         const auto& item = program.symbols[id];
         switch (item.kind) {

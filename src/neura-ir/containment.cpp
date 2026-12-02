@@ -199,22 +199,4 @@ std::string describe_containment_cycle(const IrProgram& program, const Containme
     return text;
 }
 
-Diagnostic containment_diagnostic(const IrProgram& program, const ContainmentCycle& cycle) {
-    const auto& closing = cycle.steps.back();
-    const auto& start = name_of(program, cycle.steps.front().from);
-    const auto& variant = program.symbols.at(closing.variant);
-    auto error = Diagnostic(variant.span, "enum '" + start + "' contains itself, so its values have no finite size")
-                     .with_code("E0448");
-    error.label("this payload holds '" + name_of(program, closing.to) + "' inline");
-    error.note("the path: " + describe_containment_cycle(program, cycle));
-    error.help("hold the link in a class, which is a reference: for example, a class with one `last` field of type '" +
-               name_of(program, closing.to) + "'");
-    return error;
-}
-
-void check_containment(const IrProgram& program) {
-    const auto cycles = find_containment_cycles(program);
-    if (!cycles.empty()) throw containment_diagnostic(program, cycles.front());
-}
-
 } // namespace neura

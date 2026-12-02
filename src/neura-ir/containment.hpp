@@ -15,17 +15,17 @@ namespace neura {
 // types and a payload enum contains each payload type of each variant. A
 // class, list, array, string, function value or type parameter contains
 // nothing: it is a reference, or its storage is separate. A value type that
-// contains itself, directly or through other value types, has no finite
-// inline layout.
+// contains itself, directly or through other value types, would have no
+// finite inline layout, so recursive-enum boxing stores each payload that
+// closes such a cycle on the heap (docs/lang/Types.md, "Recursive enums").
 //
 // The analysis reads a specialized program. Generic declarations are skipped
 // and each instance is checked on its own, so `Optional<Tree>` and a generic
 // enum instantiated with itself are checked per instance.
 //
-// `neura build`, `neura test` and the debugger call check_containment before
-// conversion. recursive_payloads names the payloads that recursive-enum
-// boxing stores on the heap; until the converter boxes them, a cycle is still
-// E0448.
+// recursive_payloads names the payloads that the value layouts box. Since
+// 0.3.1 a cycle is no error (E0448 is no longer reported); the cycles are
+// still found, to name a cycle that boxing failed to break.
 
 // One edge of the containment graph: enum `from` contains enum `to` in the
 // payload at `payload` of `variant`, inside the tuple elements that `tuple`
@@ -54,12 +54,6 @@ std::vector<ContainmentCycle> find_containment_cycles(const IrProgram& program);
 // by position, because NeuraIR does not keep payload field names; a tuple
 // element adds its position, as in "Pair.Two.1.0: Pair".
 std::string describe_containment_cycle(const IrProgram& program, const ContainmentCycle& cycle);
-
-// E0448 at the variant whose payload closes the cycle.
-Diagnostic containment_diagnostic(const IrProgram& program, const ContainmentCycle& cycle);
-
-// Throws the diagnostic of the first cycle, if any.
-void check_containment(const IrProgram& program);
 
 // A payload of a variant, by its position from zero.
 struct RecursivePayload {

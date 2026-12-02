@@ -47,9 +47,8 @@ const IrType* boxed_payload(const IrType& word) {
     return &word.arguments.front();
 }
 
-ValueLayouts::ValueLayouts(const IrProgram& program, bool box_recursive_payloads)
-    : program_(program), hooks_(program) {
-    if (box_recursive_payloads) boxed_ = recursive_payloads(program);
+ValueLayouts::ValueLayouts(const IrProgram& program)
+    : program_(program), hooks_(program), boxed_(recursive_payloads(program)) {
     for (SymbolId id = 0; id < program.symbols.size(); ++id) {
         const auto& item = program.symbols[id];
         if (item.kind == SymbolKind::Class && item.name == "$class") any_reference_ = item.type;
@@ -117,11 +116,13 @@ std::string ValueLayouts::word_key(const IrType& word) {
 
 void ValueLayouts::enter(SymbolId enumeration) {
     if (active_.insert(enumeration).second) return;
-    // The enum holds itself inline. The containment check reports this
-    // first; a conversion route that skips it still never recurses forever.
-    const auto cycles = find_containment_cycles(program_);
-    if (!cycles.empty()) throw containment_diagnostic(program_, cycles.front());
-    throw std::logic_error("an enum contains itself: " + program_.symbols[enumeration].name);
+    // Boxing every recursive payload leaves no enum that holds itself inline,
+    // so meeting one again is a defect in recursive_payloads, not a program
+    // error; the walk stops instead of recursing forever.
+    std::string path;
+    if (const auto cycles = find_containment_cycles(program_); !cycles.empty())
+        path = ": " + describe_containment_cycle(program_, cycles.front());
+    throw std::logic_error("an enum holds itself inline after boxing: " + program_.symbols[enumeration].name + path);
 }
 
 ValueLayouts::Counts ValueLayouts::counts(const IrType& type) {
