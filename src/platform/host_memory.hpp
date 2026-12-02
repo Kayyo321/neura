@@ -18,6 +18,14 @@ inline constexpr std::string_view host_memory_diagnostic = "neura: fatal: out of
 // flush runs. Safe on any thread, including under native code.
 [[noreturn]] void exit_out_of_host_memory() noexcept;
 
+// A size the code should have refused before asking for it
+// (std::length_error past a container's max_size, std::bad_array_new_length
+// from the size arithmetic) is a bug, not exhaustion: writes
+// "neura: fatal: internal error: <what>" and a newline in the same way and
+// exits with internal_error_exit_status.
+inline constexpr int internal_error_exit_status = 70;
+[[noreturn]] void exit_on_internal_error(const char* what) noexcept;
+
 // Makes a failed operator new call exit_out_of_host_memory instead of
 // throwing std::bad_alloc (std::set_new_handler). Idempotent.
 void end_process_when_host_memory_runs_out() noexcept;

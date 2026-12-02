@@ -6,6 +6,15 @@ The release aims to verify this memory-safety property end to end.
 
 ### "Every valid, safe Neura program must be unable to access memory outside a live, authorized allocation, regardless of its inputs or execution schedule."
 
+The words of the property mean the following for 0.3.1.
+
+- **Safe.** A run is safe when native code cannot run in it. That holds when either of these is true:
+  - the image has no `NATV` or `CALB` section and imports no `neura.ffi.*` service, which is the case for every program that uses neither `Std.DynamicForeign` nor a C import; or
+  - the run has the native capability denied (`--deny-native` or `--deny-all`). The native group is granted by default, so a run that must be safe and does not know its image should deny it. With the capability denied, every `neura.ffi.*` request is answered as denied and the library traps, so native code never runs.
+
+  JIT machine code, which Tier 2 and Tier 3 generate from the image, is not native code in this sense. It is inside the trusted base, and `--deny-native` leaves it on. C imports and `Std.DynamicForeign` are outside the property. [Foreign interop](ForeignInterop.md)
+- **Live, authorized allocation.** At the image level, an access is authorized when its handle names a live entry of the running heap whose kind and type are compatible with the access, reached through the checked lookup. The runtime enforces that for every image, including one built by hand. The stronger claim, that a program built by the compiler reaches only what its references allow, is **argued and not verified**.
+
 The release also adds language features and one new standard library module, `Std.Core.Pointer`.
 
 ## Typed numeric literals

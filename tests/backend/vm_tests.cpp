@@ -1106,6 +1106,33 @@ NEURA_TEST(vm, a_failed_host_allocation_ends_the_process_with_one_diagnostic) {
     }
 }
 
+// A size refused before it is asked for (docs/runtime/NVM.md, "Host
+// memory"): tests/backend/size-refusal-in-item.nvra repeats, in a parallel
+// item, an array whose bytes pass PTRDIFF_MAX, and the heap throws
+// std::bad_array_new_length. run_item ends the process with status 70 and one
+// "neura: fatal: internal error: " line, with one and with two workers; it is
+// not the item's trap. backend-cli reaches the tool's top level the same way.
+NEURA_TEST(vm, sizes_refused_before_allocation_end_as_internal_errors) {
+    std::ifstream file(backend_dir(environment) / "size-refusal-in-item.nvra");
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const auto image = nvr::load(nvr::encode(decompiler::assemble(text)));
+    const std::string prefix = "neura: fatal: internal error: ";
+    for (const std::uint32_t workers : {1U, 2U}) {
+        nvm::RunLimits limits;
+        limits.parallel_workers = workers;
+        const auto ended = in_child([&] {
+            platform::end_process_when_host_memory_runs_out();
+            run_captured(image, limits);
+        });
+        const auto where = std::to_string(workers) + " workers";
+        check(ended.exited && ended.status == platform::internal_error_exit_status,
+              where + ": exit status " + std::to_string(ended.status) + "\n" + ended.error);
+        check(ended.error.rfind(prefix, 0) == 0 && ended.error.size() > prefix.size() + 1 &&
+                  ended.error.back() == '\n' && ended.error.find('\n') == ended.error.size() - 1,
+              where + ": one internal-error line\n" + ended.error);
+    }
+}
+
 // A real failure: tests/backend/host-memory.nvra asks for a list of 2^46
 // eight-byte elements, past the address space of every supported host, under
 // a heap limit that admits it. Under AddressSanitizer the sanitizer's

@@ -62,9 +62,9 @@ No specification page defines "safe" for 0.3.1. The exclusions the documents sta
 
 Tier 2 and Tier 3 machine code is **not** an exclusion. `--deny-native` leaves it on (Tooling.md:101), so the JIT is inside the trusted base (section 2.4).
 
-**Proposed definition (question Q1 in section 4).** A run is *safe* when either of these holds:
+**Definition (answer to Q1, RULINGS-01; now in `Neura0.3.1.md` beside the property).** A run is *safe* when either of these holds:
 
-- **(a)** it runs with the native capability denied;
+- **(a)** it runs with the native capability denied (`--deny-native` or `--deny-all`). The ruling said that such a run "refuses such an image before it runs". It does not: no check at load or at the start of a run looks at the capability (a search of `src/` for `deny-native` finds only the option parser, the launcher and help text). The first `neura.ffi.*` request is answered as denied and the library traps. Native code still never runs, and so the definition holds. `Neura0.3.1.md` says what happens, not that the image is refused (question in RETURN-08);
 - **(b)** its image imports no `neura.ffi.*` service and has no `NATV` or `CALB` section.
 
 Condition (b) can be checked on the image alone. Exactly 13 of the 134 host imports the standard library declares are `neura.ffi.*` (a grep of `host("neura.` in `stdlib/`, R). Every other import copies values in and out (section 2.6). A hand-built image can also bind any service the runner registers, so (b) has to be checked against the image, not the source.
@@ -166,7 +166,7 @@ Tiers 0, 1 and 2 do every heap access through the reference `state()` (`machine.
 | Read and write a field (`machine.cpp:4169-4185`, R) | No run-time index check. The bound is static: `immediate < field_types(0).size()`, and a write fits (`loader.cpp:1469-1486`, R). The receiver passes `typed_entry` or `compatible` (R), and derived layouts keep the parent's fields as a prefix (S). An uninitialized field traps `UninitializedField` (R) | `backend-format` field-range rejections (S); `trap uninitialized-field` (O) | yes |
 | Text slice (`machine.cpp:4414`, S) | `start > end` or `end > size` traps `IndexOutOfBounds`; a UTF-8 boundary check traps `InvalidText` (S) | `trap text-slice-boundary` (O); `stdlib-strings` `traps/slice-*` (S) | yes |
 | Append (`machine.cpp:4014`, S) | `count == capacity` grows the list (`heap.hpp:332-341`, S). The appended handle is an explicit root across a collection (`machine.cpp:4031-4040`, S) | `backend-heap` `lists_grow_shrink_and_count_versions` (S) | cap |
-| Bulk append run (`machine.cpp:4043-4103`, S) | The count is clamped by steps, heap room, storage room and `source_length - start` (`4072-4087`, S) | `backend-vm` `append_runs_stop_where_the_element_wise_loop_stops` and `image-fuzz-append-runs` (`neura_image_fuzz clamps` on mutants of the append-run seeds), each against the element-wise path under swept step and heap limits; removing the step or the heap clamp fails both (O). The storage clamp cannot bind first on a 64-bit host (gap 13). An exit whose operands disagree with its loop is gap 33 | cap |
+| Bulk append run (`machine.cpp:4043-4103`, S) | The count is clamped by steps, heap room, storage room and `source_length - start` (`4072-4087`, S) | `backend-vm` `append_runs_stop_where_the_element_wise_loop_stops` and `image-fuzz-append-runs` (`neura_image_fuzz clamps` on mutants of the append-run seeds), each against the element-wise path under swept step and heap limits; removing the step or the heap clamp fails both (O). The storage clamp cannot bind first on a 64-bit host (gap 13). An exit whose index or end is not its loop's is a loader rejection (gap 33, closed) | cap |
 | `ListPointer` (`stdlib/std/core/pointer.nra:73-155`, same @2d54fe4b, S) | Ordinary Neura code. Every element access is `values[position]`, so `checked_index` applies whatever the view's own checks say. `check_live` compares the list's `version` and reports `IndexOutOfBounds` "stale ListPointer view" (`machine.cpp:3849`, S). Memory safety does not depend on the version check | `pointer-qualification` `test_bounds_and_nil`, `test_retained_fixed_array_and_live_list`; `backend-heap` `stale_list_pointer_recovers_bounds_trap_class` (S) | cap |
 | Storage-handle retain (`machine.cpp:4158-4167`, S) | `typed_entry`; rejects a region-owned cell (`InvalidRegion`) and a scheduler object (`InvalidTaskOperation`); checks `HandleLimit`; adds no cells (S) | `backend-heap` `retained_cell_storage_has_independent_reachability`, `retained_cell_storage_executes_in_every_tier_and_round_trips`, `retained_cell_storage_rejects_region_entries` and `collecting_an_unreachable_storage_alias_preserves_the_cell`; @2d54fe4b also `retaining_consumes_handles_independently_of_collection` and `a_storage_group_of_three_keeps_one_mark_per_handle`. **No test for the scheduler-object rejection** (gap 10) | yes |
 | `FreeObject` on a storage handle (`machine.cpp:4295-4298`, S) | `InvalidHandle` "pointer-owned storage is released by collection" | **none found** (gap 10) | yes |
@@ -175,11 +175,11 @@ Tiers 0, 1 and 2 do every heap access through the reference `state()` (`machine.
 
 **Allocation failure.** RULINGS-01 answer 4 made host memory exhaustion one defined fatal outcome, not a trap. Item 5 implemented it (NVM.md, "Determinism, limits, and observability", **Host memory**).
 
-- **The handler.** `platform::end_process_when_host_memory_runs_out` (`src/platform/host_memory.cpp`, R) installs a new handler. It is called from `tool::start` (`src/cli/tool.cpp`, R: 17 of the 18 tools in `src/cli/tools`, and `neura-new`, `neura-package` and `neura-dev`) and from `runner::run` (R: a native executable's launcher, a request worker and the service worker). The `neura` dispatcher, `neurad`'s supervisor and the `neura-server-host` listener do not call either. A failed `operator new`, and so a failed growth of any standard container, then writes `neura: fatal: out of host memory` with one `write(2)` and calls `_Exit(71)`. It allocates nothing and takes no lock, so it is safe on any thread and under native frames. No `catch` can swallow the failure, because nothing is thrown.
-- **Exceptions that are thrown without an allocation.** `std::bad_array_new_length` from `addressable.hpp` and `std::length_error` past a container's `max_size` are thrown, not allocated. They end the same way:
-  - in a parallel item, which used to turn any exception into an `InvalidTaskOperation` trap (`run_item`, `machine.cpp`, R);
-  - at the tool's top level (`core_options_main` and `core_protocol_main`, `src/cli/driver_core.cpp`, R).
-  - No test reaches these two routes, the `runner::run` install or the `strdup` check: they are read, not tested.
+- **The handler.** `platform::end_process_when_host_memory_runs_out` (`src/platform/host_memory.cpp`, R) installs a new handler. It is called from `tool::start` (`src/cli/tool.cpp`, R: 17 of the 18 tools in `src/cli/tools`, and `neura-new`, `neura-package` and `neura-dev`) and from `runner::run` (R: a native executable's launcher, a request worker and the service worker). The `neura` dispatcher (`src/cli/main.cpp`) and `neurad` (`src/cli/tools/neurad.cpp`) install it in `main` (R). The `neura-server-host` listener does not, until `net-server-host-host-memory.patch` lands. A failed `operator new`, and so a failed growth of any standard container, then writes `neura: fatal: out of host memory` with one `write(2)` and calls `_Exit(71)`. It allocates nothing and takes no lock, so it is safe on any thread and under native frames. No `catch` can swallow the failure, because nothing is thrown.
+- **Exceptions that are thrown without an allocation.** `std::bad_array_new_length` from `addressable.hpp` and `std::length_error` past a container's `max_size` are thrown, not allocated. Such a size is one the runtime should have refused first with a limit trap, so RULINGS-02 (RETURN-05, answer 5) makes it a bug: `neura: fatal: internal error: <what()>` and status 70. A `std::bad_alloc` that reaches the same places (only in a host with no handler) is status 71. They end the process:
+  - in a parallel item, which used to turn any exception into an `InvalidTaskOperation` trap (`run_item`, `machine.cpp`, R). `backend-vm` `sizes_refused_before_allocation_end_as_internal_errors` reaches it with `tests/backend/size-refusal-in-item.nvra`, with one and two workers;
+  - at the tool's top level (`core_options_main` and `core_protocol_main`, `src/cli/driver_core.cpp`, R). `backend-cli` reaches `core_options_main` with `tests/backend/size-refusal.nvra` (an array of 2^60 - 1 words, within `max_elements` but past `PTRDIFF_MAX` with its header).
+  - No test reaches `core_protocol_main`'s catches, the `runner::run` install or the `strdup` check: they are read, not tested.
   - The launcher and `neura-server-host` mains are patches for lanes win and net (`win-launcher-host-memory.patch`, `net-server-host-host-memory.patch`).
 - **Exceptions to the rule, documented.**
   - The wasm runtime converts a failed growth to a `HeapLimit` trap (`machine.cpp:556,589`, S).
@@ -250,7 +250,7 @@ Safety of Tier 3's inline accesses in a release build therefore rests on the bui
 - `Checkable` under `NEURA_TIER_CHECK=1`;
 - otherwise `Standard` when frames are full, and `SparseFrames` when they are not.
 
-A plain `neura run` on Linux x86-64 runs `SparseFrames` with the verifier off. Every `program-fuzz` mode either passes `--profile` (`program-fuzz.py:1507`, R), which includes its `default-jit-on` modes, or sets `NEURA_TIER3_VERIFY=1`, which forces full frames (the `-inline` modes, `program-fuzz.py:1460-1464`, R). So **no differential test runs the shipped variant**. The one entry that runs sparse frames, `backend-tier3-frame-recovery`, forces verification through its frame seed (S). This is part of gap 1.
+A plain `neura run` on Linux x86-64 runs `SparseFrames` with the verifier off. Every `program-fuzz` mode either passes `--profile` (`program-fuzz.py:1507`, R), which includes its `default-jit-on` modes, or sets `NEURA_TIER3_VERIFY=1`, which forces full frames (the `-inline` modes, `program-fuzz.py:1460-1464`, R). So **no differential test ran the shipped variant** before phase 2 item 6, which added the `shipped`, `shipped-eager` and `shipped-after` modes (`program-fuzz.py`, R): no `NEURA_TIER3`, no verifier, no `--profile`, against a tier 0 reference without `--profile`. The one entry that runs sparse frames, `backend-tier3-frame-recovery`, forces verification through its frame seed (S). This is part of gap 1.
 
 **Executable memory.** Code is mapped read-write, copied, then made read-execute, and is never writable and executable at once. On Apple arm64 it uses `MAP_JIT` with `pthread_jit_write_protect_np` (`src/jit/jit.cpp:217-260`, S).
 
@@ -425,7 +425,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
      - make gaps 2 to 4 hold as checks, not only as verify rules;
      - in phase 2, fuzz native and interpreted Tier 3 both with and without `NEURA_TIER3_VERIFY=1`, since a verified run forces full frames (section 2.4);
      - decide whether a cheap subset (V6, V10 and the new rules) always runs. Its cost cannot be measured on this Mac, so the owner or CI must judge it;
-     - add `program-fuzz` modes with no `--profile` and no verifier, compared with a tier 0 reference also run without `--profile`, so that the shipped `SparseFrames` variant is fuzzed. No differential test runs it today (section 2.4).
+     - add `program-fuzz` modes with no `--profile` and no verifier, compared with a tier 0 reference also run without `--profile`, so that the shipped `SparseFrames` variant is fuzzed. Done in item 6: the `shipped` modes. They reach native code only on Linux x86-64, in Tier 1's `program-fuzz` entry there; this Mac runs them with tier 3 interpreted.
 2. **V10 does not tie a guard to its access.**
    - *Kind:* missing check.
    - *Location:* V10 accepts `BoundsProven` unconditionally (`tier3_verify.cpp:1373`), and it accepts any dominating `CheckIndex` or `Guard` without checking that it compares the same index against the same entry's length (`tier3_verify.cpp:1367-1385`, R).
@@ -454,6 +454,11 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
      - run an unsanitized differential campaign as well, because under ASan inline allocation never runs.
 
      Optionally add a Linux x86-64 CI job that runs `program-fuzz` with more seeds in a Release build (a patch for win).
+   - *Status:* open; item 6 sent the patch.
+     - `neura_image_fuzz run --native` (Linux x86-64) runs tier 3 as machine code with the region JIT on.
+     - `win-ci-sanitizers-and-fuzz.patch` adds `image-fuzz.yml`, a dispatch-only ASan and UBSan job that runs it for a set time (4 h by default) and uploads every finding.
+     - The `program-fuzz` `shipped` modes run native code unverified in Tier 1's Release build on Linux x86-64.
+     - Neither has run yet.
 6. **ASan is blind to a list's spare capacity.**
    - *Kind:* missing check.
    - *Location:* accesses in `[count, capacity)` of a list buffer and in old inline elements after a widening are addressable (section 2.1).
@@ -469,6 +474,13 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
      - whether any green sanitizer run exists on `6168fec2` or after is **U** (no remote access).
    - *Owner:* win (`.github/`).
    - *Fix:* a patch that runs `check-test-report.py` with a list of skips the shards allow. The lead records the run ID of a green run on the release commit. Setting `NEURA_TIER3_VERIFY=1` for the whole shard is **not** proposed: it would force full frames and stop the shards from running the release frame layout (section 2.4). A seventh shard could rerun only the Tier 3 entries with it set.
+   - *Status:* open. RULINGS-03 approved a required job. `win-ci-sanitizer-core.patch` adds "Sanitizer core" to `tier1.yml`. It runs thirteen of the case's entries, which fit in 60 minutes by Tier 2 run 46216579390's times:
+     - `backend-host`, `backend-tier3-check`, `backend-vm`, `backend-heap` and `backend-format`;
+     - `concurrency-schedules`, `concurrency-tiers-schedules`, `concurrency-monitors` and `concurrency-tiers-monitors`;
+     - `pointer-qualification` and `pointer-unused-import`;
+     - `service-isolation` and `backend-concurrency` (RULINGS-04).
+
+     That is about 20 minutes of build and 895 s of tests one at a time, about 35 minutes. `backend-tier3` (5,373 s) and `program-fuzz` (3,878 s) stay in the six shards. The VMClock shim entries, which win's `8f65acea` drops from sanitized builds, are not in it. The lead makes the job required after its first green run.
 8. **No ThreadSanitizer run, and no audit of shared C++ state across threads.**
    - *Kind:* argued only.
    - *Location:*
@@ -477,6 +489,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
      - provider host threads (section 3.1) share provider state with the run's thread.
    - *Owner:* mine for the `TierCache` and worker-pool audit and tests; the Net lanes for the provider threads (`tls_provider.cpp`, `http_fetch_provider.cpp`; `client_socket.cpp` is not on the stay-out list); win for the CI patch.
    - *Fix:* audit every `TierCache` member in phase 2, and add a patch for a TSan job over `concurrency-parallel*`, `backend-fleet`, the TLS and fetch loopback suites, and `program-fuzz` with `--parallel-workers` modes.
+   - *Status:* open. The CI half is sent: `win-ci-sanitizers-and-fuzz.patch` adds a Tier 2 ThreadSanitizer job over those entries, plus `backend-concurrency`, `backend-placement`, `image-fuzz-corpus` and `stdlib-concurrent`. It has not run, and the `TierCache` audit is not done.
 9. **Forged handles.**
    - *Kind:* definition.
    - *Location:* a hand-built image can name any live, compatible entry of its own execution from lanes (`machine.cpp:3537-3540`; `loader.cpp:958-966`, R). It stays inside a live allocation, but "authorized" in the reachability sense holds only for compiler output.
@@ -487,6 +500,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* `RetainCellStorage` is restricted to the trusted pointer implementation only in NeuraIR (`verifier.cpp:1446-1448`, R). The loader accepts it in any function of a 1.11 image (`loader.cpp:1455-1460`, R). It is memory-safe through the alias groups (@2d54fe4b). There is no test for a `FreeObject` on a storage handle (`machine.cpp:4295-4298`) or for a retain of a scheduler object.
     - *Owner:* mine (`tests/backend/`).
     - *Fix:* two backend tests on assembled images.
+    - *Status:* **closed** (RETURN-08). The lead adopted the image-level definition (RULINGS-01, answer 2). `docs/lang/Neura0.3.1.md` states it, and says the compiler-level claim is argued and not verified.
     - *Status:* **closed** (phase 2, item 3). `tests/backend/runtime-checks/free-a-retained-storage-handle.nvra` and `retain-a-channel.nvra`, run by `backend-vm` `hand_built_images_are_refused_where_the_loader_or_the_runtime_checks_them`.
 11. **A `.nir` file can vouch for its own library identity.**
     - *Kind:* missing check.
@@ -497,6 +511,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Kind:* definition.
     - *Owner:* the lead (Neura0.3.1.md).
     - *Fix:* adopt section 1.2's definition (a) or (b) in Neura0.3.1.md, next to the property.
+    - *Status:* **closed** (RETURN-08). The lead chose both (RULINGS-01, answer 1), and `docs/lang/Neura0.3.1.md` now defines "safe" next to the property. It states what denial does (the request is answered as denied) instead of "refuses before it runs", which the code does not do.
 13. **The size and limit checks have no tests.**
     - *Kind:* missing test.
     - *Location:*
@@ -553,6 +568,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* NVM.md:486 says "the collector moves and copies storage"; NVM.md:279 and the code say it is non-moving. It is widening and growth that move element storage. This does not affect memory safety. (Concurrency.md:627's "It starts no thread" is about the driver and is accurate; section 3.1 records the providers' own threads.)
     - *Owner:* mine (NVM.md).
     - *Fix:* reword line 486.
+    - *Status:* **closed** (RETURN-08). The "Secret memory" paragraph (now line 500) says a list that grows or widens moves its element storage, and that the collector never moves an entry. It agrees with line 279 and `heap.hpp:96`.
 20. **The C kernels are trusted to respect `.len` and `.cap`.**
     - *Kind:* argued only.
     - *Location:* section 2.6; `evaluate`'s `stack[16]` is bounded only by the generated table (S).
@@ -642,13 +658,31 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
 33. **A batched list run trusts its loop.**
     - *Kind:* determinism, not memory safety.
     - *Location:* `append_run` (`machine.cpp`, S); NVR.md, state operation 36.
-    - *What happens.* The loader checks an `append-run` exit's types, not that its index and end are the loop's own. An image whose exit names another end batches appends the loop never makes (`neura_image_fuzz clamps --seed 1` found such mutants among 300). The run then differs between the batched path and the element-wise path. The element-wise path is taken under a block observer (`neura test --coverage`, `commands_test.cpp`), a scheduler, a fleet, or for a list in a region.
-    - *Why it is safe.* Every batched element goes through the heap's checked appends, and the source range is clamped to its length. Under ASan and UBSan (macOS arm64) the 300 mutants of `clamps --seed 1` ran with no report; Tier 3 native code was not reached.
-    - *Owner:* the lead, since it is a choice of NVR semantics. Either the loader proves the exit's operands are the loop's (as the converter emits them), or the element-wise path also runs to the exit's end, so that the operation means one thing whatever the path.
+    - *What happened.* The loader checked an `append-run` exit's types, not that its index and end were its loop's own. An image whose exit named another end batched appends the loop never makes (`neura_image_fuzz clamps --seed 1` found such mutants among 300). The run then differed between the batched path and the element-wise path. The element-wise path is taken under a block observer (`neura test --coverage`, `commands_test.cpp`), a scheduler, a fleet, or for a list in a region.
+    - *Why it was safe.* Every batched element goes through the heap's checked appends, and the source range is clamped to its length. Under ASan and UBSan (macOS arm64) the 300 mutants of `clamps --seed 1` ran with no report; Tier 3 native code was not reached.
+    - *Owner:* mine (RULINGS-02, RETURN-05 answer 3).
+    - *Status:* **closed**. `Validator::append_run_loop` (`src/nvr/loader.cpp`, R) rejects an exit whose index is not the slot that receives its result. It also rejects one whose end is not the other input of its loop's head ("append-run end is not its loop's bound"), as when the latch writes the end, or a body block on the way writes either slot. A run whose kind does not match its body is rejected too ("append-run kind does not match its loop"). The kind fixes the steps charged per iteration, which are the loop's blocks. An exit that only changed its kind still differed until that rule was added.
+      - **Tests.** `backend-format` `append_run_needs_version_1_10_and_keeps_loop_accounting` loads all five compiled forms. For each form it rejects:
+        - a constant end;
+        - the index as end;
+        - a constant index;
+        - the end as result slot;
+        - a latch that writes the end;
+        - another text kind.
+      - **Corpus image.** `tests/backend/runtime-checks/append-run-end-is-not-the-loops.nvra` is `Lists.filled`'s loop with a constant end. With `slot:2:3` as the end it loads and runs (19 steps); with the constant, before the check, it ran 766 steps to its heap limit.
+      - **Fuzzing after the check.** `clamps --seed 1` to `8`, 300 mutants each: 2,013 rejected, 391 inputs batched a run, 124 loaded mutants changed a loop that holds a run, and no comparison differed in any class.
+      - **Not checked, and accepted (RULINGS-03 answer 1).** The loader does not check the arithmetic of the loop's graphs, the head's test and the latch's increment, and NVR.md says so. This leaves gap 33 **closed for memory safety and the resource limits**. `append_run` bounds a batch's count by bounds of its own (`machine.cpp`, R):
+        - the run's own `end`;
+        - the remaining step budget divided by the kind's steps per iteration;
+        - the heap room below the collection threshold;
+        - `Heap::max_elements`;
+        - for a copy, the source's length.
+
+        It then charges `iterations * iteration_steps`. So graphs that compute something other than the converter's circuits can change only the result a hand-built image computes. They cannot pass the step, heap or storage limits, or reach memory outside an entry. A latch that counts by more than one makes the batch charge more steps than the loop would, which errs on the safe side. A head that tests past `end` makes the batch stop early, and the loop then goes on element by element. The one remaining difference is in the results of images the compiler does not emit. None of the 2,400 mutants showed it.
 
 **Questions for the lead.**
 
-- **Q1:** which definition of "safe" (gap 12, section 1.2)?
+- **Q1:** which definition of "safe" (gap 12, section 1.2)? Answered (RULINGS-01, answer 1): both (a) and (b); written into `Neura0.3.1.md`.
 - **Q2:** may the image-level "authorized" of section 1.3 stand for 0.3.1 (gap 9)?
 - **Q3:** should a subset of the Tier 3 checks run always (gap 1)?
 - **Q4:** should `bad_alloc` become a trap (gap 13)? Answered by RULINGS-01 answer 4: no, a defined fatal outcome (status 71).
@@ -716,7 +750,7 @@ That is the case for the phase 2 fuzzer.
   - The real host providers, because every service is a stub. Lane net-a's QUIC session-ticket bytes, which reach OpenSSL's `d2i_SSL_SESSION`, would need a provider-level target.
   - `.nir` files and traces.
 
-**Managed list runs.** `neura_image_fuzz clamps` (CTest `image-fuzz-append-runs`) mutates the two append-run seeds with the `append-run` focus. It compares each mutant's tier 1 run with batched list runs against the element-wise run under a block observer, at its limits and under swept step and heap limits. A seed, or a mutant that kept its seed's loops around the `append-run` exits (the functions holding them, and every graph, constant and type), must match. A mutant that changed such a loop is gap 33. Over eight campaigns of 300 mutants (`--seed 1` to `8`), none of the mutants that kept their loops differed. The mutator draws with `std::mt19937_64` and its own reduction, so every platform makes the same mutants from a seed image; the seed images themselves change with the standard library and the converter.
+**Managed list runs.** `neura_image_fuzz clamps` (CTest `image-fuzz-append-runs`) mutates the two append-run seeds with the `append-run` focus. It compares each mutant's tier 1 run with batched list runs against the element-wise run under a block observer, at its limits and under swept step and heap limits. A seed, or a mutant that kept its seed's loops around the `append-run` exits (the functions holding them, and every graph, constant and type), must match. A mutant that changed such a loop is held only to no internal error and an element-wise observer (gap 33). With the loader's loop check, over eight campaigns of 300 mutants (`--seed 1` to `8`), no comparison of either class differed. The mutator draws with `std::mt19937_64` and its own reduction, so every platform makes the same mutants from a seed image; the seed images themselves change with the standard library and the converter.
 
 **The corpus.** `tests/fuzz/corpus` holds 37 images (25,678 bytes), each the first input of a distinct run outcome mutated from a seed of at most 8 KiB. Its manifest lists each file's campaign, input and expected outcome. The CTest entry `image-fuzz-corpus` replays the corpus in a fraction of a second and fails if an image no longer loads, if the runtime reports an internal error, or if two runs differ. Its sanitizer coverage comes from the Tier 2 shards.
 

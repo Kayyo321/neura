@@ -10,6 +10,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace neura::nvr {
 
@@ -483,6 +484,7 @@ private:
     void call_result(const Function& function, std::uint32_t slot, const Function& callee,
                      const std::string& where) const;
     void state(const Function& function, const Exit& exit, const std::string& where) const;
+    void append_run_loop(const Function& function, const Exit& exit, const std::string& where) const;
     void scheduler(const Function& function, const Exit& exit, const std::string& where) const;
     void continuation(const Function& function, std::uint32_t target, const std::string& where) const;
     void entry();
@@ -1321,6 +1323,86 @@ void Validator::scheduler(const Function& function, const Exit& exit, const std:
     continuation(function, exit.resume, where);
 }
 
+// An append-run batches the iterations of the loop around it, so its index
+// and end must be that loop's (docs/runtime/NVR.md, "Managed list runs"; the
+// converter emits nothing else). The index is a slot that receives the run's
+// result; the end is another slot. The run resumes at the latch, whose first
+// exit continues to the loop's head and assigns the index, not the end. The
+// head tests exactly the index and the end slots, and its first exit, the
+// body, reaches the run's block in at most 16 first exits, none of which
+// writes either slot. The kind must match the body's shape (below). Anything
+// else would let a batch append iterations the loop never makes, or charge
+// them other steps, which the element-wise path (under a block observer, a
+// scheduler or a fleet) would not. The graphs' arithmetic (the head's test,
+// the latch's increment) is not checked.
+void Validator::append_run_loop(const Function& function, const Exit& exit, const std::string& where) const {
+    const auto& index = exit.arguments[1];
+    const auto& end = exit.arguments[2];
+    if (index.kind != ValueKind::Slot || exit.result_slot != index.index) {
+        invalid(where + ": append-run index is not the slot that receives its result");
+    }
+    const auto not_the_loop = [&]() { invalid(where + ": append-run end is not its loop's bound"); };
+    if (end.kind != ValueKind::Slot || end.index == index.index) not_the_loop();
+    const auto& blocks = function.blocks;
+    const auto writes = [&](const Exit& e) {
+        if (e.result_slot == index.index || e.result_slot == end.index) return true;
+        return std::any_of(e.assignments.begin(), e.assignments.end(),
+                           [&](const Assignment& a) { return a.slot == index.index || a.slot == end.index; });
+    };
+    if (exit.resume >= blocks.size() || blocks[exit.resume].exits.empty()) not_the_loop();
+    const auto& latch = blocks[exit.resume].exits.front();
+    if (latch.kind != ExitKind::Continue || latch.resume >= blocks.size() ||
+        std::any_of(latch.assignments.begin(), latch.assignments.end(), [&](const Assignment& a) { return a.slot == end.index; }) ||
+        std::none_of(latch.assignments.begin(), latch.assignments.end(), [&](const Assignment& a) { return a.slot == index.index; })) {
+        not_the_loop();
+    }
+    const auto& head = blocks[latch.resume];
+    const auto is_slot = [](const Value& v, std::uint32_t slot) { return v.kind == ValueKind::Slot && v.index == slot; };
+    if (head.inputs.size() != 2 ||
+        !((is_slot(head.inputs[0], index.index) && is_slot(head.inputs[1], end.index)) ||
+          (is_slot(head.inputs[0], end.index) && is_slot(head.inputs[1], index.index))) ||
+        head.exits.empty() || head.exits.front().kind != ExitKind::Continue || writes(head.exits.front())) {
+        not_the_loop();
+    }
+    // The body's blocks, from the head's first exit to the run's block.
+    std::vector<const Exit*> body;
+    std::uint32_t at = head.exits.front().resume;
+    for (int hops = 0;; ++hops) {
+        if (hops > 16 || at >= blocks.size() || blocks[at].exits.empty()) not_the_loop();
+        const auto& exits = blocks[at].exits;
+        if (std::any_of(exits.begin(), exits.end(), [&](const Exit& e) { return &e == &exit; })) break;
+        const auto& next = exits.front();
+        if ((next.kind != ExitKind::Continue && next.kind != ExitKind::State) || writes(next)) not_the_loop();
+        body.push_back(&next);
+        at = next.resume;
+    }
+    // The kind fixes the steps a batch charges per iteration, which are the
+    // loop's blocks: the head, the body, the run's block and the latch. So
+    // its shape must be the kind's: a repeat reads nothing; a byte range
+    // reads the element it appends (the run's byte) from the source just
+    // before the run; kind 3 first reads the builder's backing-list field;
+    // kind 4 appends three bytes of its group before the run's.
+    const auto kind = static_cast<AppendRunKind>(exit.immediate);
+    const std::size_t steps = kind == AppendRunKind::Repeat ? 3 : kind == AppendRunKind::TextFieldRange ? 5
+                            : kind == AppendRunKind::TextQuadRange ? 10 : 4;
+    const auto wrong_kind = [&]() { invalid(where + ": append-run kind does not match its loop"); };
+    if (body.size() + 3 != steps) wrong_kind();
+    const auto is_op = [](const Exit* e, StateOp op) { return e->kind == ExitKind::State && e->operation == op; };
+    if (kind != AppendRunKind::Repeat) {
+        const auto* read = body.back();
+        if (!is_op(read, StateOp::ReadElement) || exit.arguments[3].kind != ValueKind::Slot ||
+            read->result_slot != exit.arguments[3].index || read->arguments.empty() ||
+            !(read->arguments.front() == exit.arguments[4])) {
+            wrong_kind();
+        }
+    }
+    if (kind == AppendRunKind::TextFieldRange && !is_op(body.front(), StateOp::ReadField)) wrong_kind();
+    if (kind == AppendRunKind::TextQuadRange &&
+        std::count_if(body.begin(), body.end(), [&](const Exit* e) { return is_op(e, StateOp::AppendElement); }) != 3) {
+        wrong_kind();
+    }
+}
+
 void Validator::state(const Function& function, const Exit& exit,
                       const std::string& where) const {
     const auto& args = exit.arguments;
@@ -1689,6 +1771,7 @@ void Validator::state(const Function& function, const Exit& exit,
         default:
             invalid(where + ": unknown append-run kind");
         }
+        append_run_loop(function, exit, where);
         break;
     }
     case StateOp::RemoveElement:
