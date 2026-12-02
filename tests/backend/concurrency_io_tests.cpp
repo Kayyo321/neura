@@ -2195,6 +2195,31 @@ NEURA_TEST(concurrency, the_first_of_several_request_arms_on_one_request_commits
     }
 }
 
+NEURA_TEST(concurrency, the_shadow_oracle_reports_a_difference_in_a_started_request) {
+    const auto& image = started_image(environment, "wait-take");
+    World world;
+    std::vector<std::string> reports;
+    nvm::TierShadowHooks hooks;
+    hooks.report = [&](const std::string& text) { reports.push_back(text); };
+    hooks.perturb = nvm::TierShadowHooks::Perturb::StartedRequest;
+    hooks.at_step = 0;
+    nvm::TierOptions options;
+    options.hint_after = options.search_after = options.region_after = options.native_after = 1;
+    nvm::TierCache cache(image, options);
+    nvm::RunLimits limits;
+    limits.tier = 2;
+    limits.tier_cache = &cache;
+    limits.tier_shadow = &hooks;
+    nvm::run(image, world.bind(image), std::vector<std::string>{}, limits, &world.clock);
+    check(hooks.perturbed, "the run's started request was perturbed");
+    check_equal(reports.size(), std::size_t{1}, "one report");
+    if (!reports.empty()) {
+        std::cout << reports.front();
+        check(reports.front().find("started host request 0 cancel sent") != std::string::npos,
+              "the report names the started request: " + reports.front());
+    }
+}
+
 NEURA_TEST(concurrency, the_assembler_refuses_a_request_arm_under_nvr_1_13) {
     std::ifstream file(environment.source_dir / "tests" / "backend" / "concurrency-io" / "started" /
                        "request-operations.nvra");

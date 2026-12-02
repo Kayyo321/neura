@@ -81,6 +81,9 @@ struct TierShadowHooks {
         ChannelBuffer,
         // The lowest-numbered task: one more committed select.
         TaskSelects,
+        // The lowest-numbered started host request (NVR 1.14): its
+        // cancel-sent flag flips.
+        StartedRequest,
     };
     Perturb perturb = Perturb::None;
     std::uint64_t at_step = 0;
