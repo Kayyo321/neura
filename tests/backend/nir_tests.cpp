@@ -1616,6 +1616,11 @@ export let Main = module : program.Entry (
     }
     rejected(other_primitive, "the fact for another primitive");
 
+    // A second fact for the same requirement and primitive: lowering attaches one.
+    auto repeated = honest;
+    repeated.symbols[victim].attributes.push_back(*find_attribute(repeated.symbols[victim], AttributeId::StaticImplements));
+    rejected(repeated, "a second fact for one requirement and primitive");
+
     // A fact whose requirement is not a requirement: the function itself.
     auto not_a_requirement = honest;
     for (auto& attribute : not_a_requirement.symbols[victim].attributes) {
@@ -1625,6 +1630,70 @@ export let Main = module : program.Entry (
         // The verifier refuses this one before the comparison does.
         const auto message = build_error(not_a_requirement);
         check(message.starts_with("E0706"), "the fact naming a function that is no requirement: got '" + message + "'");
+    }
+
+    // A function of the same name and signature in another library module: the
+    // library gets a module that is not Int16 and has `add(int16, int16) -> int16`,
+    // the program uses it, and the fact of Int8.add is copied onto it for int16
+    // (nothing implements Additive<int16>.add yet, so only the companion rule can
+    // refuse it). Only the companion module of int16 may carry it.
+    const auto shadowed = directory / "library";
+    fs::remove_all(shadowed);
+    fs::copy(library, shadowed, fs::copy_options::recursive);
+    std::ofstream(shadowed / "std" / "core" / "shadow.nra")
+        << "export let Shadow = module (\n    export let add = func(left: int16, right: int16) -> int16 => left + right;\n);\n";
+    const auto shadow_source = directory / "shadow.nra";
+    std::ofstream(shadow_source) << R"(let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let shadow = import:Std.Core.Shadow;
+let.promote _ = import:Std.Core.Arithmetic;
+
+let sum = func<T: Additive<T>>(items: T[]) -> T {
+    let total = T.zero();
+    for (let i = 0; i < items.length; i++) {
+        total = T.add(total, items[i]);
+    }
+    return total;
+};
+
+export let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let items: int8[] = [100, 20, 7];
+        let one: int16 = 1;
+        console.print_line(sum(items).to_string() + " " + shadow.add(one, one).to_string());
+        return program.ExitCode.Ok;
+    };
+);
+)";
+    const auto shadow_canonical = fs::canonical(shadow_source);
+    auto with_shadow = lower_sources({shadow_canonical}, {shadow_canonical.parent_path()}, fs::canonical(shadowed));
+    const auto shadow_error = [&](const IrProgram& program) -> std::string {
+        try {
+            check_artifact_library(shadow_canonical.string() + ".nir", write_nir(program), fs::canonical(shadowed));
+        } catch (const Diagnostic& error) {
+            return std::string(error.code()) + ": " + error.what();
+        }
+        return {};
+    };
+    check_equal(shadow_error(with_shadow), std::string(), "the artifact using the extra library module is accepted");
+    SymbolId fact_holder = no_symbol;
+    SymbolId clone = no_symbol;
+    for (SymbolId id = 0; id < with_shadow.symbols.size(); ++id) {
+        const auto& symbol = with_shadow.symbols[id];
+        if (symbol.kind != SymbolKind::Function || symbol.name != "add") continue;
+        const auto file = library_file(with_shadow, id);
+        if (file == "std/core/int8.nra" && find_attribute(symbol, AttributeId::StaticImplements)) fact_holder = id;
+        if (file == "std/core/shadow.nra") clone = id;
+    }
+    check(fact_holder != no_symbol && clone != no_symbol, "the program holds Int8.add with its fact and Shadow.add");
+    if (fact_holder != no_symbol && clone != no_symbol) {
+        auto fact = *find_attribute(with_shadow.symbols[fact_holder], AttributeId::StaticImplements);
+        fact.value.items[1].type = IrType{TypeKind::Integer, "int16", no_symbol, {}};
+        with_shadow.symbols[clone].attributes.push_back(std::move(fact));
+        const auto message = shadow_error(with_shadow);
+        check(message.starts_with("E0707"),
+              "the fact on a same-name, same-signature function of another library module: expected E0707, got '" +
+                  message + "'");
     }
     fs::remove_all(directory);
 }

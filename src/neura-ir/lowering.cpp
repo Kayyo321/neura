@@ -93,34 +93,6 @@ std::optional<IrType> primitive(std::string_view name) {
     return {};
 }
 
-struct PrimitiveWrapper {
-    std::string_view module;
-    std::string_view path;
-};
-
-std::optional<PrimitiveWrapper> primitive_wrapper(const IrType& type) {
-    static constexpr std::pair<std::string_view, PrimitiveWrapper> wrappers[] = {
-        {"bool", {"Bool", "std/core/bool.nra"}},
-        {"string", {"String", "std/core/string.nra"}},
-        {"int8", {"Int8", "std/core/int8.nra"}},
-        {"int16", {"Int16", "std/core/int16.nra"}},
-        {"int32", {"Int32", "std/core/int32.nra"}},
-        {"int64", {"Int64", "std/core/int64.nra"}},
-        {"uint8", {"UInt8", "std/core/u-int8.nra"}},
-        {"uint16", {"UInt16", "std/core/u-int16.nra"}},
-        {"uint32", {"UInt32", "std/core/u-int32.nra"}},
-        {"uint64", {"UInt64", "std/core/u-int64.nra"}},
-        {"float16", {"Float16", "std/core/float16.nra"}},
-        {"bfloat16", {"BFloat16", "std/core/b-float16.nra"}},
-        {"float32", {"Float32", "std/core/float32.nra"}},
-        {"float64", {"Float64", "std/core/float64.nra"}},
-    };
-    if (type.kind != TypeKind::Bool && type.kind != TypeKind::String &&
-        type.kind != TypeKind::Integer && type.kind != TypeKind::Float) return std::nullopt;
-    const auto found = std::ranges::find_if(wrappers, [&](const auto& entry) { return entry.first == type.name; });
-    return found == std::end(wrappers) ? std::nullopt : std::optional{found->second};
-}
-
 bool collection(const IrType& type) {
     return type.kind == TypeKind::Array || type.kind == TypeKind::List;
 }

@@ -311,18 +311,22 @@ std::string symbol_difference(const IrSymbol& a, const IrSymbol& b) {
 
 // Whether `extra`, an attribute the artifact's copy of library function
 // `implementation` has and the library file read from source does not, is a
-// conformance fact that lowering derives on demand (lowering_static.inc,
-// check_module_conformance: a primitive's companion is checked against a
-// contract only when a program asks, so that a program that asks nothing never
-// loads Std.Core.Arithmetic). It is accepted when it says what the library file
-// itself could say: a static.implements of an existing requirement of an
-// interface by an exported, non-generic function with a body, of the same name
-// and arity in a module, for a primitive, where each parameter and the result
-// is the requirement's own type with the interface's type parameters replaced by the primitive. A function cannot be made to
-// implement another's requirement, or for another primitive, this way.
-bool derived_conformance(const IrProgram& destination, const IrSymbol& implementation, const IrAttribute& extra,
+// conformance fact that lowering would derive (lowering_static.inc,
+// check_module_conformance, which attaches static.implements to a companion's
+// function only when a program asks whether the primitive conforms to a
+// contract, so that a program that asks nothing never loads Std.Core.Arithmetic).
+// The conditions are the ones check_module_conformance applies, with the
+// shared parts in conformance.hpp: the function is in the companion module of
+// that primitive; that companion declares a contract that is or extends the
+// requirement's interface (companion_declares); the requirement is a bodyless
+// static function of that interface and the function has its name and arity,
+// is exported, not generic, not variadic, and takes the primitive where the
+// requirement names a type parameter; and no other function already implements
+// that requirement for that primitive.
+bool derived_conformance(const IrProgram& destination, SymbolId implementation_id, const IrAttribute& extra,
                          std::size_t existing) {
     if (extra.id != AttributeId::StaticImplements || extra.value.items.size() != 2) return false;
+    const auto& implementation = destination.symbols[implementation_id];
     const auto requirement = extra.value.items[0].symbol;
     const auto& primitive = extra.value.items[1].type;
     if (requirement >= existing || !primitive_type(primitive)) return false;
@@ -335,8 +339,10 @@ bool derived_conformance(const IrProgram& destination, const IrSymbol& implement
     if (implementation.kind != SymbolKind::Function || !implementation.has_body || !implementation.exported ||
         !implementation.generics.empty() || implementation.variadic != VariadicKind::None ||
         implementation.name != required.name || implementation.owner >= destination.symbols.size() ||
-        destination.symbols[implementation.owner].kind != SymbolKind::Module ||
         implementation.parameters.size() != required.parameters.size())
+        return false;
+    if (!is_companion_of(destination, implementation.owner, primitive) ||
+        !companion_declares(destination, primitive, interface))
         return false;
     // The requirement's types may name the interface's type parameters, which
     // the implementation has replaced by the primitive, as in Result<T>.
@@ -355,7 +361,16 @@ bool derived_conformance(const IrProgram& destination, const IrSymbol& implement
             !fits(destination.symbols[implementation.parameters[i]].type, destination.symbols[required.parameters[i]].type))
             return false;
     }
-    return fits(implementation.type, required.type);
+    if (!fits(implementation.type, required.type)) return false;
+    // One implementation of a requirement for a primitive: lowering attaches
+    // it once (`attached`), so a second one is not what lowering derives.
+    for (SymbolId id = 0; id < destination.symbols.size(); ++id) {
+        for (const auto* other : find_attributes(destination.symbols[id], AttributeId::StaticImplements)) {
+            const auto& items = other->value.items;
+            if (items.size() == 2 && items[0].symbol == requirement && items[1].type == primitive) return false;
+        }
+    }
+    return true;
 }
 
 bool same_symbol(const IrSymbol& a, const IrSymbol& b, bool legacy_signatures) {
@@ -585,24 +600,27 @@ std::vector<SymbolId> link_ir(IrProgram& destination, IrProgram incoming, const 
         if (mapped < existing) {
             auto& previous = destination.symbols[mapped];
             // Conformance facts that lowering derives on demand may follow the
-            // attributes the library file has (derived_conformance).
-            std::vector<IrAttribute> derived;
-            if (symbol.attributes.size() > previous.attributes.size() &&
-                std::equal(previous.attributes.begin(), previous.attributes.end(), symbol.attributes.begin()) &&
-                std::all_of(symbol.attributes.begin() + static_cast<std::ptrdiff_t>(previous.attributes.size()),
-                            symbol.attributes.end(), [&](const IrAttribute& extra) {
-                                return derived_conformance(destination, previous, extra, existing);
-                            })) {
-                derived.assign(symbol.attributes.begin() + static_cast<std::ptrdiff_t>(previous.attributes.size()),
-                               symbol.attributes.end());
-                symbol.attributes.resize(previous.attributes.size());
+            // attributes the library file has (derived_conformance). Each
+            // accepted fact is added to the library symbol before the next is
+            // judged, so that a repeated one is seen; when one is refused the
+            // symbol goes back to the library file's own and the comparison
+            // below reports the difference.
+            const auto library_attributes = previous.attributes.size();
+            if (symbol.attributes.size() > library_attributes &&
+                std::equal(previous.attributes.begin(), previous.attributes.end(), symbol.attributes.begin())) {
+                for (auto i = library_attributes; i < symbol.attributes.size(); ++i) {
+                    if (!derived_conformance(destination, mapped, symbol.attributes[i], existing)) {
+                        previous.attributes.resize(library_attributes);
+                        break;
+                    }
+                    previous.attributes.push_back(symbol.attributes[i]);
+                }
             }
             if ((!previous.payload_names.empty() && !symbol.payload_names.empty() &&
                  previous.payload_names != symbol.payload_names) ||
                 !same_symbol(previous, symbol, trusted_metadata(mapped)))
                 conflict(import_site, previous.span.file, previous.name, symbol_difference(previous, symbol));
             if (previous.payload_names.empty()) previous.payload_names = symbol.payload_names;
-            for (auto& attribute : derived) previous.attributes.push_back(std::move(attribute));
         }
     }
 
