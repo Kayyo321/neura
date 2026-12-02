@@ -571,6 +571,48 @@ NEURA_TEST(nir, started_request_rules_hold_for_nir_input) {
     }
     check(thrown, "the build's verification refuses it");
 
+    // A select whose first arm's kind is not an integer literal, followed by a
+    // kind 4 arm on a forged handle: refused, not skipped.
+    {
+        auto forged = lower_files({concurrency / "started-join-arm.nra"});
+        bool placed = false;
+        for (auto& body : forged.bodies) {
+            std::function<void(std::vector<IrNode>&)> walk = [&](std::vector<IrNode>& nodes) {
+                for (auto& node : nodes) {
+                    if (!placed && node.op == IrOp::SchedulerCall && node.text == "select" &&
+                        node.operands.size() == 2) {
+                        IrNode load_kind = node.operands[1];
+                        load_kind.type = node.operands[0].type;
+                        IrNode forged_handle{};
+                        forged_handle.op = IrOp::Integer;
+                        forged_handle.text = "2";
+                        forged_handle.type = IrType{TypeKind::Integer, "uint64", no_symbol, {}};
+                        forged_handle.span = node.operands[0].span;
+                        IrNode request_kind = node.operands[0];
+                        request_kind.text = "4";
+                        node.operands = {load_kind, node.operands[1], request_kind, forged_handle};
+                        placed = true;
+                    }
+                    walk(node.operands);
+                    walk(node.body);
+                    walk(node.alternative);
+                }
+            };
+            walk(body.instructions);
+        }
+        check(placed, "the select was rewritten");
+        const auto issues = verify_started_requests(forged);
+        check(!issues.empty() && issues.front().message == "a select arm begins with its kind, a uint32 literal",
+              "a non-integer kind is reported, not the end of the check");
+        bool refused = false;
+        try {
+            require_valid_ir(forged, "before specialization");
+        } catch (const Diagnostic&) {
+            refused = true;
+        }
+        check(refused, "the build's verification refuses it");
+    }
+
     // A timer arm whose handle is not a Timer's
     // select_handle() (here, the Timer receiver itself) is refused too.
     auto timed = lower_files({concurrency / "programs" / "select-request-timer.nra"});

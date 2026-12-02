@@ -2043,7 +2043,12 @@ std::vector<VerificationIssue> verify_started_requests(const IrProgram& program)
             if (node.text != "select" && node.text != "select+default") return;
             for (std::size_t at = 0; at + 1 < node.operands.size();) {
                 const auto& kind = node.operands[at];
-                if (kind.op != IrOp::Integer) break;
+                // verify_ir refuses such an arm as well; this pass reports it
+                // itself, so that it never stops checking on its own reading.
+                if (kind.op != IrOp::Integer) {
+                    issues.push_back({kind.span, "a select arm begins with its kind, a uint32 literal"});
+                    break;
+                }
                 if (kind.text == "3" || kind.text == "4") {
                     const bool request = kind.text == "4";
                     const auto name = request ? std::string_view("Pending") : std::string_view("Timer");
