@@ -1983,6 +1983,11 @@ if(BUILD_TESTING AND NEURA_SDK)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/types/polymorphic-doubling.nra")
     set_tests_properties(specialization-growing-arguments PROPERTIES
         PASS_REGULAR_EXPRESSION "error\\[E0808\\]" TIMEOUT 60)
+    # Whether a type holds frame storage (E0473, E0477) is answered once per
+    # enum. Following each payload to a fixed depth took minutes on this test.
+    add_test(NAME lifetime-wide-recursive-enum COMMAND neura check
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/lifetime/accepted-wide-recursive-enum.nra")
+    set_tests_properties(lifetime-wide-recursive-enum PROPERTIES TIMEOUT 30)
     add_test(NAME laws-qualification COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/laws/qualification.py" "$<TARGET_FILE:neura>")
     add_test(NAME laws-proof-core COMMAND "${Python3_EXECUTABLE}"
