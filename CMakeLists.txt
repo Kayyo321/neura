@@ -1283,6 +1283,16 @@ if(BUILD_TESTING)
             COMMAND neura_kernel_tests ${suite} "${CMAKE_CURRENT_SOURCE_DIR}")
     endforeach()
 
+    # Every kernel of the table called with random and boundary arguments in
+    # exactly sized allocations, each call twice with other buffer contents
+    # (docs/design/MemorySafety031.md, gap 20). Under the address and
+    # undefined-behavior sanitizers it reports any access past a length, a
+    # capacity or a state; the long campaigns run by hand, in the fuzz slot.
+    add_executable(neura_kernel_fuzz tests/fuzz/kernel_fuzz.cpp)
+    target_link_libraries(neura_kernel_fuzz PRIVATE neura_kernels)
+    neura_target_defaults(neura_kernel_fuzz)
+    add_test(NAME kernel-fuzz COMMAND neura_kernel_fuzz run --seed 1 --iterations 200)
+
     # The platform layer, one entry per module, on every host.
     add_executable(neura_platform_tests tests/platform/platform_tests.cpp)
     target_link_libraries(neura_platform_tests PRIVATE neura_platform)
