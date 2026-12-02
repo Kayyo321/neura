@@ -391,6 +391,13 @@ Replay replay_tasks(const nvr::Image& image, const Trace& expected, std::span<co
                                                                                     : ", which the run did not do"));
                     }
                     const auto& entry = expected.entries[recorded.request];
+                    // Error 15 means that a cancel reached the operation, so
+                    // it needs a cancel the run sent.
+                    if (!entry.completion.success && !entry.completion.exit_status && entry.completion.value.bits == 15 &&
+                        !found->second.cancelled) {
+                        return fail(name_of(recorded.request) + " is answered with error 15 (Cancelled) at tick " +
+                                    std::to_string(tick) + ", but the run never cancelled it");
+                    }
                     if (entry.abandoned) {
                         return fail(what + " at tick " + std::to_string(tick) + " names an abandoned request");
                     }
@@ -427,16 +434,16 @@ Replay replay_tasks(const nvr::Image& image, const Trace& expected, std::span<co
         break;
     }
     if (result.trace.entries.size() != expected.entries.size()) {
-        // A trace whose held-answer limit differs from the recording's ends
-        // the run early at a HeapLimit trap: name the limit it replayed with.
+        // Say how the run ended, which is what an edited answer or limit
+        // changed, and name a held-answer limit the trace set.
         std::string held;
         if (expected.settings && expected.settings->max_held_answer_cells != 0) {
-            held = "; the run ended with " + describe(result.trace.outcome) +
-                   " under the trace's max-held-answer-cells " +
+            held = " under the trace's max-held-answer-cells " +
                    std::to_string(expected.settings->max_held_answer_cells);
         }
         return fail("the run made " + std::to_string(result.trace.entries.size()) + " of " +
-                    std::to_string(expected.entries.size()) + " recorded requests" + held);
+                    std::to_string(expected.entries.size()) + " recorded requests; the run ended with " +
+                    describe(result.trace.outcome) + held);
     }
     if (cursor != expected.events.size()) {
         const auto& next = expected.events[cursor];

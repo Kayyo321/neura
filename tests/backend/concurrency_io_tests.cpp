@@ -2337,8 +2337,18 @@ NEURA_TEST(concurrency, the_held_answer_limit_drops_an_answer_that_would_pass_it
         trace.settings->max_held_answer_cells = 5;
         const auto stricter = nvm::replay(started_image(environment, "hold-loop"), trace, std::vector<std::string>{}, {});
         check(!stricter.matches && stricter.difference.find("under the trace's max-held-answer-cells 5") !=
-                                       std::string::npos,
-              "hold-loop: a trace edited to limit 5 names it: " + stricter.difference);
+                                       std::string::npos &&
+                  stricter.difference.find("; the run ended with ") != std::string::npos,
+              "hold-loop: a trace edited to limit 5 names it and how the run ended: " + stricter.difference);
+        // An answer edited to error 15 (Cancelled) for a request the run never
+        // cancelled: a divergence, since error 15 means a cancel reached it.
+        auto uncancelled = nvm::read_trace(run.text);
+        uncancelled.entries.front().completion = HostCompletion::failed(nvm::HostValue{15, {}, {}});
+        const auto refused = nvm::replay(started_image(environment, "hold-loop"), uncancelled,
+                                         std::vector<std::string>{}, {});
+        check(!refused.matches && refused.difference.find("is answered with error 15 (Cancelled)") != std::string::npos &&
+                  refused.difference.find("but the run never cancelled it") != std::string::npos,
+              "hold-loop: error 15 without a cancel diverges: " + refused.difference);
     }
     {
         nvm::RunLimits limits;

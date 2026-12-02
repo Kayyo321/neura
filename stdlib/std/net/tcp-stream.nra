@@ -104,7 +104,10 @@ export let TcpStream = module (
                         if (count <= 0) {
                             return Result<Unit>.Err(bytes.no_progress("stream write failed", handle.address));
                         }
-                        if (count >= remaining.length) {
+                        if (count > remaining.length) {
+                            return write_overcount(count, remaining.length);
+                        }
+                        if (count == remaining.length) {
                             return bytes.ok();
                         }
                         written = written + count;
