@@ -1,6 +1,7 @@
 #pragma once
 
 #include "class_hooks.hpp"
+#include "containment.hpp"
 
 #include <cstddef>
 #include <map>
@@ -64,6 +65,10 @@ struct ValueLayout {
 // gain or lose symbols while this object is in use.
 class ValueLayouts {
 public:
+    // Each payload that recursive_payloads names (one whose type holds its
+    // own enum by value) is one box word, a reference to a heap object that
+    // holds the payload's value words, so every enum has a finite layout
+    // (docs/lang/Types.md, "Recursive enums").
     explicit ValueLayouts(const IrProgram& program);
 
     // True when a value of `type` is stored as value words rather than as
@@ -72,17 +77,19 @@ public:
 
     // The value words a value of `type` occupies: one for a type that is not
     // inline. The count saturates at 2^32, so a hostile type cannot overflow
-    // it. Throws E0448 for an enum that contains itself.
+    // it.
     std::size_t value_words(const IrType& type);
 
     // The layout of `type`. A caller checks value_words against the inline
     // limit first; the layout of a larger type is never built. Throws E0802
-    // for a tuple without elements and E0448 for an enum that contains
-    // itself.
+    // for a tuple without elements.
     const ValueLayout& layout(const IrType& type, const Span& where);
 
     // The variants of an enum, in ordinal order.
     const std::vector<SymbolId>& variants(SymbolId enumeration) const;
+
+    // True when payload `payload` of `variant` is stored as a box word.
+    bool boxed(SymbolId variant, std::size_t payload) const;
 
     // The pool of a word's type: two words share a pool exactly when they
     // have the same NVR type, except that a collection of inline values of
@@ -103,7 +110,17 @@ private:
     std::map<SymbolId, Counts> enum_counts_;
     std::map<std::string, ValueLayout> layouts_;
     std::set<SymbolId> active_;
+    std::set<RecursivePayload> boxed_;
 };
+
+// The word that stands for a boxed payload of type `payload`: a reference to
+// the heap object that holds the payload's value words. It is an object type
+// with no symbol, named "$box", whose one argument is the payload type, so no
+// class type is ever equal to it.
+IrType box_word(const IrType& payload);
+
+// The payload type of a box word, or nullptr for any other type.
+const IrType* boxed_payload(const IrType& word);
 
 // A key that identifies an IR type exactly.
 std::string type_identity(const IrType& type);

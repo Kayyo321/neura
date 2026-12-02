@@ -13,6 +13,13 @@ struct SpecializationLimits {
     std::size_t max_depth = 32;
     // Class and function instances in one program.
     std::size_t max_instances = 4096;
+    // Parts of the type arguments of one instance: each type counts with
+    // each of its arguments, at any depth, as in [T, T] with three, and an
+    // instance type counts with its own type arguments, so W<[T, T]> has
+    // four. A specialization whose arguments keep growing, such as an enum
+    // E<T> holding E<[T, T]> or E<W<[T, T]>>, stops here before its types
+    // grow exponentially.
+    std::size_t max_type_size = 4096;
 };
 
 // Generic specialization (monomorphization). Every generic class and
@@ -29,7 +36,7 @@ struct SpecializationLimits {
 // listings can still name them.
 //
 // The program must be verified first. Throws a Diagnostic at the
-// instantiating site when the nesting or instance limit is exceeded.
+// instantiating site when the nesting, size or instance limit is exceeded.
 void specialize(IrProgram& program, const SpecializationLimits& limits = {});
 
 } // namespace neura

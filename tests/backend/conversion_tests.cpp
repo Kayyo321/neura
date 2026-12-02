@@ -16,7 +16,6 @@
 #include "neura-ir/specialize.hpp"
 #include "neura-ir/reference_storage.hpp"
 #include "neura-ir/inline_limit.hpp"
-#include "neura-ir/containment.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -742,7 +741,6 @@ NEURA_TEST(conversion, payload_enums_are_value_words) {
     auto specialized = compiled.program;
     materialize_reference_storage(specialized);
     specialize(specialized);
-    check_containment(specialized);
     check_inline_limit(specialized);
     optimize(specialized);
     backend::ConversionOptions options;
