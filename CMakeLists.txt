@@ -1656,13 +1656,17 @@ if(BUILD_TESTING AND NEURA_SDK)
         if(NEURA_ENABLE_SERVER_TLS)
             list(APPEND NEURA_SERVER_HOST_TEST_OPTIONS --tls --openssl "${NEURA_SERVER_TEST_OPENSSL}")
         endif()
-        # The curl of the HTTPS and HTTP/2 cases. A build with HTTP/2 needs a curl
+        # The curl of the HTTPS and HTTP/2 cases. A build with HTTP/2 wants a curl
         # that has it (`curl --version` lists HTTP2 among its Features): the first
         # curl on a PATH may not (Windows' own curl.exe is Schannel without
-        # nghttp2). Every curl on the PATH is tried in order, then Git for
-        # Windows' mingw64 one; -DNEURA_SERVER_TEST_CURL=<path> names the one to
-        # use and is checked the same way. Without a usable curl the curl cases
-        # are skipped, with a status line.
+        # nghttp2). Every curl on the PATH is tried in order, then (Windows) the
+        # curls of MSYS2 and Git for Windows; the first with HTTP2 is used.
+        # -DNEURA_SERVER_TEST_CURL=<path> names the only candidate. When no
+        # candidate has HTTP2, a build on Windows uses the first curl that runs
+        # and passes --curl-no-http2, so the test skips exactly the checks that
+        # need curl's HTTP/2 (docs/ContinuousIntegration.md); elsewhere the curl
+        # cases are skipped altogether, and Tier 1's Linux job requires a curl
+        # with HTTP/2. NEURA_SERVER_TEST_CURL_HTTP2 records which it is.
         set(NEURA_SERVER_TEST_CURL "" CACHE FILEPATH "curl for the server host test (empty: search the PATH)")
         set(neura_curl_candidates)
         if(NEURA_SERVER_TEST_CURL)
@@ -1674,10 +1678,16 @@ if(BUILD_TESTING AND NEURA_SDK)
             endforeach()
             if(WIN32)
                 file(TO_CMAKE_PATH "$ENV{ProgramFiles}" neura_program_files)
-                list(APPEND neura_curl_candidates "${neura_program_files}/Git/mingw64/bin/curl.exe")
+                foreach(directory IN ITEMS C:/msys64/usr/bin C:/msys64/mingw64/bin C:/msys64/ucrt64/bin
+                        "${neura_program_files}/Git/ucrt64/bin" "${neura_program_files}/Git/mingw64/bin"
+                        "${neura_program_files}/Git/usr/bin")
+                    list(APPEND neura_curl_candidates "${directory}/curl.exe")
+                endforeach()
             endif()
         endif()
         set(neura_server_test_curl)
+        set(neura_server_test_curl_http2 OFF)
+        set(neura_first_working_curl)
         foreach(candidate IN LISTS neura_curl_candidates)
             if(NOT EXISTS "${candidate}" OR IS_DIRECTORY "${candidate}")
                 continue()
@@ -1687,16 +1697,27 @@ if(BUILD_TESTING AND NEURA_SDK)
             if(NOT neura_curl_status EQUAL 0)
                 continue()
             endif()
-            if(NOT NEURA_ENABLE_SERVER_HTTP2 OR neura_curl_version MATCHES "Features:[^\n]* HTTP2")
+            if(NOT neura_first_working_curl)
+                set(neura_first_working_curl "${candidate}")
+            endif()
+            if(neura_curl_version MATCHES "Features:[^\n]* HTTP2")
                 set(neura_server_test_curl "${candidate}")
+                set(neura_server_test_curl_http2 ON)
                 break()
             endif()
         endforeach()
-        # The curl in use, for a CI step that must fail instead of skip.
+        if(NOT neura_server_test_curl AND neura_first_working_curl AND (WIN32 OR NOT NEURA_ENABLE_SERVER_HTTP2))
+            set(neura_server_test_curl "${neura_first_working_curl}")
+        endif()
+        # The curl in use and whether it has HTTP/2, for the CI steps that report or require them.
         set(NEURA_SERVER_TEST_CURL_USED "${neura_server_test_curl}" CACHE INTERNAL "The curl the server host test uses" FORCE)
+        set(NEURA_SERVER_TEST_CURL_HTTP2 "${neura_server_test_curl_http2}" CACHE INTERNAL "That curl has HTTP/2" FORCE)
         if(neura_server_test_curl)
-            message(STATUS "Server host test curl: ${neura_server_test_curl}")
+            message(STATUS "Server host test curl: ${neura_server_test_curl} (HTTP/2: ${neura_server_test_curl_http2})")
             list(APPEND NEURA_SERVER_HOST_TEST_OPTIONS --curl "${neura_server_test_curl}")
+            if(NEURA_ENABLE_SERVER_HTTP2 AND NOT neura_server_test_curl_http2)
+                list(APPEND NEURA_SERVER_HOST_TEST_OPTIONS --curl-no-http2)
+            endif()
         else()
             message(STATUS "Server host test curl: none usable, so the curl cases are skipped "
                 "(a build with HTTP/2 needs a curl whose Features list HTTP2)")

@@ -979,13 +979,16 @@ def test_tls(args, image):
             check(result.returncode == 0 and result.stdout == "curl body", f"curl POST: {result.stdout!r}")
             # curl --http2 offers h2 and http/1.1 by ALPN. A build with
             # HTTP/2 selects h2 (decision 9 as amended), one without it
-            # http/1.1.
+            # http/1.1. A curl without HTTP/2 (--curl-no-http2) cannot ask.
             expected = "2" if args.http2_client else "1.1"
-            result = subprocess.run([args.curl, "-sS", "--http2", "--cacert", str(certificate), "-o", os.devnull,
-                                     "-w", "%{http_version}", f"https://127.0.0.1:{host.ports['https']}/hello"],
-                                    capture_output=True, text=True, timeout=30)
-            check(result.returncode == 0 and result.stdout == expected,
-                  f"curl --http2 negotiates {expected}: {result.stdout!r} {result.stderr}")
+            if args.curl_no_http2:
+                print("SKIP: curl --http2 negotiates: this curl has no HTTP/2 (docs/ContinuousIntegration.md)", flush=True)
+            else:
+                result = subprocess.run([args.curl, "-sS", "--http2", "--cacert", str(certificate), "-o", os.devnull,
+                                         "-w", "%{http_version}", f"https://127.0.0.1:{host.ports['https']}/hello"],
+                                        capture_output=True, text=True, timeout=30)
+                check(result.returncode == 0 and result.stdout == expected,
+                      f"curl --http2 negotiates {expected}: {result.stdout!r} {result.stderr}")
         # A plain HTTP request on the TLS port fails the handshake and leaves the host serving.
         raw(host.ports["https"], b"GET / HTTP/1.1\r\nHost: t\r\n\r\n", timeout=3)
         status, _, _ = request(host.port, "GET", "/hello")
@@ -1027,6 +1030,10 @@ def test_http2_curl(args, image):
         return
     if not args.curl:
         print("skipped: no curl")
+        return
+    if args.curl_no_http2:
+        print("SKIP: test_http2_curl: this curl has no HTTP/2, and every check here is curl's HTTP/2 or "
+              "--http1.1 beside it (docs/ContinuousIntegration.md)", flush=True)
         return
     if args.tls:
         certificate, key = tls_material(args, "h2-tls")
@@ -1198,7 +1205,9 @@ def test_http2_reload(args, image):
                 break
             time.sleep(0.2)
         check("ALPN protocol: h2" in after and "CN=second" in after, "h2 with the reloaded certificate")
-        if args.curl:
+        if args.curl and args.curl_no_http2:
+            print("SKIP: test_http2_reload: curl --http2 after the reload: this curl has no HTTP/2", flush=True)
+        elif args.curl:
             code, version, body = curl_version(args, f"https://127.0.0.1:{port}/hello", "--http2", cafile=fresh)
             check(code == 0 and version == "2" and body == "hello from https\n", f"h2 after SIGHUP: {code} {version}")
     finally:
@@ -1214,6 +1223,8 @@ def main():
     parser.add_argument("--work", required=True)
     parser.add_argument("--openssl")
     parser.add_argument("--curl")
+    parser.add_argument("--curl-no-http2", action="store_true",
+                        help="the curl has no HTTP/2 (a Windows runner): skip the checks that need it")
     parser.add_argument("--tls", action="store_true")
     parser.add_argument("--fault-preload", help="tests/server/host_fault_preload.cpp built as a shared object (Linux)")
     parser.add_argument("--only")

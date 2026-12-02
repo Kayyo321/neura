@@ -112,6 +112,15 @@ jobs:
           "-DNEURA_SERVER_TEST_OPENSSL=$HOME/server-components/openssl/bin/openssl"
           -DNEURA_TEST_TIMEOUT_SCALE=3
 
+      # The server host test's curl cases need a curl with HTTP/2 (the runner
+      # image has one); an image without it is a regression, not a skip.
+      - name: Require a curl with HTTP/2
+        run: |
+          grep -q '^NEURA_SERVER_TEST_CURL_HTTP2:INTERNAL=ON$' build/CMakeCache.txt || {
+            echo "::error::CMake found no curl with HTTP/2 on this runner (NEURA_SERVER_TEST_CURL_USED: $(sed -n 's/^NEURA_SERVER_TEST_CURL_USED:INTERNAL=//p' build/CMakeCache.txt))"
+            exit 1
+          }
+
       # The configured CTest inventory, for the expected-inventory check
       # (docs/ContinuousIntegration.md, "Test inventories").
       - name: Save the test inventory
@@ -475,18 +484,25 @@ jobs:
           Get-Content -LiteralPath "$env:NEURA_SERVER_COMPONENTS\components.txt"
           Get-Content -LiteralPath "$env:NEURA_SERVER_COMPONENTS\components.txt" | Select-String '^openssl-assembler' |
             ForEach-Object { "Server components: $($_.Line)" } | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
-      # The server host test's curl cases need a curl with HTTP/2; Windows' own
-      # curl.exe (Schannel) has none, and CMake would take the first curl on the
-      # PATH. This step lists every curl.exe the runner has with its version (the
-      # list is in the log whatever is chosen), picks the first whose Features
-      # include HTTP2, passes it to the preset (NEURA_SERVER_TEST_CURL) and
-      # fails the job when there is none, instead of skipping the curl cases.
+      # The server host test's curl cases that need HTTP/2 want a curl that has
+      # it. The runner's curls (Windows' own curl.exe and Git's, both Schannel)
+      # have none so far. This step only gathers facts and never ends the job: it
+      # lists every curl.exe it can find with its version (whatever is chosen),
+      # picks the first whose Features include HTTP2 and passes it to the preset
+      # (NEURA_SERVER_TEST_CURL). With none, CMake takes the first curl that runs
+      # and the test skips only the checks that need curl's HTTP/2 (the next
+      # step says which, as a warning).
       - name: Find a curl with HTTP/2
         shell: pwsh
         run: |
           $candidates = @(Get-Command curl.exe -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
-          $git = Join-Path $env:ProgramFiles 'Git\mingw64\bin\curl.exe'
-          if ((Test-Path -LiteralPath $git) -and ($candidates -notcontains $git)) { $candidates += $git }
+          $extra = @('C:\msys64\usr\bin', 'C:\msys64\mingw64\bin', 'C:\msys64\ucrt64\bin',
+                     (Join-Path $env:ProgramFiles 'Git\ucrt64\bin'), (Join-Path $env:ProgramFiles 'Git\mingw64\bin'),
+                     (Join-Path $env:ProgramFiles 'Git\usr\bin'))
+          foreach ($directory in $extra) {
+            $path = "$directory\curl.exe"
+            if ((Test-Path -LiteralPath $path) -and ($candidates -notcontains $path)) { $candidates += $path }
+          }
           $chosen = $null
           foreach ($candidate in $candidates) {
             $version = (& $candidate --version 2>&1 | Out-String).TrimEnd()
@@ -494,27 +510,36 @@ jobs:
             $version
             if (-not $chosen -and $version -match '(?m)^Features:.*\bHTTP2\b') { $chosen = $candidate }
           }
-          if (-not $chosen) {
-            "::error::none of the curl.exe candidates ($($candidates -join ', ')) lists HTTP2 among its Features"
-            exit 1
+          if ($chosen) {
+            "Server host test curl: $chosen (HTTP/2)" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+            if ((& $chosen --version | Select-Object -First 1) -notmatch 'OpenSSL') {
+              "::warning::$chosen does not report OpenSSL on its first line; --cacert with a PEM file may not work with its TLS backend"
+            }
+            "NEURA_SERVER_TEST_CURL=$chosen" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          } else {
+            "Server host test curl: none of $($candidates.Count) candidates ($($candidates -join ', ')) lists HTTP2" |
+              Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           }
-          "Server host test curl: $chosen"
-          "Server host test curl: $chosen" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
-          if ((& $chosen --version | Select-Object -First 1) -notmatch 'OpenSSL') {
-            "::warning::$chosen does not report OpenSSL on its first line; --cacert with a PEM file may not work with its TLS backend"
-          }
-          "NEURA_SERVER_TEST_CURL=$chosen" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Configure
         run: cmake --preset windows-msvc-tls -DNEURA_TEST_TIMEOUT_SCALE=12
-      - name: Require the curl with HTTP/2
+      # Which curl the server host test uses and whether the HTTP/2 checks that
+      # need curl run; never fails the job (docs/ContinuousIntegration.md).
+      - name: Report the curl cases
         shell: pwsh
         run: |
-          $line = Select-String -LiteralPath build-windows-msvc-tls/CMakeCache.txt -Pattern '^NEURA_SERVER_TEST_CURL_USED:[A-Z]*=(.*)$'
-          $value = if ($line) { $line.Matches[0].Groups[1].Value } else { '' }
-          "NEURA_SERVER_TEST_CURL_USED: $value"
-          if (-not $value) {
-            "::error::CMake did not accept $env:NEURA_SERVER_TEST_CURL as the server host test's curl; the curl cases would be skipped"
-            exit 1
+          function Cached($name) {
+            $line = Select-String -LiteralPath build-windows-msvc-tls/CMakeCache.txt -Pattern "^${name}:[A-Z]*=(.*)$"
+            if ($line) { $line.Matches[0].Groups[1].Value } else { '' }
+          }
+          $curl = Cached 'NEURA_SERVER_TEST_CURL_USED'
+          $http2 = Cached 'NEURA_SERVER_TEST_CURL_HTTP2'
+          "curl: $curl, HTTP/2: $http2"
+          if ($curl -and $http2 -eq 'ON') {
+            "Server host test curl cases: all run (curl with HTTP/2: $curl)" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          } else {
+            $skipped = 'SKIPPED on this runner (no curl has HTTP/2): test_http2_curl of server-host and server-host-h2c, the "curl --http2 negotiates" check of test_tls and the curl check of test_http2_reload. The HTTPS curl checks that need no HTTP/2 run with: ' + $(if ($curl) { $curl } else { 'no curl (all curl checks skipped)' })
+            "::warning::$skipped"
+            $skipped | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           }
       # FindOpenSSL on MSVC caches the libraries as SSL_EAY_RELEASE and
       # LIB_EAY_RELEASE; OPENSSL_SSL_LIBRARY is an ordinary variable there.
