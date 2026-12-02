@@ -810,6 +810,42 @@ let App = module:program.Entry (
         self.assertEqual(self.client.event('exited')['exitCode'], 0)
         self.client.event('terminated')
 
+    def test_recursive_enum_launches_and_stops(self):
+        # The debugger builds through its own pipeline (src/tooling/debug.cpp),
+        # which boxes a recursive enum's payloads as `neura build` does
+        # (docs/lang/Types.md, "Recursive enums").
+        source = """let program = import:Std.Program;
+let console = import:Std.Io.Console;
+let Tree = enum (Leaf(int), Node(Tree, Tree));
+let sum = func(tree: Tree) -> int => match (tree) {
+    Tree.Leaf(value) => value,
+    Tree.Node(left, right) => sum(left) + sum(right),
+};
+let App = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let tree = Tree.Node(Tree.Leaf(1), Tree.Node(Tree.Leaf(2), Tree.Leaf(3)));
+        let total = sum(tree);
+        let doubled = total * 2;
+        console.print_line(doubled.to_string() + " " + tree.to_string());
+        return program.ExitCode.Ok;
+    };
+);
+"""
+        path = self.source('tree.nra', source)
+        self.launch(path)
+        result = self.client.request('setBreakpoints', {'source': {'path': str(path)}, 'breakpoints': [{'line': 12}]})
+        self.assertTrue(result['breakpoints'][0]['verified'])
+        self.client.request('configurationDone')
+        self.assertEqual(self.client.event('stopped')['reason'], 'breakpoint')
+        frame = self.frame()
+        self.assertEqual(frame['line'], 12)
+        self.assertEqual(self.client.request('evaluate', {'frameId': frame['id'], 'expression': 'total'})['result'], '6')
+        self.client.request('continue')
+        self.assertEqual(self.client.event('exited')['exitCode'], 0)
+        self.client.event('terminated')
+        outputs = [e['body']['output'] for e in self.client.events if e.get('event') == 'output']
+        self.assertIn('12 Node(Leaf(1), Node(Leaf(2), Leaf(3)))\n', ''.join(outputs))
+
     def test_trap_inspection_and_no_reverse_debug_claim(self):
         path = self.source('trap.nra', '''let program = import:Std.Program;
 let App = module:program.Entry (

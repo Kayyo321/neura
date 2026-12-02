@@ -4,26 +4,35 @@
 #include "util/diagnostic.hpp"
 
 #include <algorithm>
+#include <set>
 #include <string>
 
 namespace neura {
 namespace {
 
 // Storage that belongs to the frame: an array, a primitive reference, or a
-// tuple or enum that holds one (lowering_lifetime.inc keeps the same rule).
-bool frame_owned(const IrProgram& program, const IrType& type, unsigned depth = 0) {
-    if (depth > 8) return false;
+// tuple or enum that holds one at any depth (lowering_lifetime.inc keeps the
+// same rule). Each enum's variants are read once per question, so the answer
+// is whether such storage is reachable, whatever the depth or the order of
+// the payloads, and a recursive enum ends.
+bool frame_owned(const IrProgram& program, const IrType& type, std::set<SymbolId>& expanded) {
     if (type.kind == TypeKind::Array || is_primitive_reference(type)) return true;
     if (type.kind != TypeKind::Tuple && type.kind != TypeKind::Enum) return false;
-    if (std::ranges::any_of(type.arguments, [&](const IrType& item) { return frame_owned(program, item, depth + 1); }))
+    if (std::ranges::any_of(type.arguments, [&](const IrType& item) { return frame_owned(program, item, expanded); }))
         return true;
-    if (type.kind == TypeKind::Enum && type.symbol < program.symbols.size() && type.arguments.empty())
+    if (type.kind == TypeKind::Enum && type.symbol < program.symbols.size() && type.arguments.empty() &&
+        expanded.insert(type.symbol).second)
         for (const auto& item : program.symbols)
             if (item.kind == SymbolKind::Variant && item.owner == type.symbol &&
                 std::ranges::any_of(item.payload_types,
-                                    [&](const IrType& payload) { return frame_owned(program, payload, depth + 1); }))
+                                    [&](const IrType& payload) { return frame_owned(program, payload, expanded); }))
                 return true;
     return false;
+}
+
+bool frame_owned(const IrProgram& program, const IrType& type) {
+    std::set<SymbolId> expanded;
+    return frame_owned(program, type, expanded);
 }
 
 std::string type_text(const IrProgram& program, const IrType& type) {

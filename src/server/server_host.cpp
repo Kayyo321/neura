@@ -31,13 +31,17 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <random>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "platform/host_memory.hpp"
 
 #ifdef _WIN32
 // The Windows host (docs/design/Windows030.md, W27): workers start with exec
@@ -2096,6 +2100,9 @@ bool prepare_windows_process() {
 } // namespace
 
 int main(int argc, char** argv) {
+    // The host, its zygote and its request workers (docs/runtime/NVM.md,
+    // "Host memory"); a worker's run installs it too (runner::run).
+    neura::platform::end_process_when_host_memory_runs_out();
 #ifdef _WIN32
     if (!prepare_windows_process()) {
         std::cerr << "neura: Neura needs Windows 10 version 2004 or later\n";
@@ -2133,6 +2140,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         return serve(std::move(options), argv[0]);
+    } catch (const std::bad_array_new_length& error) {
+        // A size the runtime should have refused first: a bug, status 70
+        // (docs/runtime/NVM.md, "Host memory").
+        neura::platform::exit_on_internal_error(error.what());
+    } catch (const std::bad_alloc&) {
+        neura::platform::exit_out_of_host_memory();
+    } catch (const std::length_error& error) {
+        neura::platform::exit_on_internal_error(error.what());
     } catch (const std::exception& error) {
         std::cerr << "neura-server-host: " << error.what() << '\n';
         return 1;

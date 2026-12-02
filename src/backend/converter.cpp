@@ -16,7 +16,6 @@
 #include "neura-ir/class_hooks.hpp"
 #include "neura-ir/float.hpp"
 #include "neura-ir/host_binding.hpp"
-#include "neura-ir/containment.hpp"
 #include "neura-ir/initialization_order.hpp"
 #include "neura-ir/inline_limit.hpp"
 #include "neura-ir/integer.hpp"
@@ -192,6 +191,12 @@ private:
     Operand box(const IrType& value, Values words, const Span& span);
     Values unbox(const IrType& value, Operand handle, const Span& span);
     Operand box_words(const IrType& value, const Values& words, std::size_t& cursor, const Span& span);
+    // A boxed payload of a recursive enum (docs/Backend.md, "Recursive
+    // enums"): the object that holds the payload's words, and those words
+    // read back. The words must be in slots already.
+    Operand box_payload(const IrType& payload, const Values& words, const Span& span);
+    Values unbox_payload(const IrType& payload, Operand handle, const std::vector<std::size_t>& positions,
+                         const Span& span);
     // A scheduler operation (NVR 1.5). `target` is the function of a spawn.
     Operand scheduler(nvr::SchedulerOp operation, std::uint32_t target, std::vector<Operand> arguments,
                       std::uint32_t result_type, const Span& span);
@@ -406,6 +411,7 @@ public:
     // collection element by element as objects, so it cannot cross a host
     // call or a callback unconverted.
     bool holds_collection_of_inline(const IrType& type, const Span& where);
+    bool holds_collection_of_inline(const IrType& type, const Span& where, std::set<std::string>& visited);
     // The heap layout of an inline value that crosses a one-word runtime
     // boundary: a channel message, a task result, a host call, a kernel
     // result. The value is otherwise a run of value words (word_types),
@@ -421,6 +427,13 @@ public:
     // or an aggregate of its words for an inline value of two or more.
     std::uint32_t element_type(const IrType& element, const Span& where);
     std::uint32_t aggregate_type(const std::vector<std::uint32_t>& components, bool class_reference);
+    // True when payload `position` of `variant` is one box word: its type
+    // holds its own enum by value (ValueLayouts::boxed).
+    bool boxed(SymbolId variant, std::size_t position) const { return value_layouts_.boxed(variant, position); }
+    // The object type of a boxed payload: one field for each of the
+    // payload's value words, a box word among them a reference to another
+    // payload box. An enum payload uses the enum's own box layout.
+    std::uint32_t payload_box_type(const IrType& payload, const Span& where);
     // The positions among an enum's words of payload `position` of `variant`.
     const std::vector<std::size_t>& payload_words(const IrType& enumeration, SymbolId variant, std::size_t position,
                                                   const Span& where);
@@ -531,6 +544,9 @@ private:
     std::map<SymbolId, std::uint32_t> layouts_;
     std::optional<std::uint32_t> empty_root_layout_;
     std::vector<std::pair<IrType, std::uint32_t>> box_layouts_;
+    // The flat boxes of tuple payloads of recursive enums: one field per
+    // value word, unlike the boundary box of the same tuple (box_layouts_).
+    std::vector<std::pair<IrType, std::uint32_t>> payload_boxes_;
     std::map<std::vector<std::uint32_t>, std::uint32_t> aggregates_;
     std::map<std::vector<std::uint32_t>, std::uint32_t> reference_aggregates_;
     // The aggregate element type of each inline element type, and those whose
@@ -668,6 +684,8 @@ std::uint32_t Converter::type_of(const IrType& type, const Span& where) {
             }
             return type_index({nvr::TypeKind::Object, 0, *empty_root_layout_});
         }
+        // A boxed payload's word refers to the object that holds its words.
+        if (const auto* payload = boxed_payload(type)) return payload_box_type(*payload, where);
         if (!type.arguments.empty() || !symbol(type.symbol).generics.empty()) {
             throw Diagnostic(where, "generic class '" + symbol(type.symbol).name +
                                         "' is not supported: IRtoNeuronConversion does not specialize generics")
@@ -772,13 +790,23 @@ const std::vector<std::size_t>& Converter::payload_words(const IrType& enumerati
 }
 
 bool Converter::holds_collection_of_inline(const IrType& type, const Span& where) {
+    std::set<std::string> visited;
+    return holds_collection_of_inline(type, where, visited);
+}
+
+bool Converter::holds_collection_of_inline(const IrType& type, const Span& where, std::set<std::string>& visited) {
     if (inline_value(type)) {
+        // A recursive enum holds itself through a boxed payload; what the
+        // payload holds is already being asked about.
+        if (!visited.insert(type_identity(type)).second) return false;
         const auto parts = value_layout(type, where).parts;
-        return std::ranges::any_of(parts, [&](const IrType& part) { return holds_collection_of_inline(part, where); });
+        return std::ranges::any_of(parts, [&](const IrType& part) {
+            return holds_collection_of_inline(part, where, visited);
+        });
     }
     if (type.kind != TypeKind::Array && type.kind != TypeKind::List) return false;
     const auto& element = type.arguments.front();
-    return inline_value(element) || holds_collection_of_inline(element, where);
+    return inline_value(element) || holds_collection_of_inline(element, where, visited);
 }
 
 std::uint32_t Converter::box_layout(const IrType& type, const Span& where) {
@@ -799,6 +827,22 @@ std::uint32_t Converter::box_layout(const IrType& type, const Span& where) {
 
 std::uint32_t Converter::boxed_type(const IrType& value, const Span& where) {
     return type_index({nvr::TypeKind::Object, 0, box_layout(value, where)});
+}
+
+std::uint32_t Converter::payload_box_type(const IrType& payload, const Span& where) {
+    // An enum's box layout is already one field per value word.
+    if (payload.kind != TypeKind::Tuple) return boxed_type(payload, where);
+    const auto existing = std::ranges::find(payload_boxes_, payload, &std::pair<IrType, std::uint32_t>::first);
+    if (existing != payload_boxes_.end()) return type_index({nvr::TypeKind::Object, 0, existing->second});
+    // Reserve the index first: a field may be a box word of this payload.
+    const auto words = value_layout(payload, where).words;
+    const auto index = static_cast<std::uint32_t>(image_.layouts.size());
+    payload_boxes_.emplace_back(payload, index);
+    image_.layouts.emplace_back();
+    nvr::Layout result;
+    for (const auto& word : words) result.fields.push_back(type_of(word, where));
+    image_.layouts[index] = std::move(result);
+    return type_index({nvr::TypeKind::Object, 0, index});
 }
 
 std::uint32_t Converter::wire_type(const IrType& type, const Span& where) {
@@ -1469,6 +1513,10 @@ void Converter::mark_transferable_layouts() {
     for (const auto& [type, index] : box_layouts_) {
         if (analysis.transferable(type)) marked.insert(index);
     }
+    // A payload box is transferable when its payload is (Concurrency.md 5.1).
+    for (const auto& [type, index] : payload_boxes_) {
+        if (analysis.transferable(type)) marked.insert(index);
+    }
     std::vector<std::uint32_t> pending(marked.begin(), marked.end());
     while (!pending.empty()) {
         const auto parent = image_.layouts[pending.back()].parent;
@@ -1854,6 +1902,12 @@ void Converter::names() {
     for (const auto& [type, layout] : box_layouts_) {
         if (type.kind != TypeKind::Enum) continue;
         names.layouts[layout] = qualified(type.symbol);
+        names.fields[layout] = word_names("", type);
+        for (auto& field : names.fields[layout]) field.erase(0, 1);
+    }
+    // A tuple payload's box is named by the tuple, its fields as words.
+    for (const auto& [type, layout] : payload_boxes_) {
+        names.layouts[layout] = describe_shape(program_, type);
         names.fields[layout] = word_names("", type);
         for (auto& field : names.fields[layout]) field.erase(0, 1);
     }
@@ -2332,6 +2386,20 @@ Values FunctionCompiler::unbox(const IrType& value, Operand handle, const Span& 
         }
     }
     return result;
+}
+
+Operand FunctionCompiler::box_payload(const IrType& payload, const Values& words, const Span& span) {
+    const auto type = c_.payload_box_type(payload, span);
+    const auto handle = state(nvr::StateOp::AllocateObject, c_.type_at(type).reference, {}, type, span);
+    const auto nothing = c_.scalar(nvr::TypeKind::Void);
+    for (std::size_t i = 0; i < words.size(); ++i)
+        state(nvr::StateOp::WriteField, static_cast<std::uint32_t>(i), {handle, resolve(words[i])}, nothing, span);
+    return handle;
+}
+
+Values FunctionCompiler::unbox_payload(const IrType& payload, Operand handle, const std::vector<std::size_t>& positions,
+                                       const Span& span) {
+    return read_words(nvr::StateOp::ReadField, 0, {std::move(handle)}, c_.word_types(payload, span), positions, span);
 }
 
 Operand FunctionCompiler::scheduler(nvr::SchedulerOp operation, std::uint32_t target, std::vector<Operand> arguments,
@@ -2963,11 +3031,19 @@ bool FunctionCompiler::graph_only(const IrNode& node) const {
     }
     case IrOp::Unary:
         return graph_only(node.operands.front());
+    case IrOp::EnumConstruct:
+    case IrOp::EnumProject:
+        // A boxed payload is built with an allocation and read from its box.
+        if (node.op == IrOp::EnumProject) {
+            if (c_.boxed(node.symbol, aggregate_index(node.text).value())) return false;
+        } else {
+            for (std::size_t p = 0; p < c_.symbol(node.symbol).payload_types.size(); ++p)
+                if (c_.boxed(node.symbol, p)) return false;
+        }
+        [[fallthrough]];
     case IrOp::Tuple:
     case IrOp::Project:
-    case IrOp::EnumConstruct:
     case IrOp::EnumTag:
-    case IrOp::EnumProject:
         // Words of a tuple or an enum are operands; selecting and gathering
         // them touches no state.
         return std::all_of(node.operands.begin(), node.operands.end(),
@@ -3388,7 +3464,13 @@ Values FunctionCompiler::select(const IrNode& node, const std::vector<std::size_
     case IrOp::EnumProject: {
         // The payload's words are at their pooled positions in the enum.
         const auto& base = node.operands.front();
-        const auto& payload = c_.payload_words(base.type, node.symbol, aggregate_index(node.text).value(), node.span);
+        const auto position = aggregate_index(node.text).value();
+        const auto& payload = c_.payload_words(base.type, node.symbol, position, node.span);
+        // A boxed payload is one word, and its words are the box's fields.
+        // A projection of a variant that is not active reads a nil box and
+        // traps; lowering projects only after testing the variant.
+        if (c_.boxed(node.symbol, position))
+            return unbox_payload(node.type, select(base, {payload.front()}).front(), positions, node.span);
         std::vector<std::size_t> inner;
         for (const auto position : positions) inner.push_back(payload.at(position));
         return select(base, inner);
@@ -4430,6 +4512,21 @@ Values FunctionCompiler::aggregate_value(const IrType& value_type, SymbolId vari
     std::vector<std::optional<Operand>> words(types.size());
     words[0] = immediate(c_.scalar(nvr::TypeKind::Unsigned, 32), c_.ordinal(variant));
     const auto order = enum_field_order(field_order, fields.size()).value();
+    // The payloads were evaluated in written order. Each boxed payload is
+    // then boxed, in declaration order; every word waits in a slot, so an
+    // allocation that collects loses none of them.
+    const bool boxing = std::ranges::any_of(order, [&](std::size_t position) { return c_.boxed(variant, position); });
+    if (boxing) {
+        for (auto& field : fields)
+            for (auto& word : field) spill(word);
+    }
+    for (std::size_t position = 0; boxing && position < order.size(); ++position) {
+        if (!c_.boxed(variant, position)) continue;
+        const auto i = static_cast<std::size_t>(std::ranges::find(order, position) - order.begin());
+        auto handle = box_payload(c_.symbol(variant).payload_types.at(position), fields[i], span);
+        spill(handle);
+        fields[i] = {handle};
+    }
     for (std::size_t i = 0; i < fields.size(); ++i) {
         const auto& positions = c_.payload_words(value_type, variant, order[i], span);
         for (std::size_t word = 0; word < fields[i].size(); ++word) words[positions.at(word)] = fields[i][word];
@@ -4789,10 +4886,17 @@ void FunctionCompiler::compile_value_member(IrOp op) {
             append_text_bytes(buffer, value, span);
         }
     };
-    const auto component = [&](const IrType& field, const std::vector<std::size_t>& positions) {
-        auto operands = slots_at(left, positions);
+    const auto component = [&](const IrType& field, const std::vector<std::size_t>& positions, bool boxed = false) {
+        // A boxed payload is one word; the member reads the payload's words
+        // from the box, of each operand, as if they were inline.
+        const auto words = [&](std::uint32_t first) {
+            if (!boxed) return slots_at(first, positions);
+            return unbox_payload(field, slots_at(first, positions).front(),
+                                 every_word(c_.value_layout(field, span).size()), span);
+        };
+        auto operands = words(left);
         if (equality) {
-            const auto other = slots_at(right, positions);
+            const auto other = words(right);
             operands.insert(operands.end(), other.begin(), other.end());
         }
         process(field, std::move(operands));
@@ -4832,7 +4936,8 @@ void FunctionCompiler::compile_value_member(IrOp op) {
                         append(' ');
                     }
                 }
-                component(variant.payload_types[field], layout.payloads[i][field]);
+                component(variant.payload_types[field], layout.payloads[i][field],
+                          c_.boxed(layout.variants[i], field));
             }
             if (printing && !variant.payload_types.empty()) append(named ? '}' : ')');
             jump(done);
@@ -5210,9 +5315,8 @@ Conversion build(IrProgram program, const BuildOptions& options) {
     check_using_results(program);
     check_storage(program, StorageStage::Specialized);
     materialize_reference_storage(program);
-    // Tuples and payload enums are stored inline: a value type may not
-    // contain itself (E0448), and its shape has a limit (E0449).
-    check_containment(program);
+    // Tuples and payload enums are stored inline, a recursive payload boxed,
+    // and an inline shape has a limit (E0449).
     check_inline_limit(program);
     elaborate_class_hooks(program);
     if (options.optimize) {
