@@ -1,5 +1,8 @@
 #include "storage.hpp"
 
+#include "aggregate.hpp"
+#include "containment.hpp"
+
 #include "pointer_safety.hpp"
 
 #include "reference_storage.hpp"
@@ -8,6 +11,7 @@
 #include "util/source_map.hpp"
 
 #include <algorithm>
+#include <stdexcept>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -63,11 +67,27 @@ bool static_field(const IrProgram& program, SymbolId id) {
 
 // Whether a type is, or contains, an array. A tuple holds its elements and an
 // enum its payloads; a class, list or function value holds a reference.
+//
+// Enums that hold one another by value form strongly connected groups, and
+// every enum of a group holds an array exactly when one of them does, or when
+// one of them holds an enum outside the group that does. The answer is
+// computed for each group as a whole, so it does not depend on which enum is
+// asked about first.
 class TypeFacts {
 public:
     explicit TypeFacts(const IrProgram& program) : program_(program) {
         for (SymbolId id = 0; id < program.symbols.size(); ++id) {
             if (program.symbols[id].kind == SymbolKind::Variant) variants_[program.symbols[id].owner].push_back(id);
+        }
+        for (const auto& [id, variants] : variants_) {
+            if (!valid(program_, id) || program_.symbols[id].kind != SymbolKind::Enum) continue;
+            auto& node = nodes_[id];
+            for (const auto variant : variants) {
+                for (const auto& payload : program_.symbols[variant].payload_types) scan(payload, node);
+            }
+        }
+        for (const auto& entry : nodes_) {
+            if (!order_.contains(entry.first)) connect(entry.first);
         }
     }
 
@@ -88,29 +108,89 @@ public:
     // What the analysis follows: an array, or a primitive reference.
     bool tracked(const IrType& type) const { return holds_array(type) || is_primitive_reference(type); }
 
+    // True when payload `payload` of `variant` is stored in a heap box: its
+    // type holds its own enum by value (containment.hpp, recursive_payloads).
+    bool boxed(SymbolId variant, std::size_t payload) const {
+        if (!boxed_) boxed_ = recursive_payloads(program_);
+        return boxed_->contains(RecursivePayload{variant, payload});
+    }
+
 private:
-    bool enum_holds_array(SymbolId id) const {
-        if (!valid(program_, id)) return false;
-        const auto found = memo_.find(id);
-        if (found != memo_.end()) return found->second;
-        // A recursive enum is under way here: it adds nothing of its own.
-        memo_[id] = false;
-        bool result = false;
-        const auto variants = variants_.find(id);
-        if (variants != variants_.end()) {
-            for (const auto variant : variants->second) {
-                for (const auto& payload : program_.symbols[variant].payload_types) {
-                    result = result || holds_array(payload);
-                }
+    // An enum's own facts: whether a payload is or holds an array outside
+    // any enum, and the enums its payloads hold by value.
+    struct Node {
+        bool array = false;
+        std::vector<SymbolId> holds;
+    };
+
+    // Records what a payload type adds to its enum's node, as holds_array
+    // would see it: an array, the elements of a tuple, and an enum with its
+    // type arguments.
+    void scan(const IrType& type, Node& node) const {
+        switch (type.kind) {
+        case TypeKind::Array: node.array = true; break;
+        case TypeKind::Tuple:
+            for (const auto& item : type.arguments) scan(item, node);
+            break;
+        case TypeKind::Enum:
+            for (const auto& item : type.arguments) scan(item, node);
+            if (valid(program_, type.symbol)) node.holds.push_back(type.symbol);
+            break;
+        default: break;
+        }
+    }
+
+    // Tarjan's algorithm. A group is complete when its root is reached, and
+    // every group it holds is complete by then, so its answer is final.
+    void connect(SymbolId id) {
+        order_[id] = low_[id] = next_++;
+        stack_.push_back(id);
+        on_stack_.insert(id);
+        for (const auto target : nodes_[id].holds) {
+            if (!nodes_.contains(target)) continue;
+            if (!order_.contains(target)) {
+                connect(target);
+                low_[id] = std::min(low_[id], low_[target]);
+            } else if (on_stack_.contains(target)) {
+                low_[id] = std::min(low_[id], order_[target]);
             }
         }
-        memo_[id] = result;
-        return result;
+        if (low_[id] != order_[id]) return;
+        std::vector<SymbolId> group;
+        while (true) {
+            const auto member = stack_.back();
+            stack_.pop_back();
+            on_stack_.erase(member);
+            group.push_back(member);
+            if (member == id) break;
+        }
+        const std::set<SymbolId> members(group.begin(), group.end());
+        bool result = false;
+        for (const auto member : group) {
+            const auto& node = nodes_[member];
+            result = result || node.array;
+            for (const auto target : node.holds) {
+                if (!members.contains(target)) result = result || enum_holds_array(target);
+            }
+        }
+        for (const auto member : group) memo_[member] = result;
+    }
+
+    bool enum_holds_array(SymbolId id) const {
+        const auto found = memo_.find(id);
+        return found != memo_.end() && found->second;
     }
 
     const IrProgram& program_;
     std::map<SymbolId, std::vector<SymbolId>> variants_;
-    mutable std::map<SymbolId, bool> memo_;
+    std::map<SymbolId, Node> nodes_;
+    std::map<SymbolId, std::size_t> order_;
+    std::map<SymbolId, std::size_t> low_;
+    std::vector<SymbolId> stack_;
+    std::set<SymbolId> on_stack_;
+    std::size_t next_ = 0;
+    std::map<SymbolId, bool> memo_;
+    mutable std::optional<std::set<RecursivePayload>> boxed_;
 };
 
 // -- Origins -----------------------------------------------------------------
@@ -858,6 +938,27 @@ private:
         case IrOp::Spawn:
             if (!node.operands.empty()) task_closure(node.operands.front());
             break;
+        case IrOp::EnumConstruct:
+            // A boxed payload is kept in a heap object, as a class field is,
+            // so it may not keep an activation array (docs/lang/Types.md,
+            // "Recursive enums").
+            if (known(node.symbol)) {
+                const auto order = enum_field_order(node.text, node.operands.size());
+                if (!order) {
+                    // The construct's payload order is unreadable, so which
+                    // operand goes into a box is unknown: never "nothing to
+                    // check" (the converter cannot build it either).
+                    for (std::size_t p = 0; p < node.operands.size(); ++p)
+                        if (facts_.boxed(node.symbol, p))
+                            throw std::logic_error("unreadable payload order '" + node.text +
+                                                   "' of a construct of a variant with a boxed payload");
+                }
+                for (std::size_t i = 0; order && i < node.operands.size(); ++i) {
+                    if (facts_.boxed(node.symbol, (*order)[i]))
+                        arrays_into(EscapeKind::ArrayInBoxedPayload, node, node.operands[i], scope);
+                }
+            }
+            break;
         case IrOp::SchedulerCall: scheduler(node, scope); break;
         case IrOp::Return: returned(node, scope); break;
         default: break;
@@ -1226,6 +1327,7 @@ std::string_view describe_escape_kind(EscapeKind kind) {
     case EscapeKind::ClosureNeedsOwnership: return "escaping closure requires new func";
     case EscapeKind::BoundNeedsOwnership: return "escaping bound method requires new bound";
     case EscapeKind::GeneratorNeedsOwnership: return "escaping capturing generator requires new iterator";
+    case EscapeKind::ArrayInBoxedPayload: return "array stored in a boxed payload";
     }
     return "";
 }
@@ -1343,6 +1445,12 @@ void check_storage(const IrProgram& program, StorageStage stage) {
             diagnostic.label("its state keeps the captures after the call that creates it");
             diagnostic.suggest("construct an owned generator", start, "new ", Applicability::MachineApplicable);
             throw diagnostic.help("write 'new iterator(...) -> T { ... }', or capture nothing");
+        }
+        case EscapeKind::ArrayInBoxedPayload: {
+            auto diagnostic = with_rebuild_hint(Diagnostic(escape.operation, message).with_code("E0451"));
+            diagnostic.label("this payload holds its own enum, so it is kept on the heap");
+            if (!escape.storage.file.empty()) diagnostic.label(escape.storage, "array storage originates here");
+            throw diagnostic.help("keep the array within its owner's lifetime, or use an explicitly constructed list");
         }
         default: {
             auto diagnostic = with_rebuild_hint(Diagnostic(escape.operation, message).with_code("E0451"));

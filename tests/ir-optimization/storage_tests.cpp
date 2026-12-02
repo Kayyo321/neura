@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -605,6 +606,40 @@ NEURA_TEST(structure, result_transfers_agree_with_summaries_in_the_backend_progr
         }
     }
     check(compared > 40, "the sweep compares functions that return an array or a reference");
+}
+
+// The storage check decides which operands of a construct go into a box from
+// the construct's payload order. An order it cannot read stops the check
+// with an internal error, never a construct accepted unchecked
+// (docs/lang/Types.md, "Recursive enums").
+NEURA_TEST(structure, boxed_payload_check_fails_closed_on_an_unreadable_order) {
+    auto program = linked(environment, "boxed-payload-order.nra");
+    check_storage(program, StorageStage::Specialized);
+    SymbolId next = no_symbol;
+    for (SymbolId id = 0; id < program.symbols.size(); ++id)
+        if (program.symbols[id].kind == SymbolKind::Variant && program.symbols[id].name == "Next") next = id;
+    check(next != no_symbol, "the variant Rows.Next exists");
+    std::size_t corrupted = 0;
+    const std::function<void(std::vector<IrNode>&)> corrupt = [&](std::vector<IrNode>& nodes) {
+        for (auto& node : nodes) {
+            if (node.op == IrOp::EnumConstruct && node.symbol == next) {
+                node.text = "7";
+                ++corrupted;
+            }
+            corrupt(node.operands);
+            corrupt(node.body);
+            corrupt(node.alternative);
+        }
+    };
+    for (auto& body : program.bodies) corrupt(body.instructions);
+    check_equal(corrupted, std::size_t{1}, "one construct of Rows.Next");
+    bool stopped = false;
+    try {
+        check_storage(program, StorageStage::Specialized);
+    } catch (const std::logic_error& error) {
+        stopped = std::string(error.what()).find("unreadable payload order") != std::string::npos;
+    }
+    check(stopped, "an unreadable payload order of a boxed construct is an internal error");
 }
 
 } // namespace

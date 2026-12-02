@@ -5,6 +5,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -47,14 +48,7 @@ public:
     }
 
     std::vector<ContainmentCycle> cycles() {
-        // Tarjan's algorithm over nodes in symbol order.
-        order_.assign(nodes_.size(), unvisited);
-        low_.assign(nodes_.size(), 0);
-        on_stack_.assign(nodes_.size(), false);
-        component_.assign(nodes_.size(), unvisited);
-        for (std::size_t node = 0; node < nodes_.size(); ++node) {
-            if (order_[node] == unvisited) connect(node);
-        }
+        components();
         std::vector<ContainmentCycle> result;
         std::vector<bool> reported(components_, false);
         for (std::size_t node = 0; node < nodes_.size(); ++node) {
@@ -66,8 +60,34 @@ public:
         return result;
     }
 
+    // The payloads that start an edge inside their enum's component: those
+    // whose type holds the enum itself by value. Which payloads these are
+    // depends only on the graph, not on the order of the symbols.
+    std::set<RecursivePayload> recursive() {
+        components();
+        std::set<RecursivePayload> result;
+        for (std::size_t node = 0; node < nodes_.size(); ++node) {
+            for (const auto& edge : edges_[node]) {
+                if (component_[index_.at(edge.to)] == component_[node]) result.insert({edge.variant, edge.payload});
+            }
+        }
+        return result;
+    }
+
 private:
     static constexpr std::size_t unvisited = static_cast<std::size_t>(-1);
+
+    // Tarjan's algorithm over nodes in symbol order, once.
+    void components() {
+        if (!order_.empty() || nodes_.empty()) return;
+        order_.assign(nodes_.size(), unvisited);
+        low_.assign(nodes_.size(), 0);
+        on_stack_.assign(nodes_.size(), false);
+        component_.assign(nodes_.size(), unvisited);
+        for (std::size_t node = 0; node < nodes_.size(); ++node) {
+            if (order_[node] == unvisited) connect(node);
+        }
+    }
 
     void walk(const IrType& type, ContainmentStep& step, std::size_t from) {
         if (type.kind == TypeKind::Tuple) {
@@ -163,6 +183,10 @@ std::vector<ContainmentCycle> find_containment_cycles(const IrProgram& program) 
     return Graph(program).cycles();
 }
 
+std::set<RecursivePayload> recursive_payloads(const IrProgram& program) {
+    return Graph(program).recursive();
+}
+
 std::string describe_containment_cycle(const IrProgram& program, const ContainmentCycle& cycle) {
     if (cycle.steps.empty()) return {};
     std::string text = name_of(program, cycle.steps.front().from);
@@ -173,24 +197,6 @@ std::string describe_containment_cycle(const IrProgram& program, const Containme
         text += ": " + name_of(program, step.to);
     }
     return text;
-}
-
-Diagnostic containment_diagnostic(const IrProgram& program, const ContainmentCycle& cycle) {
-    const auto& closing = cycle.steps.back();
-    const auto& start = name_of(program, cycle.steps.front().from);
-    const auto& variant = program.symbols.at(closing.variant);
-    auto error = Diagnostic(variant.span, "enum '" + start + "' contains itself, so its values have no finite size")
-                     .with_code("E0448");
-    error.label("this payload holds '" + name_of(program, closing.to) + "' inline");
-    error.note("the path: " + describe_containment_cycle(program, cycle));
-    error.help("hold the link in a class, which is a reference: for example, a class with one `last` field of type '" +
-               name_of(program, closing.to) + "'");
-    return error;
-}
-
-void check_containment(const IrProgram& program) {
-    const auto cycles = find_containment_cycles(program);
-    if (!cycles.empty()) throw containment_diagnostic(program, cycles.front());
 }
 
 } // namespace neura

@@ -1,0 +1,30 @@
+// A generic `read<T>` whose `Result<T>`, once specialized for `E1`, holds a
+// primitive reference eight enums deep: the close may replace the returned
+// value, so the `using` is E0473 at any depth. The rule used to stop after
+// eight levels and accept this program.
+let closeable = import:Std.Io.Closeable;
+let.promote _ = import:Std.Core.Result;
+let.promote _ = import:Std.Core.Unit;
+
+let E1 = enum (Empty, Next(E2));
+let E2 = enum (Empty, Next(E3));
+let E3 = enum (Empty, Next(E4));
+let E4 = enum (Empty, Next(E5));
+let E5 = enum (Empty, Next(E6));
+let E6 = enum (Empty, Next(E7));
+let E7 = enum (Empty, Next(E8));
+let E8 = enum (Empty, Next(&int));
+
+let Resource = class implements closeable.Closeable (
+    export let close = func -> Result<Unit> => Result<Unit>.Ok(Unit.Value);
+);
+
+let read = func<T>(make: func() -> T) -> Result<T> {
+    using (source = new Resource()) {
+        return Result<T>.Ok(make());
+    }
+};
+
+let use = func {
+    let chain = read<E1>(func() -> E1 => E1.Empty);
+};

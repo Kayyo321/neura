@@ -161,6 +161,7 @@ lifetime-programs-using-matrix
 lifetime-programs-using-nil
 lifetime-programs-using-scope
 lifetime-programs-using-trap
+lifetime-wide-recursive-enum
 lift-corpus
 lift-execute
 lift-floats
@@ -241,6 +242,10 @@ service-unit-protocol
 service-worker
 source-docs
 source-tag-style
+specialization-growing-arguments
+specialization-growing-wrapper-tuple
+specialization-growing-wrapper-wide
+specialization-growing-wrapper-wider
 stdlib-accessors
 stdlib-app
 stdlib-array-deque
@@ -440,4 +445,5 @@ ui-types
 ui-virtual
 util-int128
 util-line-endings
+value-members-layered-enums
 version-consistency

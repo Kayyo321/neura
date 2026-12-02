@@ -629,6 +629,26 @@ NEURA_TEST(format, static_object_constants_require_version_1_7_and_a_fieldless_l
     expect_invalid(image, "a static object constant requires a fieldless layout");
 }
 
+NEURA_TEST(format, layouts_may_name_themselves_and_each_other) {
+    // The payload box of a recursive enum (docs/Backend.md, "Recursive
+    // enums") is a layout with a field of its own object type, or of a box
+    // layout that names it back. The loader takes both.
+    auto image = hello_model();
+    const auto first = static_cast<std::uint32_t>(image.types.size());
+    for (std::uint32_t layout = 0; layout < 3; ++layout) image.types.push_back({nvr::TypeKind::Object, 0, layout});
+    // Layout 0 boxes Tree = enum (Leaf(int), Node(Tree, Tree)): the tag (type
+    // 5, uint32), an int32 and two boxes of itself. Layouts 1 and 2 box A =
+    // enum (Stop, X(B)) and B = enum (Y(A), Z(int)), each naming the other.
+    image.layouts = {{nvr::absent, {5, 2, first, first}},
+                     {nvr::absent, {5, first + 2}},
+                     {nvr::absent, {5, first + 1, 2}}};
+    const auto bytes = nvr::encode(image);
+    const auto loaded = nvr::load(bytes);
+    check(loaded.layouts == image.layouts && loaded.types == image.types,
+          "layouts that name themselves and each other load as written");
+    check(nvr::encode(loaded) == bytes, "and encode to the same bytes");
+}
+
 NEURA_TEST(format, nil_and_interface_layouts_require_version_1_2) {
     auto image = logic_model();
     image.constants.push_back({5, {}});
