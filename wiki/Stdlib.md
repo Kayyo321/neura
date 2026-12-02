@@ -57,6 +57,7 @@ Tasks, channels, cancellation, timers, and shared-state handles. The [concurrenc
 | [`Std.Concurrent.Channel`](Stdlib-Concurrent-Channel) | [Contracts](Stdlib-Concurrent-Channel#detailed-contracts) | [Declarations](Stdlib-Concurrent-Channel#exported-declarations) |
 | [`Std.Concurrent.Guarded`](Stdlib-Concurrent-Guarded) | [Contracts](Stdlib-Concurrent-Guarded#detailed-contracts) | [Declarations](Stdlib-Concurrent-Guarded#exported-declarations) |
 | [`Std.Concurrent.Parallel`](Stdlib-Concurrent-Parallel) | [Contracts](Stdlib-Concurrent-Parallel#detailed-contracts) | [Declarations](Stdlib-Concurrent-Parallel#exported-declarations) |
+| [`Std.Concurrent.Pending`](Stdlib-Concurrent-Pending) | [Contracts](Stdlib-Concurrent-Pending#detailed-contracts) | [Declarations](Stdlib-Concurrent-Pending#exported-declarations) |
 | [`Std.Concurrent.Scope`](Stdlib-Concurrent-Scope) | [Contracts](Stdlib-Concurrent-Scope#detailed-contracts) | [Declarations](Stdlib-Concurrent-Scope#exported-declarations) |
 | [`Std.Concurrent.Semaphore`](Stdlib-Concurrent-Semaphore) | [Contracts](Stdlib-Concurrent-Semaphore#detailed-contracts) | [Declarations](Stdlib-Concurrent-Semaphore#exported-declarations) |
 | [`Std.Concurrent.Task`](Stdlib-Concurrent-Task) | [Contracts](Stdlib-Concurrent-Task#detailed-contracts) | [Declarations](Stdlib-Concurrent-Task#exported-declarations) |

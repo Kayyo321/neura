@@ -259,7 +259,7 @@ A started host request is an overlapping host request whose task does not park. 
 - **Held answers.** At delivery a success answer is counted in the cells its take would charge (one per entry plus one per field, element or byte). An answer that would bring the held total past `--max-held-answer-cells` (default: `--max-heap-cells`) is not held: its host data is dropped at once and the record is marked. The first `request-wait`, select commit or `request-take` that observes the mark traps `HeapLimit` (`held host answers exceed N cells`) in the owning task, as for an answer that cannot be observed, and while a marked record is unreleased every `request-start` traps `HeapLimit` before anything changes. A drop or the end of the task releases a marked record without a trap.
 - **Versions.** The writer selects 1.14 for an image that uses one of these operations or a request select arm, and the loader and the assembler reject the operations and the arm kind in an image declaring an earlier version. The trace of a run that starts a request is version 4 ([NVM](NVM.md#traces-of-images-with-tasks)).
 
-The compiler and the library do not emit these operations yet; the images that use them are built by hand ([Status](../lang/Status.md)).
+The compiler emits them for `Std.Concurrent.Pending` ([Concurrency](../lang/Concurrency.md#61-waiting-for-a-host-request-in-a-select)): a call of a starting host binding (NeuraIR 1.20) is `request-start`, `Pending.wait()` is `request-wait` then `request-take` (of `void` for a service that answers no value), `cancel()` is `request-cancel`, `abandon()` and `close()` are `request-drop`, and a `select` arm `p.wait()` is arm kind 4.
 
 ### Transferable layouts
 
