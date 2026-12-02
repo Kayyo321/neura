@@ -681,16 +681,29 @@ foreach(quantum IN ITEMS 1 1024)
 endforeach()
 
 # The spawn-less twin of busy-select-timer: the program uses a select and a
-# timer, so its loop has polls even without a spawn, and the arm fires.
-foreach(quantum IN ITEMS 1 1024)
-    must("busy-select-timer-spawnless" build "${SOURCE_DIR}/tests/concurrency/busy-select-timer-spawnless.nra"
-         -o busy-select-timer-spawnless.nvr)
-    neura(spawnless run --allow-clock --task-quantum ${quantum} busy-select-timer-spawnless.nvr)
-    if(NOT spawnless_status STREQUAL "0" OR NOT spawnless_stdout STREQUAL "timer arm fired: true\n" OR
-       NOT spawnless_stderr STREQUAL "")
-        message(FATAL_ERROR "busy-select-timer-spawnless, quantum ${quantum}: status ${spawnless_status}\n"
-                            "${spawnless_stdout}\n${spawnless_stderr}")
-    endif()
+# timer, so its loop has polls even without a spawn, and the arm fires. As for
+# the spawned twin, a recorded run replays with --deny-all to the same output;
+# here in every tier of timer_tiers as well.
+must("busy-select-timer-spawnless" build "${SOURCE_DIR}/tests/concurrency/busy-select-timer-spawnless.nra"
+     -o busy-select-timer-spawnless.nvr)
+foreach(tier IN LISTS timer_tiers)
+    string(REPLACE "|" ";" tier_options "${tier}")
+    foreach(quantum IN ITEMS 1 1024)
+        neura(spawnless run --allow-clock ${tier_options} --task-quantum ${quantum}
+              --record spawnless-${quantum}.trace busy-select-timer-spawnless.nvr)
+        if(NOT spawnless_status STREQUAL "0" OR NOT spawnless_stdout STREQUAL "timer arm fired: true\n" OR
+           NOT spawnless_stderr STREQUAL "")
+            message(FATAL_ERROR "busy-select-timer-spawnless ${tier}, quantum ${quantum}: status ${spawnless_status}\n"
+                                "${spawnless_stdout}\n${spawnless_stderr}")
+        endif()
+        neura(spawnless_replay run --deny-all ${tier_options} --replay spawnless-${quantum}.trace
+                     busy-select-timer-spawnless.nvr)
+        if(NOT spawnless_replay_status STREQUAL "0" OR NOT spawnless_replay_stdout STREQUAL spawnless_stdout)
+            message(FATAL_ERROR "busy-select-timer-spawnless ${tier}, quantum ${quantum}: the replay differs "
+                                "(status ${spawnless_replay_status})\n${spawnless_replay_stdout}\n"
+                                "${spawnless_replay_stderr}")
+        endif()
+    endforeach()
 endforeach()
 
 message(STATUS "concurrency programs: ${fixture_count} fixtures, ${compared} quantum comparisons")
