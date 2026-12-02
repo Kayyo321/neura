@@ -1,5 +1,6 @@
 #include "html_template.hpp"
 #include "island_positions.hpp"
+#include "nesting.hpp"
 
 #include "lexer/island.hpp"
 
@@ -364,6 +365,8 @@ private:
 
     TemplateNode element(bool preserve, std::size_t depth) {
         check_depth(depth);
+        // An element counts one level of the program's nesting too (E0809).
+        const nesting::Level level(span(offset_, offset_ + 1));
         const auto start = offset_++;
         if (peek() == '!' || peek() == '?' || peek() == '{') {
             const auto end = source_.find('>', offset_);
@@ -462,6 +465,7 @@ private:
 
     TemplateNode control(bool preserve, std::size_t depth) {
         check_depth(depth);
+        const nesting::Level level(span(offset_, offset_ + 1));
         const auto start = offset_++;
         const auto word = name();
         if (word == "for") {
