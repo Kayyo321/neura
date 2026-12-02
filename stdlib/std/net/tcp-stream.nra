@@ -143,6 +143,50 @@ export let TcpStream = module (
                 DoneOutcome.Error(code) => Result<Unit>.Err(host_error.io(code, "stream close failed", handle.address)),
             };
         };
+
+        /// @brief The provider's socket ID while the stream is open, for `Std.Net.TcpPending`; -1 once closed.
+        .Hidden
+        export let started_socket = func -> int64 => open_now ? handle.id : 0 - 1;
+
+        /// @brief The read timeout in nanoseconds, for `Std.Net.TcpPending`.
+        .Hidden
+        export let started_timeout = func -> int64 => read_timeout_nanos;
+
+        /// @brief A read of a closed stream, as `read` returns it; for `Std.Net.TcpPending`.
+        .Hidden
+        export let read_closed = func -> Result<uint8[list]> =>
+            Result<uint8[list]>.Err(bytes.closed("stream", handle.address));
+
+        /// @brief A write to a closed stream, as `write` returns it; for `Std.Net.TcpPending`.
+        .Hidden
+        export let write_closed = func -> Result<Unit> => Result<Unit>.Err(bytes.closed("stream", handle.address));
+
+        /// @brief What a read answered, as `read` returns it; for `Std.Net.TcpPending`.
+        .Hidden
+        export let read_answered = func(chunk: uint8[list]) -> Result<uint8[list]> => Result<uint8[list]>.Ok(chunk);
+
+        /// @brief The error of a failed read, as `read` returns it; for `Std.Net.TcpPending`.
+        .Hidden
+        export let read_failed = func(code: uint32) -> Result<uint8[list]> =>
+            Result<uint8[list]>.Err(host_error.io(code, "stream read failed", handle.address));
+
+        /// @brief The result of a started write of `data` whose first host write took `count` bytes: the rest is
+        /// written as `write` does; for `Std.Net.TcpPending`.
+        .Hidden
+        export let write_answered = func(count: int, data: uint8[list]) -> Result<Unit> {
+            if (count <= 0) {
+                return Result<Unit>.Err(bytes.no_progress("stream write failed", handle.address));
+            }
+            if (count >= data.length) {
+                return bytes.ok();
+            }
+            return write(bytes.copy_range(data, count, data.length));
+        };
+
+        /// @brief The error of a failed started write, as `write` returns it; for `Std.Net.TcpPending`.
+        .Hidden
+        export let write_failed = func(code: uint32) -> Result<Unit> => Result<Unit>.Err(host_error.io(code,
+            code == 15 ? "stream write cancelled after 0 bytes" : "stream write failed", handle.address));
     );
 
     /// @brief Connects to `host` (a name or an address) and `port`, waiting at most `timeout` (zero waits

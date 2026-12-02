@@ -1,0 +1,72 @@
+let bytes = import:Std.Io.Internal.Bytes;
+let calls = import:Std.Net.Internal.TcpStartCalls;
+let pending = import:Std.Concurrent.Pending;
+let started = import:Std.Concurrent.Internal.Started;
+let.promote _ = import:Std.Core.Result;
+let.promote _ = import:Std.Net.TcpListener;
+let.promote _ = import:Std.Net.TcpStream;
+let.promote _ = import:Std.Core.Unit;
+
+/// @brief The started forms of the waiting TCP operations (Concurrency.md section 6.1): each starts the operation
+/// and returns a `Std.Concurrent.Pending` of what the blocking form returns, so a task goes on, or waits in a
+/// `select` beside channels and timers, while the host works.
+///
+/// A started read uses the stream's read timeout. A started write issues one host write; if the host takes only
+/// part of the bytes, `wait()` writes the rest as `TcpStream.write` does, waiting. On a closed stream or listener
+/// the operation is not started and `wait()` returns `Closed`. A program that imports this module is a task
+/// image; one that imports only `TcpStream` or `TcpListener` is not.
+/// @see [Std.Net.TcpPending](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-TcpPending)
+.Since("0.3.1")
+export let TcpPending = module (
+    /// @brief Starts `stream.read(max)`. A maximum below 1 traps.
+    .NoDiscard
+    export let start_read = func(stream: TcpStream, max: int) -> pending.Pending<Result<uint8[list]>> {
+        bytes.check_maximum(max);
+        last socket = stream.started_socket();
+        if (socket < 0) {
+            return pending.of<Result<uint8[list]>>(started.Seal.Library, 0, new func() -> Result<uint8[list]> => stream.read_closed());
+        }
+        last request = calls.start_read(socket, max, stream.started_timeout());
+        return pending.of<Result<uint8[list]>>(started.Seal.Library, request.handle(), new func() -> Result<uint8[list]> {
+            return match (request.wait()) {
+                started.HostOutcome.Ok(chunk) => stream.read_answered(chunk),
+                started.HostOutcome.Error(code) => stream.read_failed(code),
+            };
+        });
+    };
+
+    /// @brief Starts `stream.write(data)`.
+    .NoDiscard
+    export let start_write = func(stream: TcpStream, data: uint8[list]) -> pending.Pending<Result<Unit>> {
+        last socket = stream.started_socket();
+        if (socket < 0) {
+            return pending.of<Result<Unit>>(started.Seal.Library, 0, new func() -> Result<Unit> => stream.write_closed());
+        }
+        if (data.length == 0) {
+            return pending.of<Result<Unit>>(started.Seal.Library, 0, new func() -> Result<Unit> => bytes.ok());
+        }
+        last request = calls.start_write(socket, data);
+        return pending.of<Result<Unit>>(started.Seal.Library, request.handle(), new func() -> Result<Unit> {
+            return match (request.wait()) {
+                started.HostOutcome.Ok(count) => stream.write_answered(count, data),
+                started.HostOutcome.Error(code) => stream.write_failed(code),
+            };
+        });
+    };
+
+    /// @brief Starts `listener.accept()`.
+    .NoDiscard
+    export let start_accept = func(listener: TcpListener) -> pending.Pending<Result<TcpStream>> {
+        last socket = listener.started_socket();
+        if (socket < 0) {
+            return pending.of<Result<TcpStream>>(started.Seal.Library, 0, new func() -> Result<TcpStream> => listener.accept_closed());
+        }
+        last request = calls.start_accept(socket);
+        return pending.of<Result<TcpStream>>(started.Seal.Library, request.handle(), new func() -> Result<TcpStream> {
+            return match (request.wait()) {
+                started.HostOutcome.Ok(accepted) => listener.accept_answered(accepted),
+                started.HostOutcome.Error(code) => listener.accept_failed(code),
+            };
+        });
+    };
+);

@@ -397,6 +397,7 @@ The networking contracts, TCP streams and listeners, and the packages added in 0
 | [`Std.Net.Socket.UnixStream`](Stdlib-Net-Socket-UnixStream) | [Contracts](Stdlib-Net-Socket-UnixStream#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UnixStream#exported-declarations) |
 | [`Std.Net.TcpListener`](Stdlib-Net-TcpListener) | [Contracts](Stdlib-Net-TcpListener#detailed-contracts) | [Declarations](Stdlib-Net-TcpListener#exported-declarations) |
 | [`Std.Net.Http.Fetch`](Stdlib-Net-Http-Fetch) | [Contracts](Stdlib-Net-Http-Fetch#api-and-shared-contracts) | [Declarations](Stdlib-Net-Http-Fetch#exported-declarations) |
+| [`Std.Net.TcpPending`](Stdlib-Net-TcpPending) | [Contracts](Stdlib-Net-TcpPending#detailed-contracts) | [Declarations](Stdlib-Net-TcpPending#exported-declarations) |
 | [`Std.Net.TcpStream`](Stdlib-Net-TcpStream) | [Contracts](Stdlib-Net-TcpStream#detailed-contracts) | [Declarations](Stdlib-Net-TcpStream#exported-declarations) |
 | [`Std.Net.Tls.Acme`](Stdlib-Net-Tls-Acme) | [Contracts](Stdlib-Net-Tls-Acme#detailed-contracts) | [Declarations](Stdlib-Net-Tls-Acme#exported-declarations) |
 | [`Std.Net.Tls.DynamicCertResolver`](Stdlib-Net-Tls-DynamicCertResolver) | [Contracts](Stdlib-Net-Tls-DynamicCertResolver#detailed-contracts) | [Declarations](Stdlib-Net-Tls-DynamicCertResolver#exported-declarations) |
