@@ -1,0 +1,18 @@
+// E0466: a UniquePointer converted to class would be an untracked copy.
+let.promote _ = import:Std.Core.Pointer;
+
+let Point = class (
+    export let x: int64 = 0;
+);
+
+let take = func(p: UniquePointer<Point>) -> int64 => 1;
+
+let make = func -> UniquePointer<Point> {
+    let made: UniquePointer<Point> = new(new Point());
+    return made;
+};
+
+let run = func -> int64 {
+    let erased: class = make();
+    return 0;
+};

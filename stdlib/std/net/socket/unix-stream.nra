@@ -76,7 +76,8 @@ export let UnixStream = module (
             stream.read_timeout = timeout;
         };
 
-        /// @brief The dialed peer, or `None` for an accepted socket.
+        /// @brief The dialed peer; for an accepted socket, the path its peer bound, or `None` for an unnamed peer
+        /// (the usual case).
         export let peer_address = func -> Optional<UnixAddr> => peer;
 
         /// @brief The listener's address for an accepted socket; otherwise it asks the host, which traps in

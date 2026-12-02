@@ -1,3 +1,4 @@
+#include "tier3_bounds.hpp"
 #include "tier3_passes.hpp"
 
 #include "lift/evaluate.hpp"
@@ -18,6 +19,31 @@ namespace {
 
 using i128 = neura::Int128;
 using u128 = neura::UInt128;
+
+// An op that names the bounds check of its index (V10).
+bool bounds_access(const Inst& in) {
+    return in.op == Op::LoadElement || in.op == Op::StoreElement || in.op == Op::Widen;
+}
+
+// The bounds accesses that name each instruction as their check.
+std::vector<std::vector<std::uint32_t>> bounds_accesses(const Function& f) {
+    std::vector<std::vector<std::uint32_t>> accesses(f.insts.size());
+    for (std::uint32_t id = 0; id < f.insts.size(); ++id) {
+        const auto& in = f.insts[id];
+        if (bounds_access(in) && in.guard != none && in.guard < accesses.size()) accesses[in.guard].push_back(id);
+    }
+    return accesses;
+}
+
+// The check `check` is the bounds check of every access that names it, so a
+// proof about the check's index and length is a proof about each access.
+// A check that is not stays (docs/design/MemorySafety031.md, gap 2).
+bool covers_its_accesses(const Function& f, const std::vector<std::vector<std::uint32_t>>& accesses,
+                         std::uint32_t check) {
+    if (check >= accesses.size()) return true;
+    return std::all_of(accesses[check].begin(), accesses[check].end(),
+                       [&](std::uint32_t access) { return bounds_check_covers(f, f.insts[access], check); });
+}
 
 struct Iv {
     i128 lo = 0;
@@ -893,6 +919,7 @@ Round eliminate(Function& f, const Cfg& cfg, const Analysis& analysis, Counts& c
     Round round;
     Replacements repl(f.insts.size());
     std::vector<std::uint8_t> gone(f.insts.size(), 0);
+    const auto accesses = bounds_accesses(f);
     const auto guard_for = [&](std::uint32_t block) {
         std::uint32_t best = none;
         std::uint32_t best_number = 0;
@@ -930,7 +957,8 @@ Round eliminate(Function& f, const Cfg& cfg, const Analysis& analysis, Counts& c
             if (in.op == Op::CheckIndex && prove_bounds) {
                 const auto x = analysis.refined(in.operands[0], node);
                 const auto len = analysis.refined(in.operands[1], node);
-                if ((!x.bottom && !len.bottom && x.u.hi < len.u.lo) || analysis.index_below(in.operands[0], in.operands[1], node)) {
+                if (((!x.bottom && !len.bottom && x.u.hi < len.u.lo) || analysis.index_below(in.operands[0], in.operands[1], node)) &&
+                    covers_its_accesses(f, accesses, id)) {
                     gone[id] = 1;
                     ++counts["elim.bounds"];
                     round.changed = true;
@@ -982,7 +1010,7 @@ Round eliminate(Function& f, const Cfg& cfg, const Analysis& analysis, Counts& c
     }
     if (repl.any() || std::any_of(gone.begin(), gone.end(), [](std::uint8_t g) { return g != 0; })) {
         for (auto& in : f.insts) {
-            if ((in.op == Op::LoadElement || in.op == Op::StoreElement) && in.guard != none && gone[in.guard]) {
+            if (bounds_access(in) && in.guard != none && gone[in.guard]) {
                 in.guard = none;
                 in.flags |= BoundsProven;
             }
@@ -1539,6 +1567,7 @@ bool guard_heap_bounds(Function& f, Counts& counts, std::span<const LoopSite> ch
     Analysis analysis(f, cfg);
     if (!analysis.run()) return false;
     const Places places(f);
+    const auto accesses = bounds_accesses(f);
 
     std::map<std::uint32_t, std::map<HeapBound, std::vector<std::uint32_t>>> plans;
     for (const auto block : cfg.rpo) {
@@ -1550,6 +1579,7 @@ bool guard_heap_bounds(Function& f, Counts& counts, std::span<const LoopSite> ch
             const auto index = in.operands[0];
             const auto length = in.operands[1];
             if (f.insts[length].op != Op::LoadLength) continue;
+            if (!covers_its_accesses(f, accesses, id)) continue;
             const auto bounds = analysis.upper_bounds(index, node);
             const auto affine = affine_bound(f, analysis, index, length, node);
             for (const auto& loop : loops) {
@@ -1590,7 +1620,7 @@ bool guard_heap_bounds(Function& f, Counts& counts, std::span<const LoopSite> ch
     }
     // Value numbering can share the removed check with accesses in other blocks.
     for (auto& in : f.insts) {
-        if ((in.op == Op::LoadElement || in.op == Op::StoreElement) && in.guard < guard_of.size() &&
+        if (bounds_access(in) && in.guard < guard_of.size() &&
             guard_of[in.guard] != none) {
             in.guard = guard_of[in.guard];
         }

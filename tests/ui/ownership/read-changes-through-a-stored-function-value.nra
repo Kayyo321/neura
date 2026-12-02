@@ -1,0 +1,21 @@
+// E0467 (review finding 2): a with_read callback calls a function value
+// stored in its target, which writes the target.
+let.promote _ = import:Std.Core.Pointer;
+
+let Point = class (
+    export let x: int64 = 0;
+    export let bump: func() -> void = func() {};
+
+    export let init = func() {
+        bump = new func() {
+            x = x + 1;
+        };
+    };
+);
+
+let run = func(owner: UniquePointer<Point>) -> int64 {
+    return owner.with_read<int64>(func(point: Point) -> int64 {
+        point.bump();
+        return point.x;
+    });
+};

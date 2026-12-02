@@ -216,9 +216,21 @@ NEURA_TEST(host, ungranted_groups_return_capability_denied) {
     denied("neura.net.listen", {text("127.0.0.1"), i32(0)});
     denied("neura.net.local_port", {i64(1)});
     denied("neura.net.accept", {i64(1)});
+    expect_error(host.call("neura.net.accept", {i64(1)}, 3), host_error::capability_denied, "neura.net.accept v3");
+    denied("neura.net.ebpf.prog_load", {i32(1), text("x"), text("GPL"), bytes(std::string(16, '\0'))});
+    denied("neura.net.ebpf.map_create", {i32(0), text("x"), i32(4), i32(1)});
+    denied("neura.net.ebpf.prog_attach", {i64(1), i32(1), text(""), i64(2)});
+    denied("neura.net.ebpf.map_update", {i64(1), bytes("abcd"), i64(1)});
+    denied("neura.net.ebpf.close", {i64(1)});
+    denied("neura.net.unix.seqpacket.listen", {text("x")});
+    denied("neura.net.unix.seqpacket.connect", {text("x")});
+    denied("neura.net.unix.seqpacket.receive", {i64(1), i32(8), i64(0)});
     denied("neura.net.read", {i64(1), i32(4), i64(0)});
     denied("neura.net.write", {i64(1), bytes("x")});
     denied("neura.net.close", {i64(1)});
+    denied("neura.net.handoff.detach", {i32(0), i64(1), i64(1)});
+    denied("neura.net.handoff.pending", {i32(0), i64(1)});
+    denied("neura.net.handoff.adopt", {i32(0), i64(1)});
     denied("neura.ffi.abi", {});
     denied("neura.ffi.arena.open", {});
     denied("neura.ffi.arena.close", {i64(1)});
@@ -644,6 +656,60 @@ NEURA_TEST(host, socket_ids_are_limited_and_released_when_a_run_ends) {
     (void)server;
 }
 
+// The hand-off of accepted connections (src/nvm/handoff_provider.cpp): a
+// connection is marked unadopted once, adopted once, counted per listener while
+// unadopted and open, and closed by the end of the run like any other.
+NEURA_TEST(host, handoff_adopts_once_and_the_run_end_closes_what_is_left) {
+    const auto baseline = open_descriptors();
+    Host host(everything());
+    const auto [listener, client, server] = connected(host);
+    const auto pending = [&] {
+        return as_i32(host.call("neura.net.handoff.pending", {i32(0), i64(listener)}).value);
+    };
+    check_equal(pending(), 0, "nothing unadopted yet");
+    expect_ok(host.call("neura.net.handoff.detach", {i32(0), i64(server), i64(listener)}), "detach");
+    expect_error(host.call("neura.net.handoff.detach", {i32(0), i64(server), i64(listener)}),
+                 host_error::invalid_input, "detach twice");
+    expect_error(host.call("neura.net.handoff.detach", {i32(0), i64(listener), i64(listener)}),
+                 host_error::invalid_input, "a listener is not a connection");
+    expect_error(host.call("neura.net.handoff.detach", {i32(2), i64(client), i64(listener)}),
+                 host_error::invalid_input, "unknown kind");
+    expect_error(host.call("neura.net.handoff.detach", {i32(1), i64(server), i64(listener)}),
+                 host_error::invalid_input, "kind 1 is not a kind");
+    check_equal(pending(), 1, "one unadopted");
+    expect_error(host.call("neura.net.handoff.adopt", {i32(1), i64(server)}), host_error::invalid_input,
+                 "adopted as the wrong kind");
+    expect_ok(host.call("neura.net.handoff.adopt", {i32(0), i64(server)}), "adopt");
+    expect_error(host.call("neura.net.handoff.adopt", {i32(0), i64(server)}), host_error::busy, "adopt twice");
+    check_equal(pending(), 0, "adopted");
+    expect_ok(host.call("neura.net.close", {i64(server)}), "close the adopted stream");
+    expect_error(host.call("neura.net.handoff.adopt", {i32(0), i64(server)}), host_error::invalid_input,
+                 "adopt after close");
+
+    // A connection closed while unadopted no longer counts, and its ID is not reused.
+    const auto port = host.call("neura.net.local_port", {i64(listener)}).value;
+    expect_ok(host.call("neura.net.connect", {text("127.0.0.1"), port, i64(0)}), "second client");
+    const auto second = as_i64(host.call("neura.net.accept", {i64(listener)}).value);
+    check(second > server, "IDs only grow");
+    expect_ok(host.call("neura.net.handoff.detach", {i32(0), i64(second), i64(listener)}), "detach the second");
+    expect_ok(host.call("neura.net.close", {i64(second)}), "close it unadopted");
+    check_equal(pending(), 0, "a closed connection does not count");
+    expect_error(host.call("neura.net.handoff.adopt", {i32(0), i64(second)}), host_error::invalid_input,
+                 "adopt a connection closed while unadopted");
+
+    // The end of the run closes an unadopted connection with the rest.
+    expect_ok(host.call("neura.net.connect", {text("127.0.0.1"), port, i64(0)}), "third client");
+    const auto third = as_i64(host.call("neura.net.accept", {i64(listener)}).value);
+    expect_ok(host.call("neura.net.handoff.detach", {i32(0), i64(third), i64(listener)}), "detach the third");
+    check_equal(pending(), 1, "the third is unadopted");
+    host.services.end_run();
+    check_equal(host.services.open_sockets(), std::size_t{0}, "nothing open after the run");
+    check_equal(open_descriptors(), baseline, "descriptors released");
+    expect_error(host.call("neura.net.handoff.adopt", {i32(0), i64(third)}), host_error::invalid_input,
+                 "nothing to adopt after the run");
+    (void)client;
+}
+
 NEURA_TEST(host, trace_files_round_trip) {
     nvm::Trace trace;
     nvm::TraceEntry write;
@@ -913,6 +979,168 @@ export let All = module:program.Entry (
 }
 
 
+// neura.net.accept version 3 answers [ID, address, port]: the peer as
+// ::accept reported it, numeric, the same text neura.net.local_address
+// gives on the client's side; a Unix-domain peer is its path (empty when it
+// bound none) and port 0. Versions 1 and 2 still answer the ID alone.
+NEURA_TEST(host, accept_version_3_reports_the_peer) {
+    Host host(everything());
+    const auto peer_of = [&](const char* address) {
+        const auto listener = host.call("neura.net.listen", {text(address), i32(0)});
+        if (!listener.success) return false;
+        const auto port = host.call("neura.net.local_port", {listener.value});
+        const auto client = host.call("neura.net.connect", {text(address), port.value, i64(5'000'000'000)});
+        expect_ok(client, std::string("connect to ") + address);
+        const auto accepted = host.call("neura.net.accept", {listener.value}, 3);
+        expect_ok(accepted, std::string("accept v3 on ") + address);
+        check_equal(accepted.value.elements.size(), std::size_t{3}, "[ID, address, port]");
+        const auto local = host.call("neura.net.local_address", {client.value});
+        expect_ok(local, "the client's local address");
+        check_equal(accepted.value.elements.at(1).bytes, local.value.elements.at(0).bytes, "the peer address");
+        check_equal(as_i32(accepted.value.elements.at(2)), as_i32(local.value.elements.at(1)), "the peer port");
+        check_equal(as_i32(host.call("neura.net.write", {client.value, bytes("v3")}).value), 2, "write to the peer");
+        check_equal(host.call("neura.net.read", {accepted.value.elements.at(0), i32(8), i64(0)}).value.bytes,
+                    std::string("v3"), "the accepted ID is a stream");
+        return true;
+    };
+    check(peer_of("127.0.0.1"), "listen on 127.0.0.1");
+    // A host without IPv6 loopback skips this part.
+    peer_of("::1");
+
+    TemporaryDirectory directory("accept3");
+    const auto path = directory / "s.sock";
+    const auto listener = host.call("neura.net.unix.listen", {text(path)});
+    expect_ok(listener, "unix listen");
+    expect_ok(host.call("neura.net.unix.connect", {text(path)}), "unix connect");
+    const auto accepted = host.call("neura.net.accept", {listener.value}, 3);
+    expect_ok(accepted, "unix accept v3");
+    check_equal(accepted.value.elements.at(1).bytes, std::string(), "an unnamed Unix peer");
+    check_equal(as_i32(accepted.value.elements.at(2)), 0, "a Unix peer's port");
+
+    // connected() accepts with version 1, which answers the ID alone.
+    const auto [plain_listener, client, server] = connected(host);
+    check(plain_listener > 0 && server > 0, "version 1 still answers the ID alone");
+    expect_error(host.call("neura.net.accept", {i64(client)}, 3), host_error::invalid_input, "accept v3 on a stream");
+}
+
+// neura.net.ebpf.*: the ebpf group, which also needs net and which net does
+// not imply; Unsupported off Linux; on Linux without CAP_BPF loading answers
+// PermissionDenied. With the privilege (root in the Linux CI job), the pass
+// program `mov r0, 1; exit` loads, `exit` alone is rejected with its
+// verifier log, maps are created, and the run's end closes every handle.
+NEURA_TEST(host, ebpf_services_check_their_groups) {
+    const std::string pass("\xb7\x00\x00\x00\x01\x00\x00\x00\x95\x00\x00\x00\x00\x00\x00\x00", 16);
+    const std::vector<HostValue> load{i32(1), text("neura_msg"), text("GPL"), bytes(pass)};
+    Host net_only(everything());
+    expect_error(net_only.call("neura.net.ebpf.prog_load", load), host_error::capability_denied,
+                 "net does not imply ebpf");
+    nvm::Capabilities ebpf_alone;
+    ebpf_alone.ebpf = true;
+    Host without_net(ebpf_alone);
+    expect_error(without_net.call("neura.net.ebpf.prog_load", load), host_error::capability_denied,
+                 "ebpf needs net");
+    auto granted = everything();
+    granted.ebpf = true;
+    Host host(granted);
+    const auto loaded = host.call("neura.net.ebpf.prog_load", load);
+#ifndef __linux__
+    expect_error(loaded, host_error::unsupported, "eBPF off Linux");
+    expect_error(host.call("neura.net.ebpf.map_create", {i32(0), text("m"), i32(4), i32(8)}), host_error::unsupported,
+                 "maps off Linux");
+#else
+    if (!loaded.success) {
+        expect_error(loaded, host_error::permission_denied, "eBPF without CAP_BPF");
+        return;
+    }
+    check_equal(as_i32(loaded.value.elements.at(0)), 0, "the pass program loads");
+    check(as_i64(loaded.value.elements.at(1)) > 0, "a program ID");
+    const auto rejected = host.call("neura.net.ebpf.prog_load",
+                                    {i32(1), text("neura_bad"), text("GPL"), bytes(std::string("\x95\0\0\0\0\0\0\0", 8))});
+    expect_ok(rejected, "a rejection is an answer");
+    check_equal(as_i32(rejected.value.elements.at(0)), 1, "the verifier rejected it");
+    check(rejected.value.elements.at(2).bytes.find("R0") != std::string::npos,
+          "the log says why: " + rejected.value.elements.at(2).bytes);
+    check(rejected.value.elements.at(2).bytes.size() <= 64 * 1024, "the log is capped at 64 KiB");
+    const auto map = host.call("neura.net.ebpf.map_create", {i32(0), text("neura_map"), i32(4), i32(8)});
+    expect_ok(map, "a sockmap");
+    expect_error(host.call("neura.net.ebpf.map_create", {i32(0), text("bad"), i32(8), i32(8)}),
+                 host_error::invalid_input, "a sockmap key is 4 bytes");
+    expect_ok(host.call("neura.net.ebpf.prog_attach", {loaded.value.elements.at(1), i32(1), text(""), map.value}),
+              "attach SkMsg to the map");
+    expect_error(host.call("neura.net.ebpf.prog_attach", {loaded.value.elements.at(1), i32(0), text("/"), i64(0)}),
+                 host_error::invalid_input, "an SkMsg program attaches only to a map");
+    const auto [listener, client, server] = connected(host);
+    (void)listener;
+    (void)server;
+    expect_ok(host.call("neura.net.ebpf.map_update", {map.value, bytes(std::string(4, '\0')), i64(client)}),
+              "a connected socket in the map");
+    expect_error(host.call("neura.net.ebpf.map_update", {map.value, bytes("ab"), i64(client)}),
+                 host_error::invalid_input, "a key of the wrong size");
+    expect_ok(host.call("neura.net.ebpf.close", {loaded.value.elements.at(1)}), "close the program");
+    expect_error(host.call("neura.net.ebpf.close", {loaded.value.elements.at(1)}), host_error::invalid_input,
+                 "a closed ID is gone");
+    host.services.end_run();
+    expect_error(host.call("neura.net.ebpf.close", {map.value}), host_error::invalid_input,
+                 "the run's end closed the map");
+#endif
+}
+
+// neura.net.unix.seqpacket.*: Unix-domain SOCK_SEQPACKET sockets, Linux
+// only. A record keeps its boundary, one longer than the maximum comes back
+// cut with truncated set, and the end of the connection is an empty record
+// that is not truncated. Elsewhere every service answers Unsupported (13).
+NEURA_TEST(host, seqpacket_services_keep_record_boundaries) {
+    Host host(everything());
+    TemporaryDirectory directory("seqpacket");
+    const auto path = directory / "p.sock";
+    const auto listener = host.call("neura.net.unix.seqpacket.listen", {text(path)});
+#ifndef __linux__
+    expect_error(listener, host_error::unsupported, "seqpacket listen off Linux");
+    expect_error(host.call("neura.net.unix.seqpacket.connect", {text(path)}), host_error::unsupported,
+                 "seqpacket connect off Linux");
+    expect_error(host.call("neura.net.unix.seqpacket.receive", {i64(1), i32(8), i64(0)}), host_error::invalid_input,
+                 "seqpacket receive on an unknown ID");
+#else
+    expect_ok(listener, "seqpacket listen");
+    const auto client = host.call("neura.net.unix.seqpacket.connect", {text(path)});
+    expect_ok(client, "seqpacket connect");
+    const auto server = host.call("neura.net.accept", {listener.value}, 3);
+    expect_ok(server, "accept a seqpacket connection");
+    const auto served = server.value.elements.at(0);
+    check_equal(as_i32(host.call("neura.net.write", {client.value, bytes("one")}).value), 3, "first record");
+    check_equal(as_i32(host.call("neura.net.write", {client.value, bytes("second")}).value), 6, "second record");
+    check_equal(as_i32(host.call("neura.net.write", {client.value, bytes("a longer record")}).value), 15,
+                "third record");
+    const auto first = host.call("neura.net.unix.seqpacket.receive", {served, i32(64), i64(2'000'000'000)});
+    expect_ok(first, "receive one record");
+    check_equal(first.value.elements.at(0).bytes, std::string("one"), "the first record alone");
+    check(first.value.elements.at(1).bits == 0, "not truncated");
+    const auto second = host.call("neura.net.unix.seqpacket.receive", {served, i32(64), i64(0)});
+    check_equal(second.value.elements.at(0).bytes, std::string("second"), "the second record alone");
+    const auto cut = host.call("neura.net.unix.seqpacket.receive", {served, i32(4), i64(0)});
+    check_equal(cut.value.elements.at(0).bytes, std::string("a lo"), "a record cut at the maximum");
+    check(cut.value.elements.at(1).bits != 0, "truncated");
+    expect_error(host.call("neura.net.unix.seqpacket.receive", {served, i32(8), i64(20'000'000)}),
+                 host_error::timed_out, "the rest of a cut record is discarded");
+    expect_error(host.call("neura.net.unix.seqpacket.receive", {served, i32(0), i64(0)}), host_error::invalid_input,
+                 "max 0");
+    expect_error(host.call("neura.net.unix.seqpacket.receive", {listener.value, i32(8), i64(0)}),
+                 host_error::invalid_input, "receive on a listener");
+    const auto [tcp_listener, tcp_client, tcp_server] = connected(host);
+    (void)tcp_listener;
+    (void)tcp_client;
+    expect_error(host.call("neura.net.unix.seqpacket.receive", {i64(tcp_server), i32(8), i64(0)}),
+                 host_error::invalid_input, "receive on a TCP stream");
+    expect_error(host.call("neura.net.unix.seqpacket.listen", {text(path)}), host_error::already_exists, "path in use");
+    expect_error(host.call("neura.net.unix.seqpacket.connect", {text(directory / "none")}), host_error::not_found,
+                 "no such socket");
+    check(host.call("neura.net.close", {client.value}).success, "close the client");
+    const auto end = host.call("neura.net.unix.seqpacket.receive", {served, i32(8), i64(2'000'000'000)});
+    expect_ok(end, "the end of the connection");
+    check(end.value.elements.at(0).bytes.empty() && end.value.elements.at(1).bits == 0, "an empty, whole record");
+#endif
+}
+
 // UDP, Unix-domain sockets, options, resolution and send_file
 // (src/nvm/socket_provider.cpp).
 NEURA_TEST(host, datagram_and_unix_socket_services) {
@@ -1169,6 +1397,27 @@ NEURA_TEST(host, mdns_loopback_exchange_collects_only_matching_multicast) {
           "bind a different source port");
     const unsigned char ttl = 255;
     check(::setsockopt(peer.fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl) == 0, "mDNS outbound TTL");
+#ifndef __APPLE__
+    // The responder sends from its group-bound socket, so the querier's
+    // wildcard socket is the only one here that a unicast to port 5353 reaches.
+    const int responder_fd = peer.fd;
+#else
+    // macOS refuses to send from a socket bound to a multicast address
+    // (EADDRNOTAVAIL), so the response comes from a second port-5353 socket
+    // that has not joined the group and so does not receive the query.
+    Socket sender;
+    check(::setsockopt(sender.fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof enabled) == 0, "share sender port");
+#ifdef SO_REUSEPORT
+    check(::setsockopt(sender.fd, SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof enabled) == 0, "share sender port");
+#endif
+    sockaddr_in wildcard = group;
+    wildcard.sin_addr.s_addr = htonl(INADDR_ANY);
+    check(::bind(sender.fd, reinterpret_cast<sockaddr*>(&wildcard), sizeof wildcard) == 0, "bind mDNS sender");
+    check(::setsockopt(sender.fd, IPPROTO_IP, IP_MULTICAST_IF, &membership.imr_interface,
+                       sizeof membership.imr_interface) == 0, "send responses via loopback");
+    check(::setsockopt(sender.fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl) == 0, "response TTL");
+    const int responder_fd = sender.fd;
+#endif
     const std::string query("\0\0\0\0\0\1\0\0\0\0\0\0\x04h3md\x05local\0\0\1\0\1", 28);
     auto response = query;
     response[2] = static_cast<char>(0x84);
@@ -1190,8 +1439,12 @@ NEURA_TEST(host, mdns_loopback_exchange_collects_only_matching_multicast) {
             const auto size = ::recv(peer.fd, data.data(), data.size(), MSG_DONTWAIT);
             if (size < 0 || std::string_view(data.data(), static_cast<std::size_t>(size)) != query) continue;
             sent[0] = send(other_port.fd, wrong_port, group);
-            sent[1] = send(peer.fd, wrong_destination, unicast);
-            sent[2] = send(peer.fd, response, group);
+#ifndef __APPLE__
+            sent[1] = send(responder_fd, wrong_destination, unicast);
+#else
+            sent[1] = true; // The same-port unicast is not sent on macOS; see below.
+#endif
+            sent[2] = send(responder_fd, response, group);
             return;
         }
     });
@@ -1207,7 +1460,14 @@ NEURA_TEST(host, mdns_loopback_exchange_collects_only_matching_multicast) {
     };
     check(contains(response), "received the loopback responder's exact datagram");
     check(!contains(wrong_port), "multicast from a non-mDNS source port was discarded");
+#ifndef __APPLE__
     check(!contains(wrong_destination), "same-port unicast was discarded");
+#else
+    // Not checked on macOS. The system's mDNSResponder holds *:5353 with
+    // SO_REUSEPORT, as does the sender above, and a unicast is delivered to
+    // only one of them, so the datagram might never reach the querier and
+    // the check could pass without testing the querier's filter.
+#endif
     for (const auto window : {std::int64_t{-1}, std::int64_t{0}, std::int64_t{5'000'000'001}, INT64_MAX}) {
         expect_error(host.call("neura.net.mdns.exchange", {bytes(query), i64(window), text("127.0.0.1")}),
                      host_error::invalid_input, "mDNS window must be positive and at most five seconds");
@@ -1705,6 +1965,55 @@ export let Check = module:program.Entry (
 
 
 #ifdef NEURA_NVM_TLS
+// The DTLS engine admits a datagram only from its peer's address
+// (dtls_internal::same_datagram_address). Only IPv4 and IPv6 addresses are
+// compared: an AF_UNIX address is longer than the comparison's 16-byte
+// buffers, and BIO_ADDR_rawaddress does not bound its output by their size,
+// so a Unix address is never the peer and is not copied.
+NEURA_TEST(host, dtls_address_comparison_takes_only_ip_families) {
+    using nvm::dtls_internal::same_datagram_address;
+    const auto make = [](int family, const void* where, std::size_t length, std::uint16_t port) {
+        BIO_ADDR* address = BIO_ADDR_new();
+        check(address != nullptr && BIO_ADDR_rawmake(address, family, where, length, htons(port)) == 1,
+              "BIO_ADDR_rawmake");
+        return std::unique_ptr<BIO_ADDR, decltype(&BIO_ADDR_free)>(address, BIO_ADDR_free);
+    };
+    const unsigned char v4[4] = {127, 0, 0, 1};
+    const unsigned char other_v4[4] = {127, 0, 0, 2};
+    unsigned char v6[16] = {};
+    v6[15] = 1;
+    const auto a = make(AF_INET, v4, sizeof v4, 4433);
+    check(same_datagram_address(a.get(), make(AF_INET, v4, sizeof v4, 4433).get()), "the same IPv4 address and port");
+    check(!same_datagram_address(a.get(), make(AF_INET, v4, sizeof v4, 4434).get()), "another port");
+    check(!same_datagram_address(a.get(), make(AF_INET, other_v4, sizeof other_v4, 4433).get()), "another address");
+    const auto b = make(AF_INET6, v6, sizeof v6, 4433);
+    check(same_datagram_address(b.get(), make(AF_INET6, v6, sizeof v6, 4433).get()), "the same IPv6 address");
+    check(!same_datagram_address(a.get(), b.get()), "IPv4 against IPv6");
+    check(!same_datagram_address(a.get(), nullptr) && !same_datagram_address(nullptr, a.get()), "no address");
+#ifndef _WIN32
+    // A path of 100 bytes: copied into a 16-byte buffer it would overflow it.
+    const std::string path(100, 'p');
+    const auto unix_left = make(AF_UNIX, path.data(), path.size(), 0);
+    const auto unix_right = make(AF_UNIX, path.data(), path.size(), 0);
+    check(!same_datagram_address(unix_left.get(), unix_right.get()), "two Unix addresses are never the peer");
+    check(!same_datagram_address(a.get(), unix_left.get()) && !same_datagram_address(unix_left.get(), a.get()),
+          "a Unix address against an IP one");
+#endif
+}
+
+// The openssl CLI the build was configured with (NEURA_SERVER_TEST_OPENSSL),
+// quoted for the shell. Not the first one on PATH: the macOS runners' PATH has
+// OpenSSL 1.1.1, whose req -addext repeats an extension that its default
+// configuration already adds, and a certificate with a repeated extension
+// fails verification.
+std::string openssl_cli() {
+#ifdef NEURA_TEST_OPENSSL
+    return std::string("'") + NEURA_TEST_OPENSSL + "'";
+#else
+    return "openssl";
+#endif
+}
+
 // TLS tests generate a synthetic certificate used only on the loopback interface.
 struct LoopbackTlsKeys {
     TemporaryDirectory dir{"tls"};
@@ -1712,9 +2021,10 @@ struct LoopbackTlsKeys {
     std::string key = (dir.path() / "key.pem").string();
 
     LoopbackTlsKeys() {
-        const auto command = "openssl req -x509 -newkey rsa:2048 -nodes -keyout '" + key + "' -out '" + certificate +
-                             "' -days 2 -subj /CN=localhost -addext subjectAltName=IP:127.0.0.1,DNS:localhost "
-                             ">/dev/null 2>&1";
+        const auto command = openssl_cli() + " req -x509 -newkey rsa:2048 -nodes -keyout '" + key + "' -out '" +
+                             certificate + "' -days 2 -subj /CN=localhost "
+                             "-addext subjectAltName=IP:127.0.0.1,DNS:localhost "
+                             "-addext basicConstraints=critical,CA:TRUE -addext subjectKeyIdentifier=hash >/dev/null 2>&1";
         check(std::system(command.c_str()) == 0, "generate loopback TLS certificate with openssl");
     }
 };
@@ -2123,7 +2433,9 @@ NEURA_TEST(host, tls_streams_verify_peers_and_negotiate_alpn) {
     expect_ok(listener, "listen");
     const auto port = server.call("neura.net.local_port", {listener.value});
     std::vector<std::string> served;
-    std::thread acceptor([&] {
+    // A jthread, so that a failed check below joins it instead of destroying
+    // a joinable thread, which would end the whole run in std::terminate.
+    std::jthread acceptor([&] {
         for (int attempt = 0; attempt < 3; ++attempt) {
             const auto accepted = server.call("neura.net.tls.accept", {listener.value, text(certificate), text(key),
                                                                        tls_names({"h2", "http/1.1"}), i64(10'000'000'000)});
@@ -2237,10 +2549,17 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (!SSL_is_init_finished(connection.get())) return;
+        // The peer drives its connection's events while it waits. Polling
+        // only SSL_accept_stream with NO_BLOCK left the client's stream
+        // unaccepted on macOS, so every exchange timed out.
+        const auto idle = [&] {
+            static_cast<void>(SSL_handle_events(connection.get()));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
         std::unique_ptr<SSL, decltype(&SSL_free)> stream(nullptr, SSL_free);
         while (retry() && !stream) {
             stream.reset(SSL_accept_stream(connection.get(), SSL_ACCEPT_STREAM_NO_BLOCK));
-            if (!stream) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (!stream) idle();
         }
         if (!stream || response == Response::Rejected) return;
 
@@ -2259,7 +2578,7 @@ public:
             } else if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) {
                 return;
             } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                idle();
             }
         }
         if (!finished || query != test_dns_query) return;
@@ -2277,7 +2596,7 @@ public:
             if (status == 1 && sent == query.size()) break;
             const auto error = SSL_get_error(stream.get(), status);
             if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) return;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            idle();
         }
         while (retry() && SSL_handle_events(connection.get())) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -2296,8 +2615,9 @@ NEURA_TEST(host, doq_loopback_checks_identity_and_exact_stream_framing) {
     TemporaryDirectory dir("doq");
     const auto certificate = dir / "cert.pem";
     const auto key = dir / "key.pem";
-    const auto command = "openssl req -x509 -newkey rsa:2048 -nodes -keyout '" + key + "' -out '" + certificate +
-                         "' -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost >/dev/null 2>&1";
+    const auto command = openssl_cli() + " req -x509 -newkey rsa:2048 -nodes -keyout '" + key + "' -out '" +
+                         certificate + "' -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost "
+                         ">/dev/null 2>&1";
     if (std::system(command.c_str()) != 0) {
         std::cout << "  (skipped: no openssl command)\n";
         return;
@@ -2555,10 +2875,10 @@ NEURA_TEST(host, tls_public_endpoints_verify_live_svid) {
     const auto certificate = material.dir / "client.pem";
     const auto extensions = material.dir / "client.ext";
     write_text_file(extensions, "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
-        "extendedKeyUsage=clientAuth,serverAuth\nsubjectAltName=URI:spiffe://example.test/service\n");
-    const auto make_request = "openssl req -newkey rsa:2048 -nodes -keyout '" + client_key + "' -out '" + request +
-        "' -subj /CN=loopback-svid >/dev/null 2>&1";
-    const auto sign = "openssl x509 -req -in '" + request + "' -CA '" + material.certificate + "' -CAkey '" +
+        "extendedKeyUsage=clientAuth,serverAuth\nsubjectAltName=URI:spiffe://example.test/service\nauthorityKeyIdentifier=keyid\n");
+    const auto make_request = openssl_cli() + " req -newkey rsa:2048 -nodes -keyout '" + client_key + "' -out '" +
+        request + "' -subj /CN=loopback-svid >/dev/null 2>&1";
+    const auto sign = openssl_cli() + " x509 -req -in '" + request + "' -CA '" + material.certificate + "' -CAkey '" +
         material.key + "' -CAcreateserial -days 2 -extfile '" + extensions + "' -out '" + certificate +
         "' >/dev/null 2>&1";
     check(std::system(make_request.c_str()) == 0 && std::system(sign.c_str()) == 0, "generate live client SVID");

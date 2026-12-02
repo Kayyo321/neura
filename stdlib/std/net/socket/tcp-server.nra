@@ -18,9 +18,10 @@ let.promote _ = import:Std.Core.Unit;
 ///
 /// `bind` listens on a socket address; port 0 asks the host for a free port, and `address()` reports the port
 /// it chose. The host applies options such as `SO_REUSEPORT` before binding when that ordering is required.
-/// Multipath TCP requires a host with the protocol enabled. An accepted socket's peer
-/// address is not reported by the host, so its `peer_address` is `None`; its `local_address` is the server's
-/// address when the server is bound to a specific address. After close, `accept` fails with Closed.
+/// Multipath TCP requires a host with the protocol enabled. An accepted socket's `peer_address` is the peer the
+/// host's accept reported (`neura.net.accept` version 3), or `None` when the host reported no numeric address;
+/// its `local_address` is the server's address when the server is bound to a specific address. After close,
+/// `accept` fails with Closed.
 /// @see [Std.Net.Socket.TcpServer](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Socket-TcpServer)
 .Since("0.3.0")
 export let TcpServer = module (
@@ -59,12 +60,20 @@ export let TcpServer = module (
         export let accept = func -> Result<TcpSocket> {
             return Result<TcpSocket>.Err(bytes.closed("listener", bound.to_string())) unless open_now;
             return match (host.accept(id)) {
-                host.IdOutcome.Ok(accepted) => Result<TcpSocket>.Ok(new TcpSocket(
-                    new socket.Handle(accepted, bound.to_string()), Optional<SocketAddr>.None, local_of(bound),
-                    multipath)),
-                host.IdOutcome.Error(code) => Result<TcpSocket>.Err(
+                host.PeerOutcome.Ok(accepted) => Result<TcpSocket>.Ok(accepted_socket(accepted)),
+                host.PeerOutcome.Error(code) => Result<TcpSocket>.Err(
                     host_error.io(code, "accept failed", bound.to_string())),
             };
+        };
+
+        /// @brief The socket of an accepted stream, with the peer the host reported.
+        let accepted_socket = func(accepted: [int64, string, int]) -> TcpSocket {
+            let [accepted_id, address, port] = accepted;
+            last peer = match (support.socket_address(address, port)) {
+                Result.Ok(reported) => Optional<SocketAddr>.Some(reported),
+                Result.Err(_) => Optional<SocketAddr>.None,
+            };
+            return new TcpSocket(new socket.Handle(accepted_id, bound.to_string()), peer, local_of(bound), multipath);
         };
 
         /// @brief Releases the listener, as `TcpListener.close`. Closing again returns Ok.

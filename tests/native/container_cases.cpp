@@ -191,7 +191,7 @@ int main(int argc, char** argv) try {
     rejects(altered, directory, "wrong checksum", "checksum");
     changed = bytes;
     check(number(bytes, footer + 20, 4) == 3, "the toolchain writes container version 3");
-    for (const std::uint8_t version : {0, 5}) {
+    for (const std::uint8_t version : {0, 6}) {
         changed = bytes;
         changed[footer + 20] = version;
         write(altered, changed);

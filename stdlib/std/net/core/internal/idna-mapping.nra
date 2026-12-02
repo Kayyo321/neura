@@ -32,6 +32,44 @@ export let IdnaMapping = module (
         return strings.from_scalars(compose(ordered));
     };
 
+    /// @brief The scalars in Unicode Normalization Form C, without mapping (UTS 46 section 4.1, criterion 1).
+    export let nfc = func(scalars: uint32[list]) -> uint32[list] {
+        last ordered: uint32[list] = new;
+        for (let scalar in scalars) {
+            decompose(scalar, ordered);
+        }
+        return compose(ordered);
+    };
+
+    /// @brief Whether UTS 46 marks the scalar valid or deviation (criterion 6, nontransitional).
+    export let is_valid = func(scalar: uint32) -> bool => in_run(data.Valid, scalar);
+
+    /// @brief Whether the scalar has General_Category Mn, Mc or Me (criterion 5).
+    export let is_mark = func(scalar: uint32) -> bool => in_run(data.Marks, scalar);
+
+    /// @brief The scalar's canonical combining class; 9 is Virama.
+    export let combining_of = func(scalar: uint32) -> uint32 => combining_class(scalar);
+
+    /// @brief The scalar's Bidi_Class as the Bidi table numbers it: L 0, R 1, AL 2, AN 3, EN 4, ES 5, CS 6, ET 7,
+    /// ON 8, BN 9, NSM 10, and 11 for any other class.
+    export let bidi_class = func(scalar: uint32) -> uint32 => run_value(data.Bidi, scalar, 0);
+
+    /// @brief The scalar's Joining_Type as the Joining table numbers it: L 1, D 2, R 3, T 4, and 0 for U or C.
+    export let joining_type = func(scalar: uint32) -> uint32 => run_value(data.Joining, scalar, 0);
+
+    // Whether a table of first-last pairs has a run holding scalar.
+    let in_run = func(table: string, scalar: uint32) -> bool {
+        last row = lower_row(table, 8, scalar);
+        return row >= 0 && scalar <= field(table, row + 4);
+    };
+
+    // The value of the first-last-value run holding scalar, or fallback.
+    let run_value = func(table: string, scalar: uint32, fallback: uint32) -> uint32 {
+        last row = lower_row(table, 12, scalar);
+        return if (row >= 0 && scalar <= field(table, row + 4)) -> field(table, row + 8)
+            else -> fallback;
+    };
+
     let digit = func(value: uint8) -> uint32 {
         return if (value >= 97) -> (value as uint32) - 61
             else if (value >= 65 && value <= 90) -> (value as uint32) - 55

@@ -1,0 +1,32 @@
+let calls = import:Std.Net.Rpc.Call;
+let console = import:Std.Io.Console;
+let foreign = import:Std.DynamicForeign.Linker;
+let grpc = import:Std.Net.Rpc.Grpc;
+let meta = import:Std.Net.Rpc.Metadata;
+let optional = import:Std.Core.Optional;
+let program = import:Std.Program;
+let duration = import:Std.Time.Duration;
+let result = import:Std.Core.Result;
+let strings = import:Std.Text.Strings;
+
+// A program that only makes gRPC calls may use native bindings: Grpc has no scheduler operation, which
+// Std.Net.Rpc.GrpcServer keeps to itself (RULINGS-19 answer 2). The call runs over an in-memory transport.
+export let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        last path = new calls.MethodPath("test.v1.Echo", "Say");
+        last server = new grpc.GrpcServer(1024);
+        server.add_unary(path, grpc.unary_handler(func(message: uint8[list]) -> result.Result<uint8[list]> =>
+            result.Result<uint8[list]>.Ok(message)));
+        last channel = new grpc.GrpcChannel("local", "http", "proto", server.as_transport(), 1024);
+        match (channel.unary(path, strings.to_bytes("native"), meta.empty(), optional.Optional<duration.Duration>.None)) {
+            result.Result.Ok(reply) => {
+                console.print_line(strings.from_bytes_lossy(reply));
+                return program.ExitCode.Ok;
+            },
+            result.Result.Err(problem) => {
+                console.print_line(problem.to_string());
+                return program.ExitCode.Failure;
+            },
+        }
+    };
+);

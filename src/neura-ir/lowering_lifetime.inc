@@ -329,7 +329,14 @@ std::vector<IrNode> Lowering::generator_factory(const Declaration& declaration, 
     const auto element = sequence_type.arguments.front();
     // Copies, not references into program_.symbols: add() below can reallocate the table.
     const auto factory_parameters = symbol(factory).parameters;
-    for (std::size_t i = 0; i < factory_parameters.size() && i < declaration.parameters.size(); ++i)
+    for (std::size_t i = 0; i < factory_parameters.size() && i < declaration.parameters.size(); ++i) {
+        // A UniquePointer in the generator's state would be a field that the
+        // ownership check cannot follow (docs/lang/Neura0.3.1.md, UniquePointer).
+        if (unique_owner(symbol(factory_parameters[i]).type))
+            throw Diagnostic(declaration.parameters[i].type.span, "a generator's parameter cannot be a UniquePointer")
+                .with_code("E0477")
+                .label("a generator keeps its parameters in its state, where the compiler cannot follow an owner")
+                .help("pass the value its with_read callback returns, or give the generator the target instead");
         if (frame_owned(program_, symbol(factory_parameters[i]).type))
             throw Diagnostic(declaration.parameters[i].type.span,
                              "a generator's parameter cannot have type '" + describe(symbol(factory_parameters[i]).type) +
@@ -337,6 +344,7 @@ std::vector<IrNode> Lowering::generator_factory(const Declaration& declaration, 
                 .with_code("E0477")
                 .label("this storage belongs to the frame that calls the generator, which a 'yield' outlives")
                 .help("use a list, which the generator's state can hold");
+    }
     const auto number = ++generator_count_;
     ClosureEnvironment environment{closure_layout(span, context), context, {}, {}};
     const auto cls = environment.layout;
@@ -647,6 +655,12 @@ void Lowering::lower_generator_body(SymbolId resume, std::vector<IrNode>& instru
     const auto* body_yield = first_yield(first_yield, std::span<const IrNode>(instructions));
     for (const auto parameter : state.parameters) moved_at.emplace(parameter, body_yield);
     for (const auto& [local, yield] : moved_at) {
+        if (yield && unique_owner(symbol(local).type))
+            throw Diagnostic(yield->span, "the UniquePointer '" + symbol(local).name + "' cannot live across a 'yield'")
+                .with_code("E0477")
+                .label(symbol(local).span, "'" + symbol(local).name + "' has type '" + describe(symbol(local).type) + "'")
+                .note("a generator keeps such a local in its state, where the compiler cannot follow an owner")
+                .help("end the owner's block before the 'yield', or move it into a field of an object first");
         if (!frame_owned(program_, symbol(local).type)) continue;
         if (!yield) continue;
         throw Diagnostic(yield->span, "'" + symbol(local).name + "' belongs to this frame and would not survive a 'yield'")

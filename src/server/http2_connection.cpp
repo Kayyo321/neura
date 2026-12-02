@@ -757,12 +757,17 @@ private:
 class StreamWriter final : public ResponseWriter {
 public:
     StreamWriter(Connection& connection, Stream& stream, bool head_method)
-        : connection_(connection), stream_(stream), head_method_(head_method) {}
+        : connection_(connection), stream_(stream), head_method_(head_method), write_deadline_(stream.deadline) {}
 
     StreamStatus start(int status, const std::vector<Header>& headers,
                        std::optional<std::uint64_t> length) override {
         if (started_) return fail();
         started_ = true;
+        // As on HTTP/1.1: a response that starts within the host's margin of
+        // the deadline, or past it, is the host's 504, and gets its own
+        // window to leave. Without it, a loaded machine that overran the
+        // margin turned the 504 into RST_STREAM INTERNAL_ERROR.
+        if (Clock::now() + host_deadline_margin >= stream_.deadline) write_deadline_ = Clock::now() + late_response_window;
         const bool no_content = status == 204 || status == 304;
         if (status < 200 || status > 599 || !valid_fields(headers) ||
             ((no_content || status == 205) && length && *length != 0)) {
@@ -854,7 +859,7 @@ private:
     StreamStatus wait(std::unique_lock<std::mutex>& lock, Done done) {
         while (!done()) {
             if (stream_.reset) return StreamStatus::Failed;
-            if (stream_.changed.wait_until(lock, stream_.deadline) == std::cv_status::timeout && !done()) {
+            if (stream_.changed.wait_until(lock, write_deadline_) == std::cv_status::timeout && !done()) {
                 return stream_.reset ? StreamStatus::Failed : StreamStatus::TimedOut;
             }
         }
@@ -878,6 +883,9 @@ private:
     bool hold_ = false;
     std::optional<std::uint64_t> length_;
     std::uint64_t written_ = 0;
+    // The deadline of this response's writes: the stream's, or a late
+    // response's own window.
+    Deadline write_deadline_;
 };
 
 // One stream's responder, on its own thread. What follows the responder

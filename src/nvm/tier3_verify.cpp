@@ -1,6 +1,8 @@
 #include "tier3.hpp"
+#include "heap.hpp"
 #include "tier3_frame_liveness.hpp"
 
+#include "tier3_bounds.hpp"
 #include "tier3_passes.hpp"
 
 #include <algorithm>
@@ -170,6 +172,7 @@ public:
         floats();
         guards();
         regions();
+        entries();
         return violations_;
     }
 
@@ -1363,12 +1366,21 @@ private:
     }
 
     // --- V10: each element access records its bounds proof -----------------------------------
+    //
+    // A LoadElement, StoreElement or Widen names the CheckIndex that compares its index with the
+    // length of the entry it accesses (detail::bounds_check_covers), or the preheader Guard that
+    // bounds an index by that entry's length, or carries BoundsProven: the range pass removed the
+    // check that covered it, which it does only for a check that covers every access naming it.
+    // An op whose checked arithmetic a guard replaced names that Guard. The check or guard
+    // dominates the op, and no path from it to an element access passes an op that may change
+    // the entry's length (detail::changes_lengths).
 
     void guards() {
         for (std::uint32_t id = 0; id < f_.insts.size(); ++id) {
             const auto& in = f_.insts[id];
             if (block_of_[id] == none || !reachable(block_of_[id])) continue;
-            const bool element = in.op == Op::LoadElement || in.op == Op::StoreElement;
+            const bool element = in.op == Op::LoadElement || in.op == Op::StoreElement || in.op == Op::Widen;
+            if ((in.flags & BoundsProven) != 0 && !element) fail("V10", at(id) + " claims a bounds proof but is no element access");
             if (in.guard == none) {
                 if (element && (in.flags & BoundsProven) == 0) fail("V10", at(id) + " has no index check or bounds proof");
                 continue;
@@ -1382,10 +1394,61 @@ private:
                 fail("V10", at(id) + " names an invalid guard");
                 continue;
             }
+            if (element && check.op == Op::CheckIndex && !detail::bounds_check_covers(f_, in, in.guard)) {
+                fail("V10", at(id) + " names the bounds check %" + std::to_string(in.guard) +
+                                ", which compares another index or another entry's length");
+            }
+            if (element && check.op == Op::Guard && !detail::guard_bounds_entry(f_, in, in.guard)) {
+                fail("V10", at(id) + " names the guard %" + std::to_string(in.guard) +
+                                ", which does not bound an index by the length of the entry it accesses");
+            }
             if (!available(in.guard, block_of_[id], position_[id])) {
                 fail("V10", at(id) + " is not dominated by the guard that covers it");
+                continue;
+            }
+            if (element) {
+                const auto change = length_change_between(in.guard, id);
+                if (change != none) {
+                    fail("V10", at(id) + " is reached from its check %" + std::to_string(in.guard) + " through %" +
+                                    std::to_string(change) + ", which may change the entry's length");
+                }
             }
         }
+    }
+
+    // The first op on some path from `from` to `to` (which `from` dominates)
+    // that may change an entry's length (detail::changes_lengths), or none.
+    // A path that returns to `from`'s block passes `from` again, so within
+    // one block only the ops between the two count.
+    std::uint32_t length_change_between(std::uint32_t from, std::uint32_t to) const {
+        const auto from_block = block_of_[from];
+        const auto to_block = block_of_[to];
+        const auto scan = [&](std::uint32_t b, std::size_t begin, std::size_t end) -> std::uint32_t {
+            const auto& insts = f_.blocks[b].insts;
+            for (auto k = begin; k < end && k < insts.size(); ++k) {
+                if (detail::changes_lengths(f_.insts[insts[k]])) return insts[k];
+            }
+            return none;
+        };
+        if (from_block == to_block) return scan(to_block, position_[from] + 1, position_[to]);
+        if (const auto hit = scan(to_block, 0, position_[to]); hit != none) return hit;
+        std::vector<std::uint8_t> seen(f_.blocks.size(), 0);
+        // A copy, not the iterator-range constructor: GCC 14 inlines that one
+        // into a false -Wfree-nonheap-object warning here.
+        std::vector<std::uint32_t> work = f_.blocks[to_block].preds;
+        while (!work.empty()) {
+            const auto b = work.back();
+            work.pop_back();
+            if (b >= seen.size() || seen[b] || !reachable(b)) continue;
+            seen[b] = 1;
+            if (b == from_block) {
+                if (const auto hit = scan(b, position_[from] + 1, f_.blocks[b].insts.size()); hit != none) return hit;
+                continue;
+            }
+            if (const auto hit = scan(b, 0, f_.blocks[b].insts.size()); hit != none) return hit;
+            work.insert(work.end(), f_.blocks[b].preds.begin(), f_.blocks[b].preds.end());
+        }
+        return none;
     }
 
     // --- V11: storage regions (NVR 1.7) ------------------------------------------------------
@@ -1410,6 +1473,81 @@ private:
             }
             if (exit.operation == nvr::StateOp::EnterRegion && !f_.enters_region) {
                 fail("V11", at(id) + " enters a storage region in a program not marked as entering one");
+            }
+        }
+    }
+
+    // --- V12: heap reads and writes go through a checked entry ---------------------------------
+    //
+    // A read or write of an entry's words at a fixed offset (a field, the initialized bit, the
+    // tag, the length, the data pointer, the storage width, a list's version) names a Lookup that
+    // deoptimizes for nil, and a CheckKind on that entry dominates it whose test admits only
+    // entries that have those words: objects whose every accepted layout has the field (and, for
+    // a field access with a constant offset, the initialized-word count the offset assumes), a
+    // collection for the length, data and storage, a list for the version.
+
+    bool kind_admits(Op op, const TypeTest& test, std::uint64_t field, std::uint32_t words) const {
+        const auto kind = static_cast<EntryKind>(test.kind);
+        switch (op) {
+        case Op::LoadField:
+        case Op::StoreField:
+        case Op::CheckInit:
+            if (kind != EntryKind::Object) return false;
+            for (const auto layout : test.types) {
+                if (layout >= image_.layouts.size()) return false;
+                const auto count = image_.layouts[layout].fields.size();
+                if (field >= count) return false;
+                if (words != none && op != Op::CheckInit && (count + 63) / 64 != words) return false;
+            }
+            return true;
+        case Op::LoadLength:
+        case Op::LoadData:
+        case Op::LoadStorage:
+            return test.kind <= static_cast<std::uint8_t>(EntryKind::Bytes) && kind != EntryKind::Object;
+        case Op::LoadVersion: return kind == EntryKind::List;
+        default: return true;
+        }
+    }
+
+    void entries() {
+        std::vector<std::vector<std::uint32_t>> kinds(f_.insts.size());
+        for (std::uint32_t id = 0; id < f_.insts.size(); ++id) {
+            const auto& in = f_.insts[id];
+            if (in.op == Op::CheckKind && in.operands[0] != none && in.operands[0] < f_.insts.size() &&
+                block_of_[id] != none) {
+                kinds[in.operands[0]].push_back(id);
+            }
+        }
+        for (std::uint32_t id = 0; id < f_.insts.size(); ++id) {
+            const auto& in = f_.insts[id];
+            if (block_of_[id] == none || !reachable(block_of_[id])) continue;
+            switch (in.op) {
+            case Op::LoadField:
+            case Op::StoreField:
+            case Op::CheckInit:
+            case Op::LoadLength:
+            case Op::LoadData:
+            case Op::LoadStorage:
+            case Op::LoadVersion:
+            case Op::LoadTag: break;
+            default: continue;
+            }
+            const auto entry = in.operands[0];
+            if (entry == none || entry >= f_.insts.size() || f_.insts[entry].op != Op::Lookup ||
+                (f_.insts[entry].imm & 1U) != 0) {
+                fail("V12", at(id) + " reads an entry that is not a lookup that deoptimizes for nil");
+                continue;
+            }
+            if (in.op == Op::LoadTag) continue;
+            const auto words = in.op == Op::CheckInit ? none : in.aux;
+            const bool checked = std::any_of(kinds[entry].begin(), kinds[entry].end(), [&](std::uint32_t k) {
+                const auto& test_id = f_.insts[k].imm;
+                return test_id < f_.type_tests.size() && available(k, block_of_[id], position_[id]) &&
+                       kind_admits(in.op, f_.type_tests[test_id], in.imm, words);
+            });
+            if (!checked) {
+                fail("V12", at(id) + " has no dominating kind check of entry %" + std::to_string(entry) +
+                                " that admits only entries with the words it accesses");
             }
         }
     }

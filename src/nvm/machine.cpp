@@ -22,6 +22,9 @@
 #include "nvr/names.hpp"
 
 #include "kernel_binding.hpp"
+#ifndef NEURA_WASM_RUNTIME
+#include "platform/host_memory.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -488,7 +491,7 @@ public:
     // Only the serial driver owns the whole Execution. An externally
     // advanced Execution can be stopped and inspected between reference steps.
     void allow_sparse_frames() {
-        tier3_full_frames_ = !tier3_native_ || times_ || limits_.parallel_workers != 1 || limits_.keep_regions_at_end ||
+        tier3_full_frames_ = !tier3_native_ || limits_.parallel_workers != 1 || limits_.keep_regions_at_end ||
                              limits_.tier_shadow || tier_shadow_enabled() || tier3::verify_enabled();
 #ifdef NEURA_TEST_FRAME_HOOKS
         tier3_full_frames_ = tier3_full_frames_ || std::getenv("NEURA_TIER3_TEST_FULL_FRAMES") != nullptr;
@@ -711,6 +714,9 @@ public:
     std::uint64_t steps() const { return steps_; }
     std::uint64_t live_heap_cells() const { return live_cells_; }
     std::uint64_t peak_heap_cells() const { return peak_cells_; }
+    std::uint64_t collections() const { return collections_; }
+    std::uint64_t next_collection() const { return next_collection_; }
+    std::uint64_t soft_evictions() const { return soft_evictions_; }
     std::uint64_t live_stack_cells() const { return live_stack_cells_; }
     std::uint64_t peak_stack_cells() const { return peak_stack_cells_; }
     std::uint64_t text_allocations() const { return heap_.text_counters().allocations - text_baseline_.allocations; }
@@ -1694,6 +1700,7 @@ private:
 
     void collect(std::span<const std::uint64_t> temporary_roots, const Heap::Builder* allocation) {
         const TierTimes::Scope timing(times_, TierTimes::Category::Collection);
+        ++collections_;
         for (std::size_t i = 0; i < const_values_.size(); ++i) {
             if (nvr::is_reference(type(image_.constants[i].type).kind)) {
                 mark(const_values_[i]);
@@ -1758,6 +1765,9 @@ private:
             if (scheduler_) release_scheduler_object(handle);
             remove_live_cells(cells);
         });
+        // A soft cell is not a root: one that nothing reaches is swept, and
+        // its registration goes with it. Handles are never reused.
+        std::erase_if(soft_cells_, [&](std::uint64_t handle) { return !heap_.find(handle); });
         const auto headroom = limits_.max_heap_cells - live_cells_;
         next_collection_ = live_cells_ + std::min(headroom, std::max<std::uint64_t>(256, live_cells_ / 2));
     }
@@ -1771,6 +1781,14 @@ private:
         if (cells > next_collection_ - std::min(live_cells_, next_collection_)) {
             collect(temporary_roots, allocation);
         }
+        // The request does not fit after a collection (next_collection_ never
+        // exceeds the limit, so one ran). The heap-limit trap is the only
+        // point that clears soft cells: an armed cell holds a target that no
+        // owner claim holds, and clearing every one of them, then collecting,
+        // is the last thing tried before the trap.
+        if (cells > limits_.max_heap_cells - live_cells_ && evict_soft_cells()) {
+            collect(temporary_roots, allocation);
+        }
         if (cells > limits_.max_heap_cells - live_cells_) {
             fault(TrapKind::HeapLimit, std::string(action) + std::to_string(cells) + " cells");
         }
@@ -1781,6 +1799,29 @@ private:
             next_collection_ = projected + std::min(limits_.max_heap_cells - projected,
                                                     std::max<std::uint64_t>(256, projected / 2));
         }
+    }
+
+    // Clears every registered soft cell that is armed: its target (field 0)
+    // becomes nil when it is a reference, and `armed` (field 1) and `present`
+    // (field 2) become false. Reports whether it cleared any. The cells are
+    // visited in registration order, and every armed one is cleared, so the
+    // result depends only on the program's state. The writes are the
+    // runtime's, as collection is, and are not in a tier-check heap log: a
+    // region that NEURA_TIER_CHECK=1 replays takes only inline state exits
+    // (tier2.cpp, checkable), so no allocation, and no eviction, is in one.
+    bool evict_soft_cells() {
+        bool cleared = false;
+        for (const auto handle : soft_cells_) {
+            const auto item = heap_.find(handle);
+            if (!item || heap_.field(item, 1) == 0) continue;
+            const auto& fields = image_.layouts[heap_.type(item)].fields;
+            if (nvr::is_reference(type(fields[0]).kind)) heap_.set_field(item, 0, 0);
+            heap_.set_field(item, 1, 0);
+            heap_.set_field(item, 2, 0);
+            ++soft_evictions_;
+            cleared = true;
+        }
+        return cleared;
     }
 
     // Allocates the entry `entry` holds. If the allocation collects, the
@@ -2736,6 +2777,14 @@ private:
         } catch (const Fault& failure) {
             item.trapped = true;
             item.trap = failure.trap;
+#ifndef NEURA_WASM_RUNTIME
+        } catch (const std::bad_alloc&) {
+            // Not an item's trap: the process ends (docs/runtime/NVM.md,
+            // "Host memory").
+            platform::exit_out_of_host_memory();
+        } catch (const std::length_error&) {
+            platform::exit_out_of_host_memory();
+#endif
         } catch (const std::exception& error) {
             refuse(std::string("a parallel item could not run: ") + error.what());
         }
@@ -4165,6 +4214,29 @@ private:
             if (heap_.last_handle() >= limits_.max_handles) fault(TrapKind::HandleLimit);
             return heap_.retain_storage(args[0], item);
         }
+        case nvr::StateOp::RegisterSoftCell: {
+            const auto item = typed_entry(args[0], types[0].type);
+            const auto& fields = image_.layouts[heap_.type(item)].fields;
+            if (heap_.kind(item) != EntryKind::Object || fields.size() != 3 ||
+                type(fields[1]).kind != nvr::TypeKind::Bool || type(fields[2]).kind != nvr::TypeKind::Bool)
+                fault(TrapKind::InvalidHandle, "a soft cell is an object of a reference and two bool fields");
+            if (heap_.in_region(item))
+                fault(TrapKind::InvalidRegion, "cannot register a soft cell owned by a region");
+            soft_cells_.push_back(args[0]);
+            return args[0];
+        }
+        case nvr::StateOp::RetainObjectStorage: {
+            const auto item = typed_entry(args[0], types[0].type);
+            if (heap_.kind(item) != EntryKind::Object)
+                fault(TrapKind::InvalidHandle, "object storage retention needs an object");
+            if (heap_.in_region(item))
+                fault(TrapKind::InvalidRegion, "cannot retain object storage owned by a region");
+            if (scheduler_object(args[0]))
+                fault(TrapKind::InvalidTaskOperation, "cannot retain a scheduler object's storage");
+            if (const auto handle = heap_.retained_storage(args[0])) return handle;
+            if (heap_.last_handle() >= limits_.max_handles) fault(TrapKind::HandleLimit);
+            return heap_.retain_storage(args[0], item);
+        }
         case nvr::StateOp::ReadTag:
             return heap_.type(state_receiver(exit, args[0]));
         case nvr::StateOp::ReadField: {
@@ -4295,7 +4367,7 @@ private:
         case nvr::StateOp::FreeObject: {
             const auto item = typed_entry(args[0], types[0].type);
             if (heap_.is_storage_handle(args[0]))
-                fault(TrapKind::InvalidHandle, "retained cell storage is released by collection");
+                fault(TrapKind::InvalidHandle, "pointer-owned storage is released by collection");
             if (heap_.in_region(item)) {
                 fault(TrapKind::InvalidRegion, "handle " + std::to_string(args[0]) + " belongs to a region and is freed by its release");
             }
@@ -4820,6 +4892,11 @@ private:
     std::uint64_t peak_stack_cells_ = 0;
     std::uint64_t region_serial_ = 0;
     std::vector<std::uint64_t> static_handles_;
+    // The soft cells RegisterSoftCell registered and collection has not
+    // swept, in registration order, and how many cells eviction cleared.
+    std::vector<std::uint64_t> soft_cells_;
+    std::uint64_t soft_evictions_ = 0;
+    std::uint64_t collections_ = 0;
     mutable std::optional<std::vector<std::string>> policy_names_;
     std::map<std::uint64_t, std::uint64_t> released_handles_;
     FleetHeapCells* fleet_heap_ = nullptr;
@@ -5443,6 +5520,9 @@ std::optional<HostValue> Execution::invoke_callback(std::string_view name, std::
 std::uint64_t Execution::steps() const { return state_->steps(); }
 std::uint64_t Execution::live_heap_cells() const { return state_->live_heap_cells(); }
 std::uint64_t Execution::peak_heap_cells() const { return state_->peak_heap_cells(); }
+std::uint64_t Execution::collections() const { return state_->collections(); }
+std::uint64_t Execution::next_collection() const { return state_->next_collection(); }
+std::uint64_t Execution::soft_evictions() const { return state_->soft_evictions(); }
 std::uint64_t Execution::text_allocations() const { return state_->text_allocations(); }
 std::uint64_t Execution::text_bytes_copied() const { return state_->text_bytes_copied(); }
 std::uint64_t Execution::live_stack_cells() const { return state_->live_stack_cells(); }

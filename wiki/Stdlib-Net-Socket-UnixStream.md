@@ -34,17 +34,17 @@ The following public declarations are taken from the module source; each links t
   The longest a read waits; zero waits without limit.
 - **UnixStream.UnixStream** · [`export let set_read_timeout = func(timeout: Duration)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L75)
   Sets the read timeout. A negative timeout traps with "invalid argument: negative timeout".
-- **UnixStream.UnixStream** · [`export let peer_address = func -> Optional<UnixAddr>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L80)
-  The dialed peer, or `None` for an accepted socket.
-- **UnixStream.UnixStream** · [`export let local_address = func -> Result<UnixAddr>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L85)
+- **UnixStream.UnixStream** · [`export let peer_address = func -> Optional<UnixAddr>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L81)
+  The dialed peer; for an accepted socket, the path its peer bound, or `None` for an unnamed peer (the usual case).
+- **UnixStream.UnixStream** · [`export let local_address = func -> Result<UnixAddr>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L86)
   The listener's address for an accepted socket; otherwise it asks the host, which traps in For accepted streams the host reports the bound address. Tagged `#NoDiscard`.
-- **UnixStream.UnixStream** · [`export let shutdown = func(how: Shutdown) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L99)
+- **UnixStream.UnixStream** · [`export let shutdown = func(how: Shutdown) -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L100)
   Ends reading, writing or both on the connected Unix stream. Tagged `#NoDiscard`.
-- **UnixStream.UnixStream** · [`export let close = func -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L109)
+- **UnixStream.UnixStream** · [`export let close = func -> Result<Unit>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L110)
   Releases the connection. Closing again returns Ok.
-- **UnixStream.UnixStream** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L115)
+- **UnixStream.UnixStream** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L116)
   Text such as "UnixStream(to /run/app.sock)" or "UnixStream(accepted on @bus)".
-- **UnixStream** · [`export let connect = func(address: UnixAddr) -> Result<UnixStream>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L123)
+- **UnixStream** · [`export let connect = func(address: UnixAddr) -> Result<UnixStream>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/socket/unix-stream.nra#L124)
   Connects to the Unix-domain stream socket at `address` (`neura.net.unix.connect`). Tagged `#NoDiscard`.
 <!-- END SOURCE API -->
 

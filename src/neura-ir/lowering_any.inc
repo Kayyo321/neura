@@ -6,6 +6,7 @@
 // A scope-bound value converted to a type that forgets it, `class`, an
 // interface or `any`, could outlive its scope (E0605).
 void Lowering::reject_erasure(const IrType& actual, const IrType& target, const Span& span) const {
+    reject_owner_erasure(actual, target, span);
     if (!scope_bound(actual) || scope_bound(target)) return;
     if (!class_reference(target) && target.kind != TypeKind::Any) return;
     const auto what = target.kind == TypeKind::Any ? std::string("any")
@@ -16,6 +17,43 @@ void Lowering::reject_erasure(const IrType& actual, const IrType& target, const 
         .with_code("E0605").label("this value is bound to its task scope")
         .note("converted to " + what + ", it would no longer be known to be scope-bound")
         .help("compare task handles with '==' rather than passing them as 'class'");
+}
+
+// A UniquePointer converted to `class`, an interface or `any` would be a
+// copy of the owner that the ownership check cannot follow (E0466,
+// docs/lang/Neura0.3.1.md, UniquePointer).
+bool Lowering::unique_owner(const IrType& type) const {
+    return type.kind == TypeKind::Object && pointer_class(program_, type.symbol) == PointerKind::Unique;
+}
+
+void Lowering::reject_owner_erasure(const IrType& actual, const IrType& target, const Span& span) const {
+    if (!unique_owner(actual) || unique_owner(target)) return;
+    if (!class_reference(target) && target.kind != TypeKind::Any) return;
+    throw Diagnostic(span, "a value of type " + describe(actual) + " cannot be converted to " +
+                               (target.kind == TypeKind::Any ? std::string("any") : describe(target)))
+        .with_code("E0466").label("this owner would be copied where the compiler cannot follow it")
+        .note("a UniquePointer has one owner at a time, so it is never held as a class, an interface or any")
+        .help("pass the UniquePointer itself, or the value its with_read callback returns");
+}
+
+// A type test of a UniquePointer, which could bind the owner under another
+// type (E0466).
+void Lowering::reject_owner_test(const IrType& subject, const Span& span) const {
+    if (!unique_owner(subject)) return;
+    throw Diagnostic(span, "a value of type " + describe(subject) + " cannot be tested with a type")
+        .with_code("E0466").label("a type test could bind this owner under another type")
+        .note("a UniquePointer has one owner at a time; its type is known, so it needs no test")
+        .help("use the UniquePointer directly, or test the target inside a with_read callback");
+}
+
+// A cast, a type test or a type pattern whose target is a UniquePointer type
+// would turn an erased copy back into an owner (E0466).
+void Lowering::reject_owner_target(const IrType& actual, const IrType& target, const Span& span) const {
+    if (!unique_owner(target) || unique_owner(actual)) return;
+    throw Diagnostic(span, "a value of type " + describe(actual) + " cannot become a " + describe(target))
+        .with_code("E0466").label("a cast or type test for an owner type would make a second owner")
+        .note("a UniquePointer is never erased, so a value of another type that is one would be a copy")
+        .help("keep the UniquePointer itself where the value comes from");
 }
 
 // `any` is a type name wherever a type is read, so no type-like

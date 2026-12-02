@@ -6,6 +6,8 @@
 #   cancelled        tasks parked in read, accept, and sleep, cancelled by a deadline
 #   sleep            three one-second sleeps that overlap
 #   with-connection  TcpStream.with_connection closing on Ok, on Err, and on cancellation
+#   handoff          accepted connections handed to serving tasks (section 8.4),
+#                    and handoff-tests under schedule exploration (section 14.4)
 #
 # Each is run live, recorded, and replayed without any capability. The tests
 # need loopback sockets: when the sandbox refuses them the programs fail
@@ -82,13 +84,14 @@ endfunction()
 # ---------------------------------------------------------------------------
 # The echo service.
 run_all(echo --allow-net)
-foreach(service IN ITEMS connect accept read write)
+foreach(service IN ITEMS connect read write)
     if(NOT trace MATCHES "\nrequest neura[.]net[.]${service} 2 ")
         message(FATAL_ERROR "echo: the trace holds no version 2 ${service} request")
     endif()
 endforeach()
-if(NOT trace MATCHES "\nrequest neura[.]net[.]accept 2 \\[[0-9]+\\] task [0-9]+ tick [0-9]+ cancellable\nok [0-9]+\n")
-    message(FATAL_ERROR "echo: the accepts are not recorded as cancellable overlapping requests\n${trace}")
+# Accepts use version 3, whose answer holds the peer: the trace records it, and the replays above handed it back.
+if(NOT trace MATCHES "\nrequest neura[.]net[.]accept 3 \\[[0-9]+\\] task [0-9]+ tick [0-9]+ cancellable\nok \\[[0-9]+, \"127[.]0[.]0[.]1\", [0-9]+\\]\n")
+    message(FATAL_ERROR "echo: the accepts are not recorded as cancellable overlapping version 3 requests with the peer\n${trace}")
 endif()
 
 # The same program without the capability fails loudly: nothing is served.
@@ -149,4 +152,29 @@ endif()
 # with_connection closes on Ok, on Err, and on cancellation.
 run_all(with-connection --allow-net --allow-clock)
 
-message(STATUS "concurrency io: echo, cancelled, sleep, and with-connection ran live, recorded, and replayed")
+# ---------------------------------------------------------------------------
+# The hand-off of accepted connections: two tasks adopt one handle and the host
+# grants the first adoption and refuses the second with busy (17).
+run_all(handoff --allow-net)
+string(REGEX MATCH "\nrequest neura[.]net[.]handoff[.]adopt 1 \\[0, ([0-9]+)\\] task [0-9]+ tick [0-9]+\nok 0\n" granted
+    "${trace}")
+set(raced "${CMAKE_MATCH_1}")
+if(NOT granted OR
+   NOT trace MATCHES "\nrequest neura[.]net[.]handoff[.]adopt 1 \\[0, ${raced}\\] task [0-9]+ tick [0-9]+\nerror 17\n")
+    message(FATAL_ERROR "handoff: the trace does not record one adoption granted and the next refused\n${trace}")
+endif()
+foreach(service IN ITEMS detach pending)
+    if(NOT trace MATCHES "\nrequest neura[.]net[.]handoff[.]${service} 1 ")
+        message(FATAL_ERROR "handoff: the trace holds no ${service} request")
+    endif()
+endforeach()
+
+# Under 16 schedules, whichever adopting task runs first, one gets the stream
+# and the other net.adopted (handoff-tests.nra).
+neura(explored test --allow-net --schedules 16 "${programs}/handoff-tests.nra")
+if(NOT explored_status STREQUAL "0" OR
+   NOT explored_stdout MATCHES "PASS HandoffTests[.]test_two_adoptions_give_one_stream \\[16 schedules\\]\n")
+    message(FATAL_ERROR "handoff: schedule exploration failed (${explored_status})\n${explored_stdout}\n${explored_stderr}")
+endif()
+
+message(STATUS "concurrency io: echo, cancelled, sleep, with-connection, and handoff ran live, recorded, and replayed")

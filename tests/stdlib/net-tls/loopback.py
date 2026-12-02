@@ -3,6 +3,7 @@
 
 import argparse
 import concurrent.futures
+import os
 import pathlib
 import socket
 import ssl
@@ -85,8 +86,13 @@ def serve(listener, context, case):
                     raise
 
 
+# NEURA_TEST_TIMEOUT_SCALE comes from CMake (docs/ContinuousIntegration.md). The
+# limit of run() only guards against a hang, so it grows on slow machines.
+RUN_TIMEOUT = 30 * int(os.environ.get("NEURA_TEST_TIMEOUT_SCALE", "1"))
+
+
 def run(args):
-    result = subprocess.run(args, text=True, capture_output=True, timeout=30)
+    result = subprocess.run(args, text=True, capture_output=True, timeout=RUN_TIMEOUT)
     if result.returncode:
         raise AssertionError(f"command exited with {result.returncode}: {result.stderr}\n{result.stdout}")
     return result.stdout.strip()
@@ -124,6 +130,129 @@ def buffered_server(runner, openssl, certificate, key, client_certificate, clien
                         server.kill()
 
 
+def handoff_server(neura, openssl, certificate, key, root):
+    """TlsAcceptor.accept_handle and TlsStream.adopt (loopback/handoff.nra): a silent client's handshake waits in
+    its own task while a second client is served; a lone silent client times out in its own task; a missing key
+    fails the adoption and closes the connection."""
+    image = root / "handoff.nvr"
+    run([str(neura), "build", str(pathlib.Path(__file__).with_name("loopback") / "handoff.nra"), "-o", str(image)])
+
+    def start(mode):
+        server = subprocess.Popen([str(neura), "run", str(image), "--", mode, str(certificate), str(key)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        address = server.stdout.readline().strip()
+        if not address.startswith("127.0.0.1:"):
+            server.kill()
+            raise AssertionError(f"invalid Neura server address: {address!r}\n{server.stderr.read()}")
+        host, port = address.split(":")
+        return server, address, (host, int(port))
+
+    server, address, endpoint = start("pair")
+    try:
+        silent = socket.create_connection(endpoint, timeout=5)
+        client = subprocess.run([str(openssl), "s_client", "-quiet", "-alpn", "h2", "-connect", address,
+                                 "-servername", "localhost", "-verify_hostname", "localhost", "-verify_return_error",
+                                 "-CAfile", str(certificate)], text=True, input="ping", capture_output=True, timeout=20)
+        assert client.returncode == 0 and client.stdout == "pong", (client.stdout, client.stderr)
+        assert server.stdout.readline().strip() == "as TCP: net.handoff_kind"
+        served = server.stdout.readline().strip()
+        assert served.startswith("speaking served 4 bytes over h2 from 127.0.0.1:"), served
+        silent.close()
+        output, error = server.communicate(timeout=20)
+        assert server.returncode == 0, (output, error)
+        lines = output.splitlines()
+        assert len(lines) == 2 and lines[0].startswith("silent handshake: ") and lines[1] == "done", (output, error)
+        print("PASS handoff: a stalled handshake waits in its own task while another client is served")
+    finally:
+        if server.poll() is None:
+            server.kill()
+
+    server, address, endpoint = start("silent")
+    try:
+        with socket.create_connection(endpoint, timeout=5):
+            output, error = server.communicate(timeout=20)
+        assert output.splitlines() == ["silent handshake: TimedOut", "done"], (output, error)
+        print("PASS handoff: a silent client's handshake times out in the adopting task")
+    finally:
+        if server.poll() is None:
+            server.kill()
+
+    server, address, endpoint = start("badkey")
+    try:
+        with socket.create_connection(endpoint, timeout=10) as connection:
+            assert connection.recv(1) == b"", "the connection stayed open after the failed adoption"
+            output, error = server.communicate(timeout=20)
+        assert output.splitlines()[0].startswith("badkey handshake: ") and output.splitlines()[1:] == ["done"], output
+        print("PASS handoff: a failed adoption closes the connection")
+    finally:
+        if server.poll() is None:
+            server.kill()
+
+
+def h2_timeouts_server(neura, certificate, key, root):
+    """The HTTP/2 server's preface and idle timeouts over TLS (loopback/h2-timeouts.nra): a client that sends no
+    preface is closed after the 300 ms preface timeout, and one that sends its preface and SETTINGS, acknowledges
+    the server's and then stays silent is closed after the 600 ms idle timeout with a GOAWAY."""
+    image = root / "h2-timeouts.nvr"
+    run([str(neura), "build", str(pathlib.Path(__file__).with_name("loopback") / "h2-timeouts.nra"), "-o", str(image)])
+    server = subprocess.Popen([str(neura), "run", str(image), "--", str(certificate), str(key)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        address = server.stdout.readline().strip()
+        if not address.startswith("127.0.0.1:"):
+            server.kill()
+            raise AssertionError(f"invalid Neura server address: {address!r}\n{server.stderr.read()}")
+        host, port = address.split(":")
+        context = ssl.create_default_context(cafile=str(certificate))
+        context.set_alpn_protocols(["h2"])
+
+        def open_tls():
+            connection = context.wrap_socket(socket.create_connection((host, int(port)), timeout=5),
+                                             server_hostname="localhost")
+            assert connection.selected_alpn_protocol() == "h2", connection.selected_alpn_protocol()
+            return connection
+
+        def read_to_end(connection, data=b""):
+            # The server must end the connection within the socket timeout; a timeout here is a failure.
+            while True:
+                try:
+                    chunk = connection.recv(4096)
+                except (ConnectionResetError, ssl.SSLEOFError, ssl.SSLZeroReturnError):
+                    return data
+                if not chunk:
+                    return data
+                data += chunk
+
+        def frame_types(data):
+            types, at = [], 0
+            while at + 9 <= len(data):
+                size = int.from_bytes(data[at:at + 3], "big")
+                types.append((data[at + 3], data[at + 4]))
+                at += 9 + size
+            return types
+
+        with open_tls() as silent:
+            read_to_end(silent)
+        print("PASS h2 timeouts: a TLS client without a preface is closed after the preface timeout")
+
+        with open_tls() as idle:
+            idle.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + bytes(9)[:3] + b"\x04" + bytes(5))
+            data = b""
+            while (4, 0) not in frame_types(data):
+                chunk = idle.recv(4096)
+                assert chunk, ("the server ended before its SETTINGS", data)
+                data += chunk
+            idle.sendall(b"\x00\x00\x00\x04\x01\x00\x00\x00\x00")
+            types = frame_types(read_to_end(idle, data))
+        assert (7, 0) in types, ("no GOAWAY before the idle close", types)
+        print("PASS h2 timeouts: an idle TLS connection gets a GOAWAY and is closed after the idle timeout")
+        output, error = server.communicate(timeout=20)
+        assert server.returncode == 0 and output.splitlines()[-1:] == ["done"], (output, error)
+    finally:
+        if server.poll() is None:
+            server.kill()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--neura", type=pathlib.Path, required=True)
@@ -151,6 +280,8 @@ def main():
         run([str(args.neura), "build", str(source), "-o", str(image)])
         runner = [str(args.neura), "run", str(image)]
         buffered_server(runner, args.openssl, certificate, key, client_certificate, client_key)
+        handoff_server(args.neura, args.openssl, certificate, key, root)
+        h2_timeouts_server(args.neura, certificate, key, root)
         trace = root / "tls.trace"
         cases = {"round-trip": "pong", "orderly-close": "end", "untrusted": "PermissionDenied",
                  "wrong-name": "PermissionDenied", "handshake-timeout": "TimedOut", "truncated-record": "ConnectionReset",
@@ -171,6 +302,10 @@ def main():
                     identity = "wrong.test" if case == "wrong-name" else "localhost"
                     arguments = ["--", mode, address, "" if case == "untrusted" else str(certificate), identity]
                     if case == "refused":
+                        # Nothing listens on a closed port, so Linux and macOS both refuse the
+                        # connection. A bound socket that never listens is refused on Linux, but
+                        # macOS drops the SYN and the connect times out.
+                        listener.close()
                         actual = run(runner + arguments)
                     else:
                         listener.listen(1)
