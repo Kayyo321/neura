@@ -214,11 +214,13 @@ jobs:
       # limit of 0.3.1.
       - name: Fetch and verify the server component sources (Windows)
         if: ${{ runner.os == 'Windows' }}
+        timeout-minutes: 15
         shell: pwsh
         run: ./packaging/build-server-components.ps1 -Fetch -Downloads server-downloads
 
       - name: Build the server components (Windows)
         if: ${{ runner.os == 'Windows' }}
+        timeout-minutes: 75
         shell: pwsh
         run: |
           ./packaging/build-server-components.ps1 -Downloads server-downloads -Jobs $env:JOBS "$env:RUNNER_TEMP\server-components" *>&1 |
@@ -703,9 +705,11 @@ jobs:
           path: server-downloads
           key: server-sources-${{ hashFiles('packaging/server-components.lock.toml') }}
       - name: Fetch and verify the server component sources
+        timeout-minutes: 15
         shell: pwsh
         run: ./packaging/build-server-components.ps1 -Fetch -Downloads server-downloads
       - name: Build the server components
+        timeout-minutes: 75
         shell: pwsh
         run: |
           ./packaging/build-server-components.ps1 -Downloads server-downloads -Jobs $env:JOBS "$env:RUNNER_TEMP\server-components"

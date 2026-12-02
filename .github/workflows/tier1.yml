@@ -443,6 +443,7 @@ jobs:
           path: server-downloads
           key: server-sources-${{ hashFiles('packaging/server-components.lock.toml') }}
       - name: Fetch and verify the server component sources
+        timeout-minutes: 15
         shell: pwsh
         run: ./packaging/build-server-components.ps1 -Fetch -Downloads server-downloads
       - name: Name the built server components
@@ -460,8 +461,11 @@ jobs:
         with:
           path: server-components
           key: ${{ steps.server-key.outputs.key }}
+      # Each program the script runs has its own limit (the script names the
+      # step that exceeded it); this is the outer bound, well under the job's.
       - name: Build the server components
         if: ${{ steps.server-built.outputs.cache-hit != 'true' }}
+        timeout-minutes: 75
         shell: pwsh
         run: ./packaging/build-server-components.ps1 -Downloads server-downloads -Jobs $env:JOBS $env:NEURA_SERVER_COMPONENTS
       # Which OpenSSL build this run got: NASM or the no-asm fallback.

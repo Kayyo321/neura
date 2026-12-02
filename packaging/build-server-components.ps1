@@ -36,6 +36,12 @@ sets up), and needs Perl (Strawberry Perl on the windows-2022 image), GnuPG (Git
 CMake. OpenSSL's assembler code needs NASM. Without NASM the build falls back to no-asm, which is slower but
 equivalent, and components.txt and the job summary say so (RULINGS-21: CI must say which build it got).
 
+Every external program runs through Invoke-Step, which gives it a closed standard input, a time limit and a progress
+line each minute. The script waits for the process, not for its output pipes to close, so a child that inherits them
+and outlives its parent cannot hold the script. A step that exceeds its limit is killed with its children, and the
+script stops naming the step and printing the end of its output: a tool that waits for input or never exits fails in
+minutes, not at the job's own limit.
+
 The libraries are static and use the static MSVC runtime (/MT), as Neura's Windows build does
 (CMAKE_MSVC_RUNTIME_LIBRARY in cmake/NeuraWindows.cmake). No build machine path is compiled in: OpenSSL is
 configured with a fixed prefix and installed under PREFIX through DESTDIR. Its OPENSSLDIR is the OpenSSL default on
@@ -82,6 +88,81 @@ function Find-Tool([string] $name, [string[]] $fallbacks) {
     return $null
 }
 
+function Show-Tail([string] $path, [string] $label) {
+    if ((Test-Path -LiteralPath $path -PathType Leaf) -and (Get-Item -LiteralPath $path).Length -gt 0) {
+        Write-Host "---- end of $label ($path)"
+        Get-Content -LiteralPath $path -Tail 60 | Write-Host
+    }
+}
+
+function Last-Line([string] $path) {
+    try {
+        foreach ($candidate in $path, "$path.err") {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $line = Get-Content -LiteralPath $candidate -Tail 1 -ErrorAction Stop
+                if ($line) { return "$line" }
+            }
+        }
+    } catch { }
+    return '(no output yet)'
+}
+
+# Runs one external program and returns when it exits with status 0. Any other exit, or running past MINUTES, stops the
+# script naming NAME and printing the end of the program's output. The program's standard input is closed at once, so
+# a tool that reads input gets end-of-file instead of waiting for the runner. Its output goes to LOG (standard error
+# to LOG.err), unbuffered so that the progress line shows the last line. The script waits for the process itself,
+# never for its pipes to close, so a descendant that inherits the pipes and outlives the program cannot hold the
+# script; a timed-out step is killed with its children.
+function Invoke-Step([string] $name, [string] $program, [string[]] $arguments, [string] $log, [int] $minutes,
+                     [string] $workingDirectory = (Get-Location).Path) {
+    Write-Host "${name}: starting (limit $minutes min; output $log)"
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = $program
+    foreach ($argument in $arguments) { $start.ArgumentList.Add($argument) }
+    $start.WorkingDirectory = $workingDirectory
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $outputFile = New-Object IO.FileStream($log, 'Create', 'Write', 'ReadWrite', 1)
+    $errorFile = New-Object IO.FileStream("$log.err", 'Create', 'Write', 'ReadWrite', 1)
+    try {
+        $process = [Diagnostics.Process]::Start($start)
+        try { $process.StandardInput.Close() } catch { }
+        $copies = @($process.StandardOutput.BaseStream.CopyToAsync($outputFile),
+                    $process.StandardError.BaseStream.CopyToAsync($errorFile))
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $timedOut = $false
+        while (-not $process.WaitForExit(60000)) {
+            if ($clock.Elapsed.TotalMinutes -ge $minutes) {
+                $timedOut = $true
+                try { $process.Kill($true) } catch { }
+                [void] $process.WaitForExit(30000)
+                break
+            }
+            Write-Host "${name}: running for $([int] $clock.Elapsed.TotalMinutes) of $minutes min; last output: $(Last-Line $log)"
+        }
+        # The pipes close when the program and its descendants have exited; wait for the rest of the output briefly.
+        try { [void] [Threading.Tasks.Task]::WaitAll($copies, 5000) } catch { }
+        $status = if ($timedOut) { $null } else { $process.ExitCode }
+    } finally {
+        $outputFile.Dispose()
+        $errorFile.Dispose()
+    }
+    if ($timedOut) {
+        Show-Tail $log "$name output"
+        Show-Tail "$log.err" "$name error output"
+        Fail "$name ($(Split-Path -Leaf $program)) did not finish within $minutes minutes and was killed"
+    }
+    if ($status -ne 0) {
+        Show-Tail $log "$name output"
+        Show-Tail "$log.err" "$name error output"
+        Fail "$name ($(Split-Path -Leaf $program)) exited with status $status"
+    }
+    Write-Host "${name}: done in $([int] $clock.Elapsed.TotalSeconds) s"
+}
+
 $gitUsr = 'C:\Program Files\Git\usr\bin'
 $gpg = Find-Tool 'gpg' @("$gitUsr\gpg.exe")
 if (-not $gpg) { Fail 'GnuPG (gpg) is required to verify release signatures' }
@@ -91,8 +172,11 @@ if (-not $gpg) { Fail 'GnuPG (gpg) is required to verify release signatures' }
 $cygpath = Join-Path (Split-Path -Parent $gpg) 'cygpath.exe'
 function Gpg-Path([string] $path) {
     if (Test-Path $cygpath -PathType Leaf) {
-        $converted = & $cygpath -u $path
-        if ($LASTEXITCODE -ne 0 -or -not $converted) { Fail "cannot convert $path for gpg" }
+        $log = Join-Path ([IO.Path]::GetTempPath()) ("neura-cygpath-" + [guid]::NewGuid().ToString('N') + '.log')
+        Invoke-Step 'cygpath' $cygpath @('-u', $path) $log 1
+        $converted = (Get-Content -LiteralPath $log -TotalCount 1)
+        Remove-Item -Force -LiteralPath $log, "$log.err" -ErrorAction SilentlyContinue
+        if (-not $converted) { Fail "cannot convert $path for gpg" }
         return $converted
     }
     return $path
@@ -115,11 +199,15 @@ function Verify-Signature([string] $section, [string] $signature, [string] $arch
     New-Item -ItemType Directory -Path $keyring | Out-Null
     try {
         $gpgHome = Gpg-Path $keyring
-        & $gpg --no-options --homedir $gpgHome --batch --no-autostart --quiet --import (Gpg-Path $key)
-        if ($LASTEXITCODE -ne 0) { Fail "${section}: cannot import release key $key" }
-        $status = & $gpg --no-options --homedir $gpgHome --batch --no-autostart --no-auto-key-retrieve `
-            --trust-model always --status-fd 1 --verify (Gpg-Path $signature) (Gpg-Path $archive) 2>$null
-        if ($LASTEXITCODE -ne 0) { Fail "${section}: signature verification failed for $(Split-Path -Leaf $archive)" }
+        # --batch --no-tty: gpg never prompts; --no-autostart: it starts no agent; no keyserver is contacted
+        # (--no-auto-key-retrieve), and its standard input is at end-of-file (Invoke-Step).
+        $gpgLog = Join-Path $keyring 'gpg.log'
+        Invoke-Step "${section}: gpg --import" $gpg @('--no-options', '--homedir', $gpgHome, '--batch', '--no-tty',
+            '--no-autostart', '--no-auto-key-retrieve', '--quiet', '--import', (Gpg-Path $key)) $gpgLog 2
+        Invoke-Step "${section}: gpg --verify" $gpg @('--no-options', '--homedir', $gpgHome, '--batch', '--no-tty',
+            '--no-autostart', '--no-auto-key-retrieve', '--trust-model', 'always', '--status-fd', '1', '--verify',
+            (Gpg-Path $signature), (Gpg-Path $archive)) $gpgLog 2
+        $status = Get-Content -LiteralPath $gpgLog
         $valid = 0
         $pinned = 0
         foreach ($line in $status) {
@@ -141,7 +229,8 @@ function Verify-Signature([string] $section, [string] $signature, [string] $arch
 function Download([string] $section, [string] $url, [string] $destination) {
     Write-Host "${section}: downloading $url"
     $temporary = "$destination.partial"
-    Invoke-WebRequest -Uri $url -OutFile $temporary -UseBasicParsing -MaximumRedirection 5
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -Uri $url -OutFile $temporary -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 300
     Move-Item -Force -LiteralPath $temporary -Destination $destination
 }
 
@@ -190,14 +279,6 @@ foreach ($old in $work, "$Prefix\openssl", "$Prefix\nghttp2", "$Prefix\licenses"
 }
 New-Item -ItemType Directory -Path $work, "$Prefix\licenses" | Out-Null
 
-function Run([string] $log, [scriptblock] $command) {
-    & $command *> $log
-    if ($LASTEXITCODE -ne 0) {
-        Get-Content -LiteralPath $log -Tail 60 | Write-Host
-        Fail "a step failed; see the end of $log above"
-    }
-}
-
 # Copies the licence the lock names out of the unpacked source, after checking its digest.
 function Licence([string] $section, [string] $destination) {
     $path = Join-Path $work (Lock-Value $section 'license_path')
@@ -220,46 +301,49 @@ $nghttp2Version = Lock-Value 'nghttp2' 'version'
 $asm = if ($nasm) { 'nasm' } else { 'no-asm' }
 Write-Host "openssl: building $opensslVersion ($asm)"
 if ($nasm) { $env:PATH = "$(Split-Path -Parent $nasm);$env:PATH" }
-Run "$work\openssl-unpack.log" { & $tar -xzf $opensslArchive -C $work }
-Push-Location "$work\openssl-$opensslVersion"
-try {
-    $configure = @('Configure', 'VC-WIN64A', '--prefix=C:\neura-openssl', '--openssldir=C:\Program Files\Common Files\SSL',
-        'no-shared', 'no-module', 'no-tests', 'no-docs')
-    if (-not $nasm) { $configure += 'no-asm' }
-    Run "$work\openssl-configure.log" { & perl @configure }
-    Run "$work\openssl-build.log" { & nmake /nologo }
-    Run "$work\openssl-install.log" { & nmake /nologo install_sw "DESTDIR=$work\openssl-root" }
-} finally {
-    Pop-Location
-}
+$perl = (Get-Command perl).Source
+$nmake = (Get-Command nmake).Source
+$cmake = (Get-Command cmake).Source
+Invoke-Step 'openssl: unpack' $tar @('-xzf', $opensslArchive, '-C', $work) "$work\openssl-unpack.log" 10
+$opensslSource = "$work\openssl-$opensslVersion"
+$configure = @('Configure', 'VC-WIN64A', '--prefix=C:\neura-openssl', '--openssldir=C:\Program Files\Common Files\SSL',
+    'no-shared', 'no-module', 'no-tests', 'no-docs')
+if (-not $nasm) { $configure += 'no-asm' }
+Invoke-Step 'openssl: configure' $perl $configure "$work\openssl-configure.log" 15 $opensslSource
+Invoke-Step 'openssl: build' $nmake @('/nologo') "$work\openssl-build.log" 45 $opensslSource
+Invoke-Step 'openssl: install' $nmake @('/nologo', 'install_sw', "DESTDIR=$work\openssl-root") "$work\openssl-install.log" 10 $opensslSource
 $installed = Join-Path $work 'openssl-root\neura-openssl'
 if (-not (Test-Path $installed)) { Fail "the OpenSSL install is not under $installed" }
 Move-Item -LiteralPath $installed -Destination "$Prefix\openssl"
-$built = ((& "$Prefix\openssl\bin\openssl.exe" version) -split ' ')[1]
+Invoke-Step 'openssl: version' "$Prefix\openssl\bin\openssl.exe" @('version') "$work\openssl-version.log" 2
+$built = ((Get-Content -LiteralPath "$work\openssl-version.log" -TotalCount 1) -split ' ')[1]
 if ($built -ne $opensslVersion) { Fail "the OpenSSL build reports $built, not $opensslVersion" }
 Licence 'openssl' 'openssl-LICENSE.txt'
 
 # nghttp2: the library only, static, with the static runtime. Its consumers define NGHTTP2_STATICLIB
 # (cmake/windows/server-components.cmake), which the header needs to drop dllimport.
 Write-Host "nghttp2: building $nghttp2Version"
-Run "$work\nghttp2-unpack.log" { & $tar -xf $nghttp2Archive -C $work }
+Invoke-Step 'nghttp2: unpack' $tar @('-xf', $nghttp2Archive, '-C', $work) "$work\nghttp2-unpack.log" 10
 $generator = if (Get-Command ninja -ErrorAction SilentlyContinue) { 'Ninja' } else { 'NMake Makefiles' }
-Run "$work\nghttp2-configure.log" {
-    & cmake -S "$work\nghttp2-$nghttp2Version" -B "$work\nghttp2-build" -G $generator -DCMAKE_BUILD_TYPE=Release `
-        "-DCMAKE_INSTALL_PREFIX=$Prefix\nghttp2" -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
-        -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DENABLE_LIB_ONLY=ON -DBUILD_SHARED_LIBS=OFF `
-        -DBUILD_STATIC_LIBS=ON -DBUILD_TESTING=OFF -DENABLE_DOC=OFF
-}
-Run "$work\nghttp2-build.log" { & cmake --build "$work\nghttp2-build" --parallel $Jobs }
-Run "$work\nghttp2-install.log" { & cmake --install "$work\nghttp2-build" }
+# The compiler is named, as the windows-msvc presets name it: on a runner CMake's own search with Ninja can find a
+# MinGW gcc on the PATH (C:\mingw64\bin, Strawberry Perl's C toolchain) before cl.
+Invoke-Step 'nghttp2: configure' $cmake @('-S', "$work\nghttp2-$nghttp2Version", '-B', "$work\nghttp2-build",
+    '-G', $generator, '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl',
+    "-DCMAKE_INSTALL_PREFIX=$Prefix\nghttp2", '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
+    '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded', '-DENABLE_LIB_ONLY=ON', '-DBUILD_SHARED_LIBS=OFF',
+    '-DBUILD_STATIC_LIBS=ON', '-DBUILD_TESTING=OFF', '-DENABLE_DOC=OFF') "$work\nghttp2-configure.log" 15
+Invoke-Step 'nghttp2: build' $cmake @('--build', "$work\nghttp2-build", '--parallel', "$Jobs") "$work\nghttp2-build.log" 20
+Invoke-Step 'nghttp2: install' $cmake @('--install', "$work\nghttp2-build") "$work\nghttp2-install.log" 5
 foreach ($extra in "$Prefix\nghttp2\share", "$Prefix\nghttp2\bin", "$Prefix\nghttp2\lib\pkgconfig", "$Prefix\nghttp2\lib\cmake") {
     if (Test-Path $extra) { Remove-Item -Recurse -Force -LiteralPath $extra }
 }
 $version = Select-String -LiteralPath "$Prefix\nghttp2\include\nghttp2\nghttp2ver.h" -Pattern "^#define NGHTTP2_VERSION `"$([regex]::Escape($nghttp2Version))`""
 if (-not $version) { Fail "the nghttp2 build is not $nghttp2Version" }
+if (-not (Test-Path "$Prefix\nghttp2\lib\nghttp2.lib" -PathType Leaf)) { Fail "the nghttp2 install has no lib\nghttp2.lib" }
 Licence 'nghttp2' 'nghttp2-COPYING'
 
-$compiler = ((& cl 2>&1) | Select-Object -First 1)
+# The compiler's file version, read without running it (cl with no arguments prints its banner and usage).
+$compiler = 'cl ' + (Get-Item -LiteralPath (Get-Command cl).Source).VersionInfo.FileVersion
 @(
     "openssl $opensslVersion $(Lock-Value 'openssl' 'sha256')",
     "openssl-assembler $asm",
