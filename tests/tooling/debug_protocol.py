@@ -904,7 +904,20 @@ let App = module:program.Entry (
         # A started host request (Std.Concurrent.Pending, docs/lang/Concurrency.md
         # section 6) under the debugger: a breakpoint between the start and
         # the wait stops in the task with the request pending, and the
-        # program then selects on it, waits for it and exits normally.
+        # program then selects on it, waits for it and exits normally. A 0 ms
+        # sleep has completed before the task parks, so its answer is
+        # delivered by the same poll that reports every task parked: the
+        # adapter must run the woken task then, not wait for another event.
+        for millis in (0, 1):
+            with self.subTest(millis=millis):
+                if millis:
+                    self.client.close()
+                    self.client = Client()
+                    self.client.request('initialize', {'adapterID': 'neura', 'linesStartAt1': True,
+                                                       'columnsStartAt1': True})
+                self.started_request_session(millis)
+
+    def started_request_session(self, millis):
         source = """let program = import:Std.Program;
 let console = import:Std.Io.Console;
 let durations = import:Std.Time.Duration;
@@ -927,14 +940,14 @@ let sleep_once = func(millis: int64) -> string {
 let App = module:program.Entry (
     export let.override main = func(args: string[]) -> program.ExitCode {
         scope {
-            last task = spawn sleep_once(1);
+            last task = spawn sleep_once(MILLIS);
             console.print_line(task.join());
         }
         return program.ExitCode.Ok;
     };
 );
-"""
-        path = self.source('started.nra', source)
+""".replace('MILLIS', str(millis))
+        path = self.source(f'started-{millis}.nra', source)
         self.launch(path)
         self.client.request('setBreakpoints', {'source': {'path': str(path)}, 'breakpoints': [{'line': 9}]})
         self.client.request('configurationDone')
@@ -943,12 +956,17 @@ let App = module:program.Entry (
         self.assertIn('sleep_once', stack[0]['name'])
         self.assertEqual(stack[0]['line'], 9)
         self.assertEqual(self.client.request('evaluate', {'frameId': stack[0]['id'], 'expression': 'millis'})['result'],
-                         '1')
+                         str(millis))
         self.client.request('continue')
-        self.assertEqual(self.client.event('exited')['exitCode'], 0)
+        try:
+            exited = self.client.event('exited', timeout=30)
+        except queue.Empty:
+            received = [(e.get('event'), e.get('body')) for e in self.client.events]
+            self.fail(f'no exited event after continue; events received: {received}')
+        self.assertEqual(exited['exitCode'], 0)
         self.client.event('terminated')
         outputs = ''.join(e['body']['output'] for e in self.client.events if e.get('event') == 'output')
-        self.assertIn('slept 3', outputs)
+        self.assertIn(f'slept {millis + 2}', outputs)
 
     def test_stdin_is_separate_from_protocol_and_wait_is_cancellable(self):
         path = self.source('input.nra', """let program = import:Std.Program;

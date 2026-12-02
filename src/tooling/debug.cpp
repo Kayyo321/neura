@@ -983,9 +983,15 @@ void Adapter::execute() {
                 }
             } else if (at.kind == nvm::Event::Kind::Cancel) pending.cancel(at.sequence);
             else {
-                deliver(pending.poll());
-                if (at.timer) execution_->advance_clock(clock.now());
-                if (at.kind == nvm::Event::Kind::Waiting) {
+                // What this poll delivers, or a timer it fires, already wakes a
+                // task: waiting for another event then would wait forever when
+                // the answer arrived before the Waiting event (a started
+                // request that completed while the program was stopped).
+                auto ready = pending.poll();
+                bool woke = !ready.empty();
+                deliver(std::move(ready));
+                if (at.timer && execution_->advance_clock(clock.now()) != 0) woke = true;
+                if (at.kind == nvm::Event::Kind::Waiting && !woke) {
                     // Poll in short intervals so disconnect and pause remain
                     // responsive while a socket, host request, or timer waits.
                     while (!terminate_.load()) {
