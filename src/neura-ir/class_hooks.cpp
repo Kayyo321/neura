@@ -1,9 +1,11 @@
 #include "class_hooks.hpp"
+#include "scoped_resources.hpp"
 #include "hook_arguments.hpp"
 
 #include "attributes.hpp"
 #include "kernel_signature.hpp"
 #include "nominal.hpp"
+#include "ownership.hpp"
 #include "purity.hpp"
 #include "task_analysis.hpp"
 
@@ -401,6 +403,7 @@ private:
         // which happen when they run; reading Pending and a Yield are none.
         case IrOp::Cleanup: case IrOp::Pending: case IrOp::Yield:
         case IrOp::ConcatText: case IrOp::TypeOf: case IrOp::Reflect: case IrOp::RetainCellStorage:
+        case IrOp::RetainObjectStorage: case IrOp::RegisterSoftCell:
             break;
         }
         for (auto& operand : node.operands) value(operand);
@@ -550,6 +553,11 @@ void elaborate_class_hooks(IrProgram& program) {
     // checked again on the elaborated program (case 52).
     check_pure_tags(program, {}, true);
     check_task_safety(program);
+    check_ownership(program);
+    // A `using` resource's escape (E0475) is checked in lowering, before
+    // events exist; a get or set clause that the resource's reads and
+    // stores run can keep it, so the walk runs again over the events.
+    check_scoped_resources(program, {});
 }
 
 } // namespace neura

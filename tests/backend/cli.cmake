@@ -751,6 +751,23 @@ foreach(trap IN LISTS traps)
     expect_run("trap ${name}" "${TEST_DIR}/${name}.nvr" "${expected}" "${status}" "${pattern}" ${options})
 endforeach()
 
+# Host memory (docs/runtime/NVM.md, "Host memory"): a list past the address
+# space, under a heap limit that admits it, fails to allocate, and neura ends
+# with status 71 and its one line last on stderr (the C library may write its
+# own lines first). A sanitized build's allocator reports the request and ends
+# the process itself, which is accepted there.
+neura(host_memory_assemble "${TEST_DIR}" assemble "${tests}/host-memory.nvra" -o "${TEST_DIR}/host-memory.nvr")
+if(NOT host_memory_assemble_status STREQUAL "0")
+    message(FATAL_ERROR "assembling the host memory image failed\n${host_memory_assemble_stderr}")
+endif()
+neura(host_memory "${TEST_DIR}" run --max-heap-cells 4611686018427387904 "${TEST_DIR}/host-memory.nvr")
+if(host_memory_stderr MATCHES "AddressSanitizer: (requested allocation size|allocation-size-too-big|out of memory)")
+    message(STATUS "host memory: the sanitizer's allocator ended the run")
+elseif(NOT host_memory_status STREQUAL "71" OR NOT host_memory_stdout STREQUAL "" OR
+       NOT host_memory_stderr MATCHES "(^|\n)neura: fatal: out of host memory\n$")
+    message(FATAL_ERROR "running out of host memory: status ${host_memory_status}\n${host_memory_stderr}")
+endif()
+
 # Storage regions (NVR 1.7): --stats reports the peak stack cells of an image that uses regions and
 # of no other, --max-stack-cells limits them, and a trap of the region operations is the status of
 # its class. The compiler does not emit regions yet, so the images are assembled from text.

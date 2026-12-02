@@ -1,0 +1,19 @@
+// E0460: a UniquePointer passed as an argument has moved; using it again is an error.
+let.promote _ = import:Std.Core.Pointer;
+
+let Point = class (
+    export let x: int64 = 0;
+);
+
+let take = func(p: UniquePointer<Point>) -> int64 => 1;
+
+let make = func -> UniquePointer<Point> {
+    let made: UniquePointer<Point> = new(new Point());
+    return made;
+};
+
+let run = func -> int64 {
+    let owner = make();
+    let next = owner.move();
+    return take(owner) + take(next);
+};

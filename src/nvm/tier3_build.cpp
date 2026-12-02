@@ -1163,8 +1163,9 @@ private:
             const auto declared = declared_bytes(types[0].type);
             if (exit.operation == StateOp::WriteElement && !fits(args[2], declared)) {
                 // A value that may not fit the declared width: the reference
-                // store, which widens the storage when it does not.
-                heap_op(Op::Widen, {}, args[0], args[1], args[2]);
+                // store, which widens the storage when it does not. It names
+                // its bounds check, as an element access does (V10).
+                heap_op(Op::Widen, {}, args[0], args[1], args[2], none, 0, none, bounds);
                 break;
             }
             const auto data = heap_op(Op::LoadData, {Type::Ptr, 0}, entry);

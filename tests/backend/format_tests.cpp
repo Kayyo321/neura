@@ -6,6 +6,7 @@
 #include "decompiler/assembly.hpp"
 #include "decompiler/decompile.hpp"
 #include "fixtures.hpp"
+#include "nvr/names.hpp"
 
 #include <algorithm>
 #include <array>
@@ -175,6 +176,104 @@ NEURA_TEST(format, malformed_non_nil_receiver_hints_are_dropped_as_a_section) {
     legacy.insert(legacy.end() - 1, {"NILP", 0, {0x01, 0x02}});
     const auto opaque = assemble(legacy);
     check(nvr::encode(nvr::load(opaque)) == opaque, "a pre-1.2 optional NILP tag stays opaque");
+}
+
+// The NAME section is provenance that the loader keeps raw (NVR.md, Names).
+// Its decoder sizes its tables by the indices the records name, so a record
+// must name an entity of the image: otherwise a 22-byte record could make a
+// tool or a task image's start ask for 2^20 + 1 vectors and 2^20 + 1 names.
+NEURA_TEST(format, names_outside_the_image_make_the_section_unreadable) {
+    const auto path = environment.source_dir / "tests" / "expressions" / "nil-elision" / "positive.nra";
+    const auto image = build_program({path});
+    const auto names = nvr::decode_names(image);
+    check(names.has_value(), "the compiled image has a readable NAME section");
+    const auto with = [&](Bytes payload) {
+        auto copy = image;
+        std::erase_if(copy.other_sections, [](const nvr::RawSection& s) { return s.tag == nvr::names_tag; });
+        copy.other_sections.push_back({nvr::names_tag, std::move(payload)});
+        return copy;
+    };
+    const auto record = [](std::uint64_t kind, std::uint64_t index, std::uint64_t sub) {
+        return Out().u32(1).u8(kind).u32(index).u32(sub).text("x").bytes;
+    };
+    const auto sizes = [](const nvr::Names& n) {
+        std::size_t inner = 0;
+        for (const auto& list : n.fields) inner = std::max(inner, list.size());
+        for (const auto& list : n.slots) inner = std::max(inner, list.size());
+        return std::to_string(n.functions.size()) + " functions, " + std::to_string(n.layouts.size()) +
+               " layouts, " + std::to_string(n.fields.size()) + " field lists, " + std::to_string(n.globals.size()) +
+               " globals, " + std::to_string(n.slots.size()) + " slot lists, longest inner list " +
+               std::to_string(inner);
+    };
+    std::string decoded_anyway;
+    const auto unreadable = [&](Bytes payload, const std::string& what) {
+        const auto decoded = nvr::decode_names(with(std::move(payload)));
+        if (decoded) decoded_anyway += "\n  " + what + ": decoded, with " + sizes(*decoded);
+    };
+
+    const auto functions = image.functions.size();
+    const auto layouts = image.layouts.size();
+    const auto globals = image.globals.size();
+    std::size_t layout = layouts;
+    for (std::size_t i = 0; i < layouts; ++i) {
+        if (!image.layouts[i].fields.empty()) layout = i;
+    }
+    std::size_t function = functions;
+    for (std::size_t i = 0; i < functions; ++i) {
+        if (!image.functions[i].frame_types.empty()) function = i;
+    }
+    check(functions > 0 && layout < layouts && globals > 0 && function < functions,
+          "the fixture has functions, a layout with fields, globals and a frame with slots");
+    const auto fields = image.layouts[layout].fields.size();
+    const auto slots = image.functions[function].frame_types.size();
+
+    // The compiler's own names, and one record of each kind at the last
+    // entity it may name, are read.
+    const auto again = nvr::decode_names(with(nvr::encode_names(*names).data));
+    check(again && nvr::encode_names(*again).data == nvr::encode_names(*names).data, "the compiler's names round-trip");
+    for (const auto& [kind, index, sub] : std::vector<std::array<std::uint64_t, 3>>{
+             {0, functions - 1, 0}, {1, layouts - 1, 0}, {2, layout, fields - 1}, {3, globals - 1, 0},
+             {4, function, slots - 1}}) {
+        check(nvr::decode_names(with(record(kind, index, sub))).has_value(),
+              "kind " + std::to_string(kind) + " at the last entity is read");
+    }
+
+    // One past each count, a nonzero sub where the table says zero, and the
+    // record that asked for the most memory before the decoder was bounded.
+    unreadable(record(0, functions, 0), "a function past the image");
+    unreadable(record(1, layouts, 0), "a layout past the image");
+    unreadable(record(2, layouts, 0), "a field of a layout past the image");
+    unreadable(record(2, layout, fields), "a field past its layout");
+    unreadable(record(3, globals, 0), "a global past the image");
+    unreadable(record(4, functions, 0), "a slot of a function past the image");
+    unreadable(record(4, function, slots), "a slot past its frame");
+    unreadable(record(0, 0, 1), "a function name with a nonzero sub");
+    unreadable(record(1, 0, 1), "a layout name with a nonzero sub");
+    unreadable(record(3, 0, 1), "a global name with a nonzero sub");
+    unreadable(record(2, 1U << 20, 1U << 20), "a field at 2^20 of layout 2^20");
+    unreadable(record(4, 1U << 20, 1U << 20), "a slot at 2^20 of function 2^20");
+    unreadable(record(0, 1U << 20, 0), "a function at 2^20");
+    if (!decoded_anyway.empty()) fail("records outside the image were read:" + decoded_anyway);
+
+    // Provenance only: the image loads and runs whatever its NAME section holds.
+    const auto loaded = nvr::load(nvr::encode(with(record(2, 1U << 20, 1U << 20))));
+    check(run_captured(loaded).output == run_captured(image).output, "an unreadable NAME section changes no run");
+}
+
+// A value descriptor names a slot, a constant or graph lanes (kinds 0 to 2);
+// the decoder rejects any other kind before a ValueKind is formed from it
+// (docs/design/MemorySafety031.md, gap 14). Offset 57 of the fixture's FUNC
+// record is the kind byte of block 0's host argument.
+NEURA_TEST(format, a_value_descriptor_of_an_unknown_kind_is_rejected) {
+    for (const std::uint8_t kind : {std::uint8_t{3}, std::uint8_t{0xff}}) {
+        auto sections = hello_sections();
+        for (auto& section : sections) {
+            if (section.tag != "FUNC") continue;
+            check_equal(static_cast<unsigned>(section.data.at(57)), 1U, "offset 57 holds a constant's kind");
+            section.data[57] = kind;
+        }
+        expect_rejected(assemble(sections), Kind::Malformed, "invalid value descriptor kind " + std::to_string(kind));
+    }
 }
 
 NEURA_TEST(format, assembly_rejects_non_nil_receiver_for_non_object_values) {
@@ -855,7 +954,9 @@ NEURA_TEST(format, storage_regions_need_version_1_7) {
     check_equal(static_cast<unsigned>(nvr::StateOp::ConcatText), 35U, "the concat-text number");
     check_equal(static_cast<unsigned>(nvr::StateOp::AppendRun), 36U, "the append-run number");
     check_equal(static_cast<unsigned>(nvr::StateOp::RetainCellStorage), 37U, "the retain-cell-storage number");
-    check_equal(static_cast<unsigned>(nvr::state_op_count), 38U, "the operation count");
+    check_equal(static_cast<unsigned>(nvr::StateOp::RetainObjectStorage), 38U, "the retain-object-storage number");
+    check_equal(static_cast<unsigned>(nvr::StateOp::RegisterSoftCell), 39U, "the register-soft-cell number");
+    check_equal(static_cast<unsigned>(nvr::state_op_count), 40U, "the operation count");
     const auto image = region_image(environment);
     check_equal(image.minor_version, std::uint16_t{7}, "the assembly text declares 1.7");
     check(nvr::uses_regions(image), "the image uses regions");

@@ -1,0 +1,20 @@
+// E0462 (review finding 6): a select's send arm sends the target on a
+// channel.
+let.promote _ = import:Std.Core.Pointer;
+let channels = import:Std.Concurrent.Channel;
+
+.Synchronized
+let Counter = class (
+    let count: int64 = 0;
+    export let add = func() -> void {
+        count = count + 1;
+    };
+);
+
+let run = func(owner: UniquePointer<Counter>, out: channels.Sender<Counter>) {
+    owner.with_mut(func(counter: Counter) {
+        select {
+            let sent = out.send(counter) => {},
+        }
+    });
+};

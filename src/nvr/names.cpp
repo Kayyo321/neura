@@ -52,41 +52,49 @@ std::optional<Names> decode_names(const Image& image) {
     if (!count) {
         return std::nullopt;
     }
+    // Every record names an entity of this image, so the tables below are
+    // never larger than the image's own: a list grows to `index + 1` only
+    // for an index below the image's count of that entity.
     const auto place = [](std::vector<std::string>& list, std::uint64_t index, std::string name) {
-        if (index > (1U << 20)) {
-            return false;
-        }
         if (list.size() <= index) {
             list.resize(index + 1);
         }
         list[index] = std::move(name);
-        return true;
     };
     for (std::uint64_t i = 0; i < *count; ++i) {
         const auto kind = in.number(1);
         const auto index = in.number(4);
         const auto sub = in.number(4);
         const auto name = in.text();
-        if (!kind || !index || !sub || !name || *index > (1U << 20)) {
+        if (!kind || !index || !sub || !name) {
             return std::nullopt;
         }
-        bool ok = true;
         switch (*kind) {
-        case FunctionName: ok = place(names.functions, *index, *name); break;
-        case LayoutName: ok = place(names.layouts, *index, *name); break;
-        case GlobalName: ok = place(names.globals, *index, *name); break;
+        case FunctionName:
+            if (*index >= image.functions.size() || *sub != 0) return std::nullopt;
+            place(names.functions, *index, *name);
+            break;
+        case LayoutName:
+            if (*index >= image.layouts.size() || *sub != 0) return std::nullopt;
+            place(names.layouts, *index, *name);
+            break;
+        case GlobalName:
+            if (*index >= image.globals.size() || *sub != 0) return std::nullopt;
+            place(names.globals, *index, *name);
+            break;
         case FieldName:
+            if (*index >= image.layouts.size() || *sub >= image.layouts[*index].fields.size()) return std::nullopt;
             if (names.fields.size() <= *index) names.fields.resize(*index + 1);
-            ok = place(names.fields[*index], *sub, *name);
+            place(names.fields[*index], *sub, *name);
             break;
         case SlotName:
+            if (*index >= image.functions.size() || *sub >= image.functions[*index].frame_types.size()) {
+                return std::nullopt;
+            }
             if (names.slots.size() <= *index) names.slots.resize(*index + 1);
-            ok = place(names.slots[*index], *sub, *name);
+            place(names.slots[*index], *sub, *name);
             break;
         default: return std::nullopt;
-        }
-        if (!ok) {
-            return std::nullopt;
         }
     }
     if (!in.done()) {

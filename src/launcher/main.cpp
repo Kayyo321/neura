@@ -124,6 +124,8 @@ neura::runner::RunOptions run_options(const neura::launcher::Policy& policy, neu
             capabilities.net = false;
         } else if (flag == "--deny-raw") {
             capabilities.raw = false;
+        } else if (flag == "--deny-ebpf") {
+            capabilities.ebpf = false;
         } else if (flag == "--deny-http-client") {
             capabilities.http_client = false;
             capabilities.http_client_origins.reset();

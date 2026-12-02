@@ -1,10 +1,14 @@
 #include "scoped_resources.hpp"
 
-#include "dispatch.hpp"
+#include "class_hooks.hpp"
+#include "escape_walk.hpp"
 #include "purity.hpp"
+#include "util/diagnostic.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -13,8 +17,6 @@
 namespace neura {
 namespace {
 
-using Retention = PurityAnalysis::Retention;
-
 bool is_token(const IrProgram& program, const IrNode& node) {
     return node.op == IrOp::Initialize && node.symbol < program.symbols.size() &&
            program.symbols[node.symbol].kind == SymbolKind::Local &&
@@ -22,14 +24,40 @@ bool is_token(const IrProgram& program, const IrNode& node) {
            node.operands.front().op == IrOp::Load;
 }
 
+std::string how(Escape kind, const std::string& callee) {
+    switch (kind) {
+    case Escape::StoredOutside: return "stored outside it";
+    case Escape::Returned: return "returned";
+    case Escape::OuterBinding: return "stored in a binding of an outer block";
+    case Escape::Field: return "stored in a field";
+    case Escape::Element: return "stored in an element";
+    case Escape::Global: return "stored in a global";
+    case Escape::List: return "stored in a list";
+    case Escape::Sent: return "sent on a channel";
+    case Escape::CapturedRetained: return "captured by a function value that '" + callee + "' retains";
+    case Escape::Retained: return "retained by '" + callee + "'";
+    case Escape::FunctionValue: return "passed to a function value, which may retain it";
+    case Escape::KeptByClosure: return "captured by a function value whose body keeps it";
+    case Escape::Task:
+        return "captured by a task that is not joined inside the block: put the 'scope' inside the 'using' block";
+    case Escape::ReturnedToCallee: return "captured by a function value that returns it to '" + callee + "'";
+    case Escape::Unlisted: return "given to an operation the check does not follow ('" + callee + "')";
+    }
+    return "used outside it";
+}
+
 class ScopeCheck {
 public:
     ScopeCheck(const IrProgram& program, const PurityAnalysis& purity)
-        : program_(program), purity_(purity), dispatch_(program) {
-        for (SymbolId id = 0; id < program.symbols.size(); ++id)
-            if (program.symbols[id].kind == SymbolKind::Function && program.symbols[id].name == "$invoke")
-                invokes_.emplace(program.symbols[id].owner, id);
-    }
+        : program_(program),
+          purity_(purity),
+          walker_(program, purity, [this](Escape kind, const Span& at, const std::string& callee) {
+              throw Diagnostic(at, "'" + name_ + "' is closed at the end of its 'using' block and cannot be " +
+                                       how(kind, callee))
+                  .with_code("E0475")
+                  .label(keyword_, "'" + name_ + "' is bound here, and closed when this block is left")
+                  .help("use the resource inside the block, or keep what it produced instead of the resource");
+          }) {}
 
     // Finds the `using` blocks of a statement list and of the statement
     // regions nested in it.
@@ -48,287 +76,102 @@ public:
 private:
     const IrProgram& program_;
     const PurityAnalysis& purity_;
-    DispatchTargets dispatch_;
-    // Each closure layout's `$invoke`.
-    std::map<SymbolId, SymbolId> invokes_;
-    // The block being checked: its binding's name and `using` keyword, the
-    // locals that may hold the resource or a value retaining it, the locals
-    // declared inside the block, and the task scopes entered inside it.
-    std::string name_;
-    Span keyword_;
-    std::set<SymbolId> scoped_;
-    std::set<SymbolId> inner_;
-    unsigned task_scopes_ = 0;
-    // The walk repeats until the set of locals that hold the resource stops
-    // growing, so that an alias made late in a loop is seen at its top;
-    // only the last walk reports.
-    bool report_ = true;
+    EscapeWalker walker_;
+    std::optional<HookIndex> hooks_;
 
-    const IrSymbol& symbol(SymbolId id) const { return program_.symbols[id]; }
-    bool local(SymbolId id) const {
-        return id < program_.symbols.size() &&
-               (symbol(id).kind == SymbolKind::Local || symbol(id).kind == SymbolKind::Parameter);
-    }
-
-    // Whether a value of `type` can hold a reference to the resource.
-    static bool can_hold(const IrType& type) {
-        switch (type.kind) {
-        case TypeKind::Void:
-        case TypeKind::Bool:
-        case TypeKind::Integer:
-        case TypeKind::Float:
-        case TypeKind::String:
-        case TypeKind::Module:
-            return false;
-        default:
-            return true;
+    // A get or set clause of the resource's class, or of a class assignable
+    // to its type, runs with the resource when the binding is admitted, when
+    // it is read and when the block closes it. Tracking each of those points
+    // missed one twice, so the clause's own summary decides (RULINGS-13): it
+    // may return `instance` or `value`, which the program then sees, but not
+    // keep it anywhere else (retention Elsewhere or Unknown, which a body the
+    // default-deny analysis does not follow also gets). The walk still checks
+    // the clauses of the resource's parts.
+    void hooked(SymbolId binding) {
+        if (!has_class_hooks(program_)) return;
+        if (!hooks_) hooks_.emplace(program_, true);
+        const auto& type = program_.symbols[binding].type;
+        if (!hooks_->carrying(type)) return;
+        for (const auto kind : {HookKind::Get, HookKind::Set}) {
+            for (const auto clause : hooks_->targets(type, kind)) {
+                // `$class_get(instance, $policy)`, `$class_set(value, instance,
+                // $policy)`: slots 1 and, for a setter, 2.
+                const std::size_t last = kind == HookKind::Set ? 2 : 1;
+                const auto* summary = purity_.summary(clause);
+                for (std::size_t slot = 1; slot <= last; ++slot) {
+                    const auto kept = !summary || slot >= summary->retention.size() ||
+                                      summary->retention[slot] == PurityAnalysis::Retention::Elsewhere ||
+                                      summary->retention[slot] == PurityAnalysis::Retention::Unknown;
+                    if (kept) refuse(binding, clause, kind, slot);
+                }
+            }
         }
     }
 
-    void escape(const Span& at, const std::string& how) const {
-        if (!report_) return;
-        throw Diagnostic(at, "'" + name_ + "' is closed at the end of its 'using' block and cannot be " + how)
-            .with_code("E0475")
-            .label(keyword_, "'" + name_ + "' is bound here, and closed when this block is left")
-            .help("use the resource inside the block, or keep what it produced instead of the resource");
+    // The block's close is a call on the token, the last call that receives
+    // the resource: like a call in the body, it may not keep it (RULINGS-14).
+    // Every `close` the token's static type can reach counts, through the
+    // walk's dispatch, and the summaries are default-deny and, in the walk
+    // after hook elaboration, include the clauses that `close` runs.
+    void closing(const IrNode& cleanup, SymbolId token, SymbolId binding) const {
+        const std::function<void(const IrNode&)> scan = [&](const IrNode& node) {
+            if ((node.op == IrOp::Call || node.op == IrOp::VirtualCall) && !node.operands.empty()) {
+                const IrNode* receiver = &node.operands.front();
+                while ((receiver->op == IrOp::HookRead || receiver->op == IrOp::HookAdmit) &&
+                       receiver->operands.size() == 1)
+                    receiver = &receiver->operands.front();
+                const bool on_token = receiver->op == IrOp::Load && receiver->symbol == token;
+                const bool close = node.symbol < program_.symbols.size() && program_.symbols[node.symbol].name == "close";
+                // Fail closed (RULINGS-15): lowering always calls close on the
+                // token, so a close call on any other receiver shape cannot be
+                // followed and is refused. No source program reaches it.
+                if (close && !on_token) may_keep(binding, "the close call's receiver could not be followed");
+                if (on_token && walker_.keeps_receiver(node))
+                    may_keep(binding, "'close' is the last call that receives the resource; like a call in the block, "
+                                      "it may not store it or hand it to code that may keep it");
+            }
+            for (const auto* region : {&node.operands, &node.body, &node.alternative})
+                for (const auto& child : *region) scan(child);
+        };
+        scan(cleanup);
     }
+
+    [[noreturn]] void may_keep(SymbolId binding, const std::string& note) const {
+        throw Diagnostic(keyword_, "'" + name_ + "' is closed at the end of its 'using' block, and its 'close' may keep it")
+            .with_code("E0475")
+            .label(program_.symbols[binding].span, "'close' runs on this resource when the block is left")
+            .note(note)
+            .help("make 'close' keep nothing of the resource");
+    }
+
+    [[noreturn]] void refuse(SymbolId binding, SymbolId clause, HookKind kind, std::size_t slot) const {
+        const auto owner = hook_owner(program_.symbols[clause]);
+        const auto cls = owner < program_.symbols.size() ? program_.symbols[owner].name : std::string("?");
+        const std::string kept = kind == HookKind::Get || slot == 2 ? "instance" : "value";
+        throw Diagnostic(keyword_, "'" + name_ + "' cannot be a 'using' resource: the " + hook_word(kind) +
+                                       " clause of '" + cls + "' may keep it")
+            .with_code("E0475")
+            .label(program_.symbols[binding].span, "the clause may keep its '" + kept + "' past the block's close")
+            .note("a get or set clause runs with the resource when the binding is admitted, when it is read and "
+                  "when the block closes it; it may return 'instance' or 'value', but not keep it anywhere else")
+            .help("make the clause keep nothing of the resource, or use a resource class without the clause");
+    }
+    // The block being checked: its binding's name and `using` keyword.
+    std::string name_;
+    Span keyword_;
 
     void analyze(const std::vector<IrNode>& region, std::size_t token_index) {
         const auto& token = region[token_index];
         const auto binding = token.operands.front().symbol;
-        name_ = symbol(binding).name;
+        name_ = program_.symbols[binding].name;
         keyword_ = token.span;
-        scoped_ = {binding, token.symbol};
-        inner_ = {binding, token.symbol};
-        task_scopes_ = 0;
+        hooked(binding);
         // The Cleanup after the token is the block's own close.
         auto first = token_index + 1;
         if (first < region.size() && region[first].op == IrOp::Cleanup) ++first;
-        report_ = false;
-        for (std::size_t before = 0; before != scoped_.size();) {
-            before = scoped_.size();
-            for (auto i = first; i < region.size(); ++i) statement(region[i]);
-        }
-        report_ = true;
-        for (auto i = first; i < region.size(); ++i) statement(region[i]);
-    }
-
-    void statements(const std::vector<IrNode>& region) {
-        for (const auto& item : region) statement(item);
-    }
-
-    void statement(const IrNode& node) {
-        switch (node.op) {
-        case IrOp::Initialize: {
-            if (node.operands.empty()) {
-                inner_.insert(node.symbol);
-                return;
-            }
-            const bool held = expression(node.operands.front());
-            if (!local(node.symbol)) {
-                if (held) escape(node.operands.front().span, "stored outside it");
-                return;
-            }
-            inner_.insert(node.symbol);
-            if (held) scoped_.insert(node.symbol);
-            return;
-        }
-        case IrOp::Store: {
-            const auto& destination = node.operands.front();
-            for (const auto& part : destination.operands) expression(part);
-            const bool held = expression(node.operands.back());
-            if (!held) return;
-            if (destination.op == IrOp::Pending) {
-                escape(node.operands.back().span, "returned");
-                return;
-            }
-            if (destination.op == IrOp::Load && local(destination.symbol)) {
-                if (!inner_.contains(destination.symbol))
-                    escape(node.operands.back().span, "stored in a binding of an outer block");
-                scoped_.insert(destination.symbol);
-                return;
-            }
-            escape(node.operands.back().span, destination.op == IrOp::Field ? "stored in a field"
-                                              : destination.op == IrOp::Index ? "stored in an element"
-                                                                              : "stored in a global");
-            return;
-        }
-        case IrOp::Return:
-            if (!node.operands.empty() && expression(node.operands.front()))
-                escape(node.operands.front().span, "returned");
-            return;
-        case IrOp::TaskScope:
-            if (node.symbol != no_symbol) inner_.insert(node.symbol);
-            ++task_scopes_;
-            statements(node.body);
-            --task_scopes_;
-            return;
-        case IrOp::Block:
-        case IrOp::Branch:
-        case IrOp::Loop:
-        case IrOp::Cleanup:
-            for (const auto& operand : node.operands) expression(operand);
-            statements(node.body);
-            statements(node.alternative);
-            return;
-        default:
-            for (const auto& operand : node.operands) expression(operand);
-            return;
-        }
-    }
-
-    // The worst retention of `slot` over the functions the call may run. A
-    // declaration without code (an interface's or abstract method) runs
-    // nothing itself; a call with no code to run at all is unknown.
-    Retention retention(const IrNode& call, std::size_t slot, bool dispatched) const {
-        const auto callee = call.symbol;
-        auto worst = Retention::NotRetained;
-        bool code = false;
-        for (const auto target : dispatched ? dispatch_.of(call) : std::vector<SymbolId>{callee}) {
-            if (target >= program_.symbols.size()) return Retention::Unknown;
-            const auto& item = symbol(target);
-            if (dispatched && !item.has_body && !item.external) continue;
-            code = true;
-            const auto* summary = purity_.summary(target);
-            if (!summary || slot >= summary->retention.size()) return Retention::Unknown;
-            worst = std::max(worst, summary->retention[slot]);
-        }
-        return code ? worst : Retention::Unknown;
-    }
-
-    // At an allocation, the constructor's receiver (slot 0) is the new
-    // object, which is the result: a parameter that only becomes reachable
-    // from it is retained by the result.
-    Retention constructed(SymbolId init, std::size_t slot) const {
-        IrNode call;
-        call.symbol = init;
-        const auto kind = retention(call, slot, false);
-        if (kind != Retention::Elsewhere) return kind;
-        const auto* summary = purity_.summary(init);
-        const auto has = [&](const PurityAnalysis::Roots& roots) {
-            return roots.fresh || roots.unknown || roots.slots.contains(slot) || roots.inside.contains(slot);
-        };
-        if (has(summary->escapes) || has(summary->leaks)) return kind;
-        for (const auto& [from, linked] : summary->links)
-            if (from != 0 && has(linked)) return kind;
-        return Retention::ByResult;
-    }
-
-    // A call: each argument that may hold the resource is checked against
-    // its slot's retention. The result holds it when a slot is retained by
-    // the result.
-    bool call(const IrNode& node, std::size_t first_slot, bool dispatched) {
-        bool result = false;
-        for (std::size_t i = 0; i < node.operands.size(); ++i) {
-            const auto& operand = node.operands[i];
-            if (!expression(operand)) continue;
-            const auto kind = node.op == IrOp::Allocate ? constructed(node.symbol, first_slot + i)
-                                                        : retention(node, first_slot + i, dispatched);
-            if (kind == Retention::NotRetained) continue;
-            if (kind == Retention::ByResult) {
-                result = true;
-                continue;
-            }
-            const auto& callee = node.symbol < program_.symbols.size() ? symbol(node.symbol).name : std::string("?");
-            if (callee == "send" || callee == "try_send") escape(operand.span, "sent on a channel");
-            if (operand.op == IrOp::MakeClosure)
-                escape(operand.span, "captured by a function value that '" + callee + "' retains");
-            escape(operand.span, "retained by '" + callee + "'");
-        }
-        return result;
-    }
-
-    // Whether the value of `node` may be the resource or hold it.
-    bool expression(const IrNode& node) {
-        switch (node.op) {
-        case IrOp::Load:
-            for (const auto& qualifier : node.operands) expression(qualifier);
-            return local(node.symbol) && scoped_.contains(node.symbol);
-        case IrOp::Call:
-        case IrOp::ExternalCall:
-        case IrOp::Allocate:
-            return call(node, 1, false);
-        case IrOp::VirtualCall:
-            return call(node, 0, true);
-        case IrOp::CallClosure: {
-            for (std::size_t i = 1; i < node.operands.size(); ++i)
-                if (expression(node.operands[i]))
-                    escape(node.operands[i].span, "passed to a function value, which may retain it");
-            // A function value that captured the resource may return it.
-            const bool held = !node.operands.empty() && expression(node.operands.front());
-            return held && can_hold(node.type);
-        }
-        // A part of a value that holds the resource may be the resource.
-        case IrOp::Field:
-        case IrOp::Index:
-        case IrOp::Project:
-        case IrOp::EnumProject:
-        case IrOp::AnyUnpack: {
-            bool held = false;
-            for (const auto& operand : node.operands) held = expression(operand) || held;
-            return held && can_hold(node.type);
-        }
-        case IrOp::Spawn: {
-            const bool held = !node.operands.empty() && expression(node.operands.front());
-            if (held && task_scopes_ == 0)
-                escape(node.span, "captured by a task that is not joined inside the block: put the 'scope' "
-                                  "inside the 'using' block");
-            return false;
-        }
-        case IrOp::Append: {
-            bool held = false;
-            for (std::size_t i = 0; i < node.operands.size(); ++i) {
-                const bool value = expression(node.operands[i]);
-                if (i > 0) held = held || value;
-            }
-            if (held) escape(node.operands.back().span, "stored in a list");
-            return false;
-        }
-        case IrOp::ScopedValue:
-        case IrOp::SelectValue: {
-            for (const auto& operand : node.operands) expression(operand);
-            bool held = false;
-            for (const auto* region : {&node.body, &node.alternative}) {
-                for (std::size_t i = 0; i < region->size(); ++i) {
-                    if (i + 1 == region->size() && (*region)[i].type.kind != TypeKind::Void) {
-                        held = expression((*region)[i]) || held;
-                    } else {
-                        statement((*region)[i]);
-                    }
-                }
-            }
-            return held;
-        }
-        case IrOp::MakeClosure: {
-            // A function value that captured the resource holds it, and its
-            // body must not keep it: its receiver is what it captured.
-            bool held = false;
-            for (const auto& operand : node.operands) held = expression(operand) || held;
-            if (!held || node.symbol >= program_.symbols.size()) return held;
-            const auto invoke = invokes_.find(program_.symbols[node.symbol].owner);
-            if (invoke == invokes_.end()) return held;
-            IrNode call;
-            call.symbol = invoke->second;
-            const auto kind = retention(call, 0, false);
-            if (kind == Retention::Elsewhere || kind == Retention::Unknown)
-                escape(node.span, "captured by a function value whose body keeps it");
-            return held;
-        }
-        case IrOp::EnumConstruct:
-        case IrOp::Tuple:
-        case IrOp::Collection:
-        case IrOp::RepeatCollection:
-        case IrOp::AnyPack:
-        case IrOp::ClassCast: {
-            bool held = false;
-            for (const auto& operand : node.operands) held = expression(operand) || held;
-            return held;
-        }
-        default:
-            for (const auto& operand : node.operands) expression(operand);
-            for (const auto& item : node.body) expression(item);
-            return false;
-        }
+        walker_.walk(region, first, {binding, token.symbol});
+        if (token_index + 1 < region.size() && region[token_index + 1].op == IrOp::Cleanup)
+            closing(region[token_index + 1], token.symbol, binding);
     }
 };
 

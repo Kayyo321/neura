@@ -1,0 +1,77 @@
+// Owners live across every statement form the ownership check walks: a
+// select, a task scope with a spawn, using, defer, a match, a for-each loop,
+// a do-while loop, a ternary, and a generator whose owner's block ends before
+// the yield. Nothing here moves an owner twice.
+let.promote _ = import:Std.Core.Pointer;
+let.promote _ = import:Std.Core.Result;
+let.promote _ = import:Std.Core.Unit;
+let channels = import:Std.Concurrent.Channel;
+let closeable = import:Std.Io.Closeable;
+
+let Point = class (
+    export let x: int64 = 0;
+);
+
+let Resource = class implements closeable.Closeable (
+    export let close = func -> Result<Unit> => Result<Unit>.Ok(Unit.Value);
+);
+
+let Kind = enum (
+    Small,
+    Large(int64),
+);
+
+let take = func(p: UniquePointer<Point>) -> int64 => 1;
+let drop = func(p: UniquePointer<Point>) {};
+
+let make = func -> UniquePointer<Point> {
+    let made: UniquePointer<Point> = new(new Point());
+    return made;
+};
+
+let work = func -> int64 => 2;
+
+let flow = func(flag: bool, kind: Kind, items: int64[]) -> Result<Unit> {
+    let owner = make();
+    let [out, incoming, closer] = channels.open<int>(1);
+    out.send(1);
+    select {
+        let message = incoming.receive() => {
+            owner.with_mut(func(point: Point) {
+                point.x = 1;
+            });
+        },
+    }
+    scope {
+        let task = spawn work();
+        let _ = task.join() + owner.with_read<int64>(func(point: Point) -> int64 => point.x);
+    }
+    using (resource = new Resource()) {
+        let _ = owner.to_string();
+    }
+    let later = make();
+    defer drop(later);
+    let size = match (kind) {
+        Kind.Small => (0 as int64),
+        Kind.Large(n) => n,
+    };
+    for (let item in items) {
+        let each = make();
+        let _ = take(each) + item;
+    }
+    let count: int64 = 0;
+    do {
+        count += 1;
+    } while (count < size);
+    let chosen = flag ? owner : make();
+    let _ = take(chosen);
+    return Result<Unit>.Ok(Unit.Value);
+};
+
+let numbers = iterator() -> int64 {
+    {
+        let inside = make();
+        let _ = take(inside);
+    }
+    yield 1;
+};

@@ -331,7 +331,7 @@ void note_denied_imports(const neura::nvr::Image& image, const neura::nvm::Capab
     };
     const Group groups[] = {
         {"fs", "neura.fs.", capabilities.fs}, {"net", "neura.net.", capabilities.net},
-        {"raw", "neura.net.raw.", capabilities.raw},
+        {"raw", "neura.net.raw.", capabilities.raw}, {"ebpf", "neura.net.ebpf.", capabilities.ebpf},
         {"http_client", "neura.http.fetch", capabilities.http_client},
         {"env", "neura.env.", capabilities.env}, {"clock", "neura.clock.", capabilities.clock},
         {"entropy", "neura.entropy.", capabilities.entropy}, {"native", "neura.ffi.", capabilities.native},
@@ -376,8 +376,7 @@ void package_native(const Options& options, std::span<const std::uint8_t> bytes)
         (!options.launcher && (descriptor->triple != triple || descriptor->flavor != unsigned{options.static_launcher}))) {
         throw std::runtime_error("--native: " + file_text + " is not a Neura launcher");
     }
-    const auto policy_version = options.capabilities.http_client_origins
-        ? neura::launcher::container_version : neura::launcher::unscoped_container_version;
+    const auto policy_version = neura::launcher::policy_version(options.capabilities);
     if (descriptor->container_version < policy_version) {
         throw std::runtime_error("--native: this launcher does not support executable policy version " +
                                  std::to_string(policy_version));

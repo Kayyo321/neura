@@ -2,11 +2,25 @@
 // imports and their continuations, resource limits, and determinism.
 
 #include "fixtures.hpp"
+#include "allocation_fault.hpp"
+#include "decompiler/assembly.hpp"
+#include "nvm/tier1.hpp"
 #include "nvm/trace.hpp"
+#include "platform/host_memory.hpp"
 
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <utility>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace neura::testing {
 namespace {
@@ -800,4 +814,334 @@ export let Main = module : program.Entry (
     check_equal(limited.output, std::string("first\nsecond\nthird\n"), "every operand ran before the trap");
 }
 
+} // namespace neura::testing
+
+namespace neura::testing {
+namespace {
+
+// Host completions are checked before they become values (machine.cpp,
+// host_to_value; docs/design/MemorySafety031.md, gap 15): a Boolean other
+// than 0 or 1, text that is not UTF-8, a collection given in the other
+// representation, and nesting past 128 levels trap InvalidCompletion, and a
+// valid completion of each shape completes. A forged replay trace reaches
+// the same checks.
+NEURA_TEST(vm, host_completions_are_checked_before_they_become_values) {
+    using Kind = nvr::TypeKind;
+    // One request whose success type is the last of `extra` (types added to
+    // garbage_collection_image's eight), answered with `value`.
+    const auto answer = [](const std::vector<nvr::Type>& extra, const nvm::HostValue& value) {
+        auto image = garbage_collection_image();
+        for (const auto& t : extra) image.types.push_back(t);
+        const auto result = static_cast<std::uint32_t>(image.types.size() - 1);
+        image.imports = {{"neura.test.get", 1, {}, result, 7}};
+        auto& function = image.functions.front();
+        function.frame_types = {3, result, 7};
+        nvr::Exit get;
+        get.kind = nvr::ExitKind::Host;
+        get.result_slot = 1;
+        get.resume = 1;
+        get.error_slot = 2;
+        get.error_resume = 1;
+        const auto done = function.blocks.back();
+        function.blocks = {one_exit(get), done};
+        image = nvr::load(nvr::encode(image));
+        nvm::Execution execution(image, std::vector<std::string>{});
+        auto event = execution.advance();
+        check(event.kind == nvm::Event::Kind::HostRequest, "the request is issued");
+        execution.complete(nvm::HostCompletion::ok(value));
+        return execution.advance();
+    };
+    const auto rejected = [&](const std::vector<nvr::Type>& extra, const nvm::HostValue& value, const std::string& detail) {
+        const auto event = answer(extra, value);
+        check(event.kind == nvm::Event::Kind::Trapped && event.trap.kind == TrapKind::InvalidCompletion &&
+                  event.trap.detail.find(detail) != std::string::npos,
+              "rejected: " + detail + (event.kind == nvm::Event::Kind::Trapped ? ", got " + event.trap.detail : ", not trapped"));
+    };
+    const auto accepted = [&](const std::vector<nvr::Type>& extra, const nvm::HostValue& value, const std::string& label) {
+        check(answer(extra, value).kind == nvm::Event::Kind::Completed, "accepted: " + label);
+    };
+
+    accepted({{Kind::Bool}}, {1, {}, {}}, "a Boolean 1");
+    rejected({{Kind::Bool}}, {2, {}, {}}, "Boolean completion is not zero or one");
+    accepted({{Kind::Text}}, {0, "h\xc3\xa9", {}}, "UTF-8 text");
+    rejected({{Kind::Text}}, {0, "\xff\xfe", {}}, "text completion is not valid UTF-8");
+    rejected({{Kind::Text}}, {0, "\xc3", {}}, "text completion is not valid UTF-8");
+    // A list of uint8 (type 8 is uint8 here) is bytes; a list of int32
+    // (type 1) is elements.
+    accepted({{Kind::Unsigned, 8}, {Kind::List, 0, 8}}, {0, "ab", {}}, "bytes as bytes");
+    rejected({{Kind::Unsigned, 8}, {Kind::List, 0, 8}}, {0, {}, {{1, {}, {}}}}, "the wrong collection representation");
+    accepted({{Kind::List, 0, 1}}, {0, {}, {{1, {}, {}}, {2, {}, {}}}}, "elements as elements");
+    rejected({{Kind::List, 0, 1}}, {0, "ab", {}}, "the wrong collection representation");
+    // 128 and 129 nested lists of int32: the innermost value is at depth 128
+    // or 129, and the limit is 128.
+    for (const unsigned levels : {128U, 129U}) {
+        std::vector<nvr::Type> nested{{Kind::List, 0, 1}};
+        for (unsigned k = 1; k < levels; ++k) nested.push_back({Kind::List, 0, static_cast<std::uint32_t>(8 + k - 1)});
+        nvm::HostValue value{7, {}, {}};
+        for (unsigned k = 0; k < levels; ++k) value = nvm::HostValue{0, {}, {value}};
+        if (levels == 128U) {
+            accepted(nested, value, "128 nested lists");
+        } else {
+            rejected(nested, value, "host value nesting exceeds 128");
+        }
+    }
+}
+
+// Hand-built images (tests/backend/runtime-checks/README.md;
+// docs/design/MemorySafety031.md, gaps 10, 13, 14, 17 and 29). A file whose
+// first line is `; expect: STATUS DETAIL` loads and its run traps with that
+// exit status and a detail containing DETAIL, the same at tier 0 and at tier
+// 2 with a tier cache, with one and two parallel workers, and twice in a row.
+// A file whose first line is `; expect-load: FRAGMENT` is rejected by the
+// loader as an invalid image with a message containing FRAGMENT.
+NEURA_TEST(vm, hand_built_images_are_refused_where_the_loader_or_the_runtime_checks_them) {
+    const auto directory = backend_dir(environment) / "runtime-checks";
+    std::vector<fs::path> files;
+    for (const auto& item : fs::directory_iterator(directory)) {
+        if (item.path().extension() == ".nvra") files.push_back(item.path());
+    }
+    std::sort(files.begin(), files.end());
+    std::size_t traps = 0;
+    std::size_t rejections = 0;
+    for (const auto& path : files) {
+        std::ifstream file(path);
+        const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        const auto label = path.filename().string();
+        const auto first = text.substr(0, text.find('\n'));
+        const std::string trap_prefix = "; expect: ";
+        const std::string load_prefix = "; expect-load: ";
+        if (first.rfind(load_prefix, 0) == 0) {
+            ++rejections;
+            const auto fragment = first.substr(load_prefix.size());
+            try {
+                nvr::load(nvr::encode(decompiler::assemble(text)));
+                fail(label + ": the loader accepted it");
+            } catch (const nvr::LoadError& error) {
+                const std::string message = error.what();
+                check(error.kind == nvr::LoadError::Kind::Invalid && message.find(fragment) != std::string::npos,
+                      label + ": rejected as an invalid image mentioning '" + fragment + "', got " + message);
+            }
+            continue;
+        }
+        check(first.rfind(trap_prefix, 0) == 0, label + ": starts with its expectation");
+        ++traps;
+        const auto line = first.substr(trap_prefix.size());
+        const auto space = line.find(' ');
+        const int status = std::stoi(line.substr(0, space));
+        const auto detail = line.substr(space + 1);
+        const auto image = nvr::load(nvr::encode(decompiler::assemble(text)));
+        for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}}) {
+            for (const std::uint32_t workers : {1U, 2U}) {
+                nvm::TierCache cache(image, {});
+                nvm::RunLimits limits;
+                limits.tier = tier;
+                limits.tier_cache = tier == 0 ? nullptr : &cache;
+                limits.parallel_workers = workers;
+                const auto where = label + " at tier " + std::to_string(tier) + " with " + std::to_string(workers) + " workers";
+                for (int repeat = 0; repeat < 2; ++repeat) {
+                    const auto run = run_captured(image, limits);
+                    check(!run.result.completed, where + ": traps");
+                    check_equal(nvm::exit_status(run.result.trap), status, where + ": exit status");
+                    check(run.result.trap.detail.find(detail) != std::string::npos,
+                          where + ": detail '" + run.result.trap.detail + "' contains '" + detail + "'");
+                }
+            }
+        }
+    }
+    check(traps >= 15 && rejections >= 15, "the corpus has its run-time and load-time cases");
+}
+
+// Managed list runs (docs/runtime/NVM.md; docs/design/MemorySafety031.md,
+// gap 13): a batch is clamped by the remaining steps, the heap room below the
+// collection threshold and the storage limit, and must stop where the
+// element-wise loop stops. A block observer makes every append-run take the
+// element-wise path, so the run of tests/fuzz/seeds/append-run-clamps.nra is
+// compared with the same run under one, at tier 1, with a step limit and then
+// a heap limit at every value up to the run's total (sampled past 1,500
+// values): outcome, detail, steps, peak heap cells and output must be equal,
+// and each limit must land after a batch at least once. image-fuzz-append-runs
+// does the same for mutants of the fuzzer's append-run seeds. The storage
+// clamp (Heap::max_elements) cannot bind before the heap limit on a 64-bit
+// host and is not tested.
+NEURA_TEST(vm, append_runs_stop_where_the_element_wise_loop_stops) {
+    const auto image =
+        build_program({backend_dir(environment).parent_path() / "fuzz" / "seeds" / "append-run-clamps.nra"});
+    struct Outcome {
+        Captured run;
+        std::uint64_t batched = 0;
+    };
+    const auto run = [&](nvm::RunLimits limits, bool element_wise) {
+        nvm::TierCache cache(image, {});
+        limits.tier = 1;
+        limits.tier_cache = &cache;
+        if (element_wise) limits.block_observer = [](std::uint32_t, std::uint32_t) {};
+        Outcome outcome{run_captured(image, limits), 0};
+        outcome.batched = cache.statistics().steps.list_run;
+        return outcome;
+    };
+    const auto compare = [&](const nvm::RunLimits& limits, const std::string& where) {
+        const auto batched = run(limits, false);
+        const auto single = run(limits, true);
+        check(single.batched == 0, where + ": a block observer takes the element-wise path");
+        const auto& a = batched.run.result;
+        const auto& b = single.run.result;
+        const bool same = a.completed == b.completed && a.status == b.status && a.trap.kind == b.trap.kind &&
+                          a.trap.detail == b.trap.detail && a.steps == b.steps &&
+                          a.peak_heap_cells == b.peak_heap_cells && batched.run.output == single.run.output;
+        check(same, where + ": batched " + describe_trap(a, image) + ", " + std::to_string(a.steps) + " steps, peak " +
+                        std::to_string(a.peak_heap_cells) + "; element-wise " + describe_trap(b, image) + ", " +
+                        std::to_string(b.steps) + " steps, peak " + std::to_string(b.peak_heap_cells));
+        return batched;
+    };
+    const auto points = [](std::uint64_t last) {
+        std::vector<std::uint64_t> values;
+        if (last <= 1500) {
+            for (std::uint64_t v = 1; v <= last; ++v) values.push_back(v);
+            return values;
+        }
+        for (std::uint64_t v = 1; v <= 500; ++v) values.push_back(v);
+        for (std::uint64_t i = 1; i < 500; ++i) values.push_back(500 + (last - 1000) * i / 500);
+        for (std::uint64_t v = last - 499; v <= last; ++v) values.push_back(v);
+        return values;
+    };
+    const auto whole = compare({}, "no limit");
+    check(whole.run.result.completed && whole.batched != 0, "the program completes with batched runs");
+    for (const bool steps : {true, false}) {
+        const auto total = steps ? whole.run.result.steps : whole.run.result.peak_heap_cells;
+        std::size_t landed = 0;
+        for (const auto value : points(total + 2)) {
+            nvm::RunLimits limits;
+            (steps ? limits.max_steps : limits.max_heap_cells) = value;
+            const auto batched = compare(limits, (steps ? "--max-steps " : "--max-heap-cells ") + std::to_string(value));
+            const auto kind = steps ? TrapKind::StepLimit : TrapKind::HeapLimit;
+            if (!batched.run.result.completed && batched.run.result.trap.kind == kind && batched.batched != 0) ++landed;
+        }
+        check(landed != 0, std::string(steps ? "a step" : "a heap") + " limit lands after a batch");
+    }
+}
+
+#ifndef _WIN32
+// How a child process ended, and what it wrote to standard error.
+struct Ended {
+    bool exited = false;
+    int status = -1;
+    std::string error;
+};
+
+// Runs `body` in a child process with its standard error on a pipe. A body
+// that returns ends the child with status 0, and one that throws with 2.
+template <class Body>
+Ended in_child(Body body) {
+    int fds[2];
+    check(::pipe(fds) == 0, "a pipe for the child's standard error");
+    std::fflush(nullptr);
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::dup2(fds[1], 2);
+        ::close(fds[0]);
+        ::close(fds[1]);
+        try {
+            body();
+        } catch (...) {
+            std::_Exit(2);
+        }
+        std::_Exit(0);
+    }
+    ::close(fds[1]);
+    Ended ended;
+    char buffer[4096];
+    for (;;) {
+        const auto count = ::read(fds[0], buffer, sizeof buffer);
+        if (count > 0) ended.error.append(buffer, static_cast<std::size_t>(count));
+        else if (count < 0 && errno == EINTR) continue;
+        else break;
+    }
+    ::close(fds[0]);
+    int status = 0;
+    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    ended.exited = WIFEXITED(status);
+    ended.status = ended.exited ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+    return ended;
+}
+
+// Host memory (docs/runtime/NVM.md; docs/design/MemorySafety031.md, gap 13).
+// A child installs the handler every Neura tool installs and runs a program
+// whose Nth allocation fails, for N over the whole run (every N up to 40,
+// then 40 spread short of the last, so that a child that allocates a little
+// less still reaches it), at tier 0 and at tier 3: each child
+// ends with status 71 and exactly the one-line diagnostic on standard error,
+// never a trap, an exception or a completed run.
+NEURA_TEST(vm, a_failed_host_allocation_ends_the_process_with_one_diagnostic) {
+    const auto image = build_program({program_path(environment, "collections")});
+    const std::string diagnostic(platform::host_memory_diagnostic);
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{3}}) {
+        nvm::RunLimits limits;
+        limits.tier = tier;
+        // The second count, after anything a first run caches for the
+        // process, is what a child forked from here allocates.
+        std::size_t total = 0;
+        for (int i = 0; i < 2; ++i) {
+            AllocationFault count;
+            const auto run = run_captured(image, limits);
+            check(run.result.completed, "collections completes");
+            total = count.allocations();
+        }
+        check(total > 100, "the run allocates");
+        std::vector<std::size_t> nths;
+        for (std::size_t n = 1; n <= 40; ++n) nths.push_back(n);
+        for (std::size_t i = 1; i <= 40; ++i) nths.push_back(40 + (total - 40) * i / 41);
+        for (const auto nth : nths) {
+            const auto ended = in_child([&] {
+                platform::end_process_when_host_memory_runs_out();
+                AllocationFault fault(nth);
+                run_captured(image, limits);
+                std::_Exit(fault.fired() ? 3 : 4);
+            });
+            const auto where = "tier " + std::to_string(tier) + ", allocation " + std::to_string(nth) + " of " +
+                               std::to_string(total);
+            check(ended.exited && ended.status == platform::host_memory_exit_status,
+                  where + ": exit status " + std::to_string(ended.status) + "\n" + ended.error);
+            check_equal(ended.error, diagnostic, where + ": standard error");
+        }
+    }
+}
+
+// A real failure: tests/backend/host-memory.nvra asks for a list of 2^46
+// eight-byte elements, past the address space of every supported host, under
+// a heap limit that admits it. Under AddressSanitizer the sanitizer's
+// allocator reports the request and ends the process itself (no new handler
+// runs), so the case is skipped there; backend-cli runs it through neura.
+NEURA_TEST(vm, a_request_past_host_memory_ends_the_process) {
+#if defined(__SANITIZE_ADDRESS__)
+    return;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    return;
+#endif
+#endif
+    std::ifstream file(backend_dir(environment) / "host-memory.nvra");
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const auto image = nvr::load(nvr::encode(decompiler::assemble(text)));
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{3}}) {
+        nvm::RunLimits limits;
+        limits.tier = tier;
+        limits.max_heap_cells = std::uint64_t{1} << 62;
+        const auto ended = in_child([&] {
+            platform::end_process_when_host_memory_runs_out();
+            run_captured(image, limits);
+        });
+        const auto where = "tier " + std::to_string(tier);
+        check(ended.exited && ended.status == platform::host_memory_exit_status,
+              where + ": exit status " + std::to_string(ended.status) + "\n" + ended.error);
+        // The C library may write its own lines first (macOS: malloc's
+        // "can't allocate region"); the process's own line is the last.
+        const std::string diagnostic(platform::host_memory_diagnostic);
+        check(ended.error.size() >= diagnostic.size() &&
+                  ended.error.compare(ended.error.size() - diagnostic.size(), diagnostic.size(), diagnostic) == 0,
+              where + ": standard error ends with the diagnostic\n" + ended.error);
+    }
+}
+#endif
+
+} // namespace
 } // namespace neura::testing

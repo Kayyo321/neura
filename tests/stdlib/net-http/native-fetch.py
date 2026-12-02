@@ -134,8 +134,9 @@ class Peer:
                                 raise AssertionError("an unverified TLS peer received application bytes")
                             continue
                         self.respond(connection)
-                except (BrokenPipeError, ConnectionResetError):
-                    # The deadline and malformed-response cases close early.
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    # The deadline and malformed-response cases close early. Windows
+                    # reports a send on a connection the client closed as an abort.
                     if self.case not in {"timeout", "absolute-deadline", "oversized-header", "oversized-body"}:
                         self.errors.put(AssertionError(f"{self.case}: client closed before the fixture responded"))
                         return
@@ -531,12 +532,14 @@ def native_cases(args, root, cert, key, other_cert, other_key):
                 url = f"http://127.0.0.1:{peer.port}{path}"
                 expect(invoke(api, url, mode), expected, f"{api}-{case}")
         redirect_cases(invoke, api, cert, key)
-        # Bound but deliberately not listening, so refusal has no port-reuse race.
+        # A port freed just before the request: nothing listens on it, so Linux and
+        # macOS both refuse the connection. A bound socket that never listens is
+        # refused on Linux, but macOS drops the SYN and the connect times out.
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
             url = f"http://127.0.0.1:{reserved.getsockname()[1]}/"
-            expect(invoke(api, url), "Io:ConnectionRefused", f"{api}-refused")
-            expect(invoke(api, url, granted=False), "Io:CapabilityDenied", f"{api}-http-client-default-denied")
+        expect(invoke(api, url), "Io:ConnectionRefused", f"{api}-refused")
+        expect(invoke(api, url, granted=False), "Io:CapabilityDenied", f"{api}-http-client-default-denied")
         with socket.socket() as unused:
             unused.bind(("127.0.0.1", 0))
             unused.listen(1)

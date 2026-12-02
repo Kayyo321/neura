@@ -3,6 +3,7 @@ let closeable = import:Std.Io.Closeable;
 let duration = import:Std.Time.Duration;
 let error = import:Std.Core.Error;
 let result = import:Std.Core.Result;
+let strings = import:Std.Text.Strings;
 let tcp_listener = import:Std.Net.TcpListener;
 let tcp_stream = import:Std.Net.TcpStream;
 let test = import:Std.Test;
@@ -73,7 +74,8 @@ let NetTests = module (
         test.assert_equal_int64(30000000, server.read_timeout.to_nanos());
         let failure = test.assert_err<uint8[list]>(server.read(16));
         test.assert(kind_of(failure) == error.IoErrorKind.TimedOut);
-        test.assert_equal_string("TimedOut: stream read failed", error.message(failure));
+        // An accepted stream's text is its peer's address and port.
+        test.assert(strings.starts_with(error.message(failure), "TimedOut: stream read failed (127.0.0.1:"));
         test.assert_ok<unit.Unit>(client.write(bytes_of("late")));
         test.assert_equal_string("late", text_of(test.assert_ok<uint8[list]>(server.read(16))));
         // Zero waits without limit.

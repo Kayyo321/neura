@@ -6,6 +6,7 @@ let.promote _ = import:Std.Core.Optional;
 let.promote _ = import:Std.Core.Result;
 let socket = import:Std.Net.Internal.Socket;
 let.promote _ = import:Std.Net.Core.UnixAddr;
+let unix_addrs = import:Std.Net.Core.UnixAddr;
 let.promote _ = import:Std.Net.Socket.UnixStream;
 let.promote _ = import:Std.Core.Unit;
 
@@ -37,17 +38,27 @@ export let UnixListener = module (
         /// @brief The bound address.
         export let address = func -> UnixAddr => bound;
 
-        /// @brief Waits for the next connection; its local address is this listener's and its peer is unknown.
+        /// @brief Waits for the next connection; its local address is this listener's, and its peer is the address
+        /// the peer bound, or `None` for an unnamed peer (the usual case).
         .NoDiscard
         export let accept = func -> Result<UnixStream> {
             return Result<UnixStream>.Err(bytes.closed("listener", bound.to_string())) unless open_now;
             return match (host.accept(id)) {
-                host.IdOutcome.Ok(accepted) => Result<UnixStream>.Ok(new UnixStream(
-                    new socket.Handle(accepted, bound.to_string()), Optional<UnixAddr>.None,
-                    Optional<UnixAddr>.Some(bound))),
-                host.IdOutcome.Error(code) => Result<UnixStream>.Err(
+                host.PeerOutcome.Ok(accepted) => Result<UnixStream>.Ok(accepted_stream(accepted)),
+                host.PeerOutcome.Error(code) => Result<UnixStream>.Err(
                     host_error.io(code, "accept failed", bound.to_string())),
             };
+        };
+
+        /// @brief The stream of an accepted connection, with the peer's bound address when it has one.
+        let accepted_stream = func(accepted: [int64, string, int]) -> UnixStream {
+            let [accepted_id, path, _] = accepted;
+            last peer = match (unix_addrs.parse(path)) {
+                Result.Ok(named) => Optional<UnixAddr>.Some(named),
+                Result.Err(_) => Optional<UnixAddr>.None,
+            };
+            return new UnixStream(new socket.Handle(accepted_id, bound.to_string()), peer,
+                Optional<UnixAddr>.Some(bound));
         };
 
         /// @brief Releases the listener. Closing again returns Ok.

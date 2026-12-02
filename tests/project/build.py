@@ -9,7 +9,9 @@ tests/apps/web. Then it checks the refusals of the edge cases (E1022, E1024, E10
 of each kind of bundle, and that a tampered bundle is refused before anything runs.
 
 On Windows a server bundle runs only where this build has neura-server-host.exe, and the desktop target is
-built only where it has the native launcher; otherwise those cases say that they are not run.
+built only where it has the native launcher; otherwise those cases say that they are not run. Under the
+sanitizers (NEURA_TEST_SANITIZERS=1) it is not built either: a sanitized native child is larger than W-1, the
+64 MiB limit of one bundle file, which a desktop target cannot raise.
 
 usage: build.py <neura> <source directory> <scratch directory>
 """
@@ -169,6 +171,10 @@ def main():
         check(native, 'the Windows SDK includes the PE launcher')
     if not native:
         print(f'note: no native launcher in {NEURA.parent / "lib/neura/launchers"}; the desktop target is not built')
+    if native and os.environ.get('NEURA_TEST_SANITIZERS') == '1':
+        native = False
+        print('note: under the sanitizers the desktop child exceeds W-1 (64 MiB), so only the unsanitized jobs '
+              'build the desktop target')
     for name in ('server', 'web', 'desktop') if native else ('server', 'web'):
         for project in (first, second):
             result = run('build', '--project', '../neura.toml', '--target', name, cwd=project / 'server', env=env)
