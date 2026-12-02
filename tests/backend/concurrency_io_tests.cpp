@@ -2241,7 +2241,10 @@ NEURA_TEST(concurrency, a_cancel_that_meets_an_undelivered_answer_gets_the_answe
 }
 
 NEURA_TEST(concurrency, the_shadow_oracle_reports_a_difference_in_a_started_request) {
-    const auto& image = started_image(environment, "wait-take");
+    // A named string: GCC 14 warns (-Wdangling-reference) about a temporary
+    // argument, though the image lives in started_image's table.
+    const std::string name = "wait-take";
+    const auto& image = started_image(environment, name);
     World world;
     std::vector<std::string> reports;
     nvm::TierShadowHooks hooks;
