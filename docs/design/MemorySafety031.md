@@ -62,9 +62,9 @@ No specification page defines "safe" for 0.3.1. The exclusions the documents sta
 
 Tier 2 and Tier 3 machine code is **not** an exclusion. `--deny-native` leaves it on (Tooling.md:101), so the JIT is inside the trusted base (section 2.4).
 
-**Proposed definition (question Q1 in section 4).** A run is *safe* when either of these holds:
+**Definition (answer to Q1, RULINGS-01; now in `Neura0.3.1.md` beside the property).** A run is *safe* when either of these holds:
 
-- **(a)** it runs with the native capability denied;
+- **(a)** it runs with the native capability denied (`--deny-native` or `--deny-all`). The ruling said that such a run "refuses such an image before it runs". It does not: no check at load or at the start of a run looks at the capability (a search of `src/` for `deny-native` finds only the option parser, the launcher and help text). The first `neura.ffi.*` request is answered as denied and the library traps. Native code still never runs, and so the definition holds. `Neura0.3.1.md` says what happens, not that the image is refused (question in RETURN-08);
 - **(b)** its image imports no `neura.ffi.*` service and has no `NATV` or `CALB` section.
 
 Condition (b) can be checked on the image alone. Exactly 13 of the 134 host imports the standard library declares are `neura.ffi.*` (a grep of `host("neura.` in `stdlib/`, R). Every other import copies values in and out (section 2.6). A hand-built image can also bind any service the runner registers, so (b) has to be checked against the image, not the source.
@@ -500,6 +500,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* `RetainCellStorage` is restricted to the trusted pointer implementation only in NeuraIR (`verifier.cpp:1446-1448`, R). The loader accepts it in any function of a 1.11 image (`loader.cpp:1455-1460`, R). It is memory-safe through the alias groups (@2d54fe4b). There is no test for a `FreeObject` on a storage handle (`machine.cpp:4295-4298`) or for a retain of a scheduler object.
     - *Owner:* mine (`tests/backend/`).
     - *Fix:* two backend tests on assembled images.
+    - *Status:* **closed** (RETURN-08). The lead adopted the image-level definition (RULINGS-01, answer 2). `docs/lang/Neura0.3.1.md` states it, and says the compiler-level claim is argued and not verified.
     - *Status:* **closed** (phase 2, item 3). `tests/backend/runtime-checks/free-a-retained-storage-handle.nvra` and `retain-a-channel.nvra`, run by `backend-vm` `hand_built_images_are_refused_where_the_loader_or_the_runtime_checks_them`.
 11. **A `.nir` file can vouch for its own library identity.**
     - *Kind:* missing check.
@@ -510,6 +511,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Kind:* definition.
     - *Owner:* the lead (Neura0.3.1.md).
     - *Fix:* adopt section 1.2's definition (a) or (b) in Neura0.3.1.md, next to the property.
+    - *Status:* **closed** (RETURN-08). The lead chose both (RULINGS-01, answer 1), and `docs/lang/Neura0.3.1.md` now defines "safe" next to the property. It states what denial does (the request is answered as denied) instead of "refuses before it runs", which the code does not do.
 13. **The size and limit checks have no tests.**
     - *Kind:* missing test.
     - *Location:*
@@ -566,6 +568,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* NVM.md:486 says "the collector moves and copies storage"; NVM.md:279 and the code say it is non-moving. It is widening and growth that move element storage. This does not affect memory safety. (Concurrency.md:627's "It starts no thread" is about the driver and is accurate; section 3.1 records the providers' own threads.)
     - *Owner:* mine (NVM.md).
     - *Fix:* reword line 486.
+    - *Status:* **closed** (RETURN-08). The "Secret memory" paragraph (now line 500) says a list that grows or widens moves its element storage, and that the collector never moves an entry. It agrees with line 279 and `heap.hpp:96`.
 20. **The C kernels are trusted to respect `.len` and `.cap`.**
     - *Kind:* argued only.
     - *Location:* section 2.6; `evaluate`'s `stack[16]` is bounded only by the generated table (S).
@@ -679,7 +682,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
 
 **Questions for the lead.**
 
-- **Q1:** which definition of "safe" (gap 12, section 1.2)?
+- **Q1:** which definition of "safe" (gap 12, section 1.2)? Answered (RULINGS-01, answer 1): both (a) and (b); written into `Neura0.3.1.md`.
 - **Q2:** may the image-level "authorized" of section 1.3 stand for 0.3.1 (gap 9)?
 - **Q3:** should a subset of the Tier 3 checks run always (gap 1)?
 - **Q4:** should `bad_alloc` become a trap (gap 13)? Answered by RULINGS-01 answer 4: no, a defined fatal outcome (status 71).

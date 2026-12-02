@@ -497,7 +497,7 @@ The HPACK services are available in builds with `NEURA_ENABLE_SERVER_HTTP2`. The
 
 Both are recorded and replayed like every request, so a replay sees the same bytes and the same generations.
 
-**Secret memory.** The NVM cannot lock, pin or promise to clear its own heap: host values are copies, a service cannot hold a heap object, and the collector moves and copies storage. So the runtime keeps secrets *outside* the heap instead. Five version 1 services of the entropy group give a program buffers the host owns, addressed by handle (`Std.Crypto.Internal.LockedMemory` binds them for `Std.Crypto`):
+**Secret memory.** The NVM cannot lock, pin or promise to clear its own heap: host values are copies, a service cannot hold a heap object, and a list that grows or widens moves its element storage (the collector itself never moves an entry). So the runtime keeps secrets *outside* the heap instead. Five version 1 services of the entropy group give a program buffers the host owns, addressed by handle (`Std.Crypto.Internal.LockedMemory` binds them for `Std.Crypto`):
 
 | Service | Parameters | Success | Behavior |
 | --- | --- | --- | --- |
