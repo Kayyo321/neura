@@ -380,6 +380,7 @@ lifecycle-unit-release-metadata 1  # measured: Tier 1 Windows shards, run 462165
 lifecycle-unit-semver 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lifecycle-unit-sha256 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lifetime-nir-checks 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
+lifetime-wide-recursive-enum 1  # estimate: Linux x86-64 at 1decb0ee took 0.05 s; not yet measured on Windows
 native-pe-container 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 native-pe-dependencies 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 native-pe-deploy 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
@@ -411,6 +412,10 @@ service-protocol 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732
 service-unit-environment 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 service-unit-protocol 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 source-docs 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
+specialization-growing-arguments 1  # estimate: Linux x86-64 at 1decb0ee took 0.01 s; not yet measured on Windows
+specialization-growing-wrapper-tuple 1  # estimate: Linux x86-64 at 1decb0ee took 0.02 s; not yet measured on Windows
+specialization-growing-wrapper-wide 1  # estimate: Linux x86-64 at 1decb0ee took 0.03 s; not yet measured on Windows
+specialization-growing-wrapper-wider 1  # estimate: Linux x86-64 at 1decb0ee took 0.02 s; not yet measured on Windows
 stdlib-bool 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-comparators 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-crypto-core-generic-lock 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
@@ -431,4 +436,5 @@ ui-kernels 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 ui-virtual 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 util-int128 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 util-line-endings 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
+value-members-layered-enums 1  # estimate: Linux x86-64 at 1decb0ee took 0.12 s; not yet measured on Windows
 version-consistency 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
