@@ -526,7 +526,7 @@ NEURA_TEST(nir, started_requests_need_1_20_and_round_trip) {
     expect_nir_error(wait_bytes, "a started request operation requires NeuraIR format 1.20");
 }
 
-// RULINGS-33 item 2: the started-request rules hold in the verifier for
+// The started-request rules hold in the verifier for
 // lowered NeuraIR, so a .nir file cannot bypass them. A request scheduler
 // call outside the trusted library files and a kind 4 arm whose handle is not
 // a Pending's select_handle() are refused; the honest programs pass, and a
@@ -539,7 +539,7 @@ NEURA_TEST(nir, started_request_rules_hold_for_nir_input) {
     check(verify_started_requests(reread).empty(), "and so does its .nir");
     require_valid_ir(reread, "before specialization");
 
-    // The review's edit: a join arm's kind 2 changed to 4 on a Task receiver.
+    // A join arm's kind 2 edited to 4, so the request arm waits on a Task's id.
     auto joined = lower_files({concurrency / "started-join-arm.nra"});
     bool edited = false;
     for (auto& body : joined.bodies) {
@@ -571,7 +571,7 @@ NEURA_TEST(nir, started_request_rules_hold_for_nir_input) {
     }
     check(thrown, "the build's verification refuses it");
 
-    // RULINGS-33 item 3: a timer arm whose handle is not a Timer's
+    // A timer arm whose handle is not a Timer's
     // select_handle() (here, the Timer receiver itself) is refused too.
     auto timed = lower_files({concurrency / "programs" / "select-request-timer.nra"});
     bool retargeted = false;

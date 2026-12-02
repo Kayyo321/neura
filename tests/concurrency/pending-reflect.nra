@@ -1,4 +1,4 @@
-// Reflection cannot build a Std.Concurrent.Pending (RULINGS-33 item 1): the
+// Reflection cannot build a Std.Concurrent.Pending around a chosen handle: the
 // class is ReflectPolicy.Strip, so its descriptor names it and construction
 // traps; and its seal is not in the program's reflection universe.
 let console = import:Std.Io.Console;

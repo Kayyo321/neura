@@ -1,5 +1,4 @@
-// Started requests beside native code (RULINGS-31, what S3 inherits from the
-// review): one function computes in a hot loop and, every 997 steps of it,
+// Started requests beside native code: one function computes in a hot loop and, every 997 steps of it,
 // starts a sleep of 0 ms, selects on it beside a channel, and waits for it.
 // Under --tier=2 --jit=on the loop's region is compiled to machine code, so
 // native code runs between the start, the select arm and the wait;

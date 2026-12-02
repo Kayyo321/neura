@@ -1123,7 +1123,7 @@ check_accepted(named_scope_in_a_generic_function "let run = func<T>(value: T) ->
         console.print_line(run<string>("a").to_string());
 ]=] "5\n5\n")
 
-# Started host requests (S3, NeuraIR 1.20): a select arm `p.wait()` on a
+# Started host requests (NeuraIR 1.20): a select arm `p.wait()` on a
 # Std.Concurrent.Pending is a request arm (kind 4); a wait arm whose
 # select_handle() is neither an object nor uint64 is E0606; a Pending is
 # #NotThreadSafe, so it is not transferable even though it is declared in
@@ -1208,7 +1208,7 @@ let start_mine = func(nanos: int64) -> started.Started<int64> host("neura.clock.
         last request = start_mine(1);
 ]=] "3:15" "error\\[E0702\\]: cannot import internal standard library module 'Std.Concurrent.Internal.Started'")
 
-# A program cannot build a Pending (RULINGS-33 item 1): its constructor and
+# A program cannot build a Pending around a handle it chose: its constructor and
 # `of` take Std.Concurrent.Internal.Started.Seal, which no program can import
 # (E0702 above), so `of` and `new` without it are refused; a subclass is
 # refused as generic inheritance; re-wrapping a real Pending's
@@ -1233,9 +1233,9 @@ check_rejection(pending_rewrapped_handle "${pending_import}" [=[
         last copy = pending.of<result.Result<Unit>>(real.select_handle(), func -> result.Result<Unit> => real.wait());
 ]=] "10:21" "error\\[E0407\\]: expected 3 argument\\(s\\)")
 
-# RULINGS-33 item 3: a wait arm's receiver is a Std.Concurrent.Timer or a
-# Pending; a program class whose select_handle() gives an object (the S3
-# review's fake_timer.nra) is refused at the arm, and a Timer arm is accepted.
+# A wait arm's receiver is a Std.Concurrent.Timer or a Pending; a program
+# class whose select_handle() gives an object, which would otherwise trap at
+# run time, is refused at the arm, and a Timer arm is accepted.
 check_rejection(select_wait_arm_on_a_fake_timer [=[
 let Box = class (
     export let init = func { };

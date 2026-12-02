@@ -1,5 +1,5 @@
-// A join arm beside a started sleep, so that its .nir is NeuraIR 1.20 (the
-// S3 review's joinarm.nra). backend-nir edits the arm's kind to 4 and expects
+// A join arm beside a started sleep, so that its .nir is NeuraIR 1.20.
+// backend-nir edits the arm's kind to 4 and expects
 // the verifier to refuse it: a request arm waits on a Pending only.
 let console = import:Std.Io.Console;
 let program = import:Std.Program;
@@ -12,7 +12,9 @@ export let Main = module:program.Entry (
         scope {
             last t = spawn work(21);
             select {
-                let v = t.join() => { console.print_line("joined " + v.to_string()); },
+                let v = t.join() => {
+                    console.print_line("joined " + v.to_string());
+                },
             }
         }
         console.print_line("end");

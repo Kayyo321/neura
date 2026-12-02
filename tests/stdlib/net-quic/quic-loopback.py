@@ -222,7 +222,7 @@ def held_answer(neura, root, program):
     return peaks
 
 
-# The tier settings of RULINGS-33: each runs check 8's program and check 9's
+# Every tier setting: each runs check 8's program and check 9's
 # pair live, records, and replays with the same setting.
 TIERS = (
     ("tier 0", ["--tier=0"], {}),

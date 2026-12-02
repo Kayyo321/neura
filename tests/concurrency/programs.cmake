@@ -811,15 +811,15 @@ foreach(tier IN LISTS timer_tiers)
 endforeach()
 
 # A Pending program builds to the same image from source and through its .nir
-# (RULINGS-33 item 2: the verifier's started-request rules accept honest
-# lowered NeuraIR).
+# (the verifier's started-request rules accept honest lowered NeuraIR).
 must("started-requests nir" emit-ir "${programs}/started-requests.nra" -o started-requests.nir)
 must("started-requests from nir" build started-requests.nir -o started-requests-nir.nvr)
 must("started-requests from source" build "${programs}/started-requests.nra" -o started-requests-src.nvr)
 same_bytes("started-requests through .nir" started-requests-nir.nvr started-requests-src.nvr)
 
 # --record with an explicit --max-held-answer-cells, for a task program that
-# starts no request (RULINGS-33 item 4): the trace is written as before.
+# starts no request: the trace is written as before, since no held answer
+# exercised the limit.
 must("tasks-nostart" build "${SOURCE_DIR}/tests/concurrency/tasks-nostart.nra" -o tasks-nostart.nvr)
 neura(nostart run --record nostart.trace --max-held-answer-cells 100 tasks-nostart.nvr)
 file(READ "${TEST_DIR}/nostart.trace" nostart_trace)
@@ -832,7 +832,7 @@ if(NOT nostart_replay_status STREQUAL "0" OR NOT nostart_replay_stdout STREQUAL 
     message(FATAL_ERROR "tasks-nostart replay: status ${nostart_replay_status}\n${nostart_replay_stderr}")
 endif()
 
-# Reflection cannot build a Pending (RULINGS-33 item 1): the class is
+# Reflection cannot build a Pending: the class is
 # ReflectPolicy.Strip and its seal is outside the reflection universe.
 must("pending-reflect" build "${SOURCE_DIR}/tests/concurrency/pending-reflect.nra" -o pending-reflect.nvr)
 neura(reflected run --allow-clock --virtual-time pending-reflect.nvr)

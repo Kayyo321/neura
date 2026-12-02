@@ -2296,7 +2296,7 @@ NEURA_TEST(concurrency, the_assembler_refuses_a_request_arm_under_nvr_1_13) {
     }
 }
 
-// --max-held-answer-cells (RULINGS-31, answer 1): the cells of untaken
+// --max-held-answer-cells: the cells of untaken
 // answers are bounded, an answer that would pass the bound is not held (its
 // host data goes at delivery), and the owner traps HeapLimit where it looks.
 NEURA_TEST(concurrency, the_held_answer_limit_drops_an_answer_that_would_pass_it) {
@@ -2327,7 +2327,7 @@ NEURA_TEST(concurrency, the_held_answer_limit_drops_an_answer_that_would_pass_it
         const auto replayed = nvm::replay(started_image(environment, "hold-loop"), trace, std::vector<std::string>{}, {});
         check(!replayed.matches, "hold-loop: a trace edited to limit 12 does not replay: " + replayed.difference);
         // A stricter edited limit ends the replay early, and the message names
-        // the limit the replay ran under (RULINGS-33 item 5, review finding 8).
+        // the limit the replay ran under.
         trace.settings->max_held_answer_cells = 5;
         const auto stricter = nvm::replay(started_image(environment, "hold-loop"), trace, std::vector<std::string>{}, {});
         check(!stricter.matches && stricter.difference.find("under the trace's max-held-answer-cells 5") !=
@@ -2342,7 +2342,7 @@ NEURA_TEST(concurrency, the_held_answer_limit_drops_an_answer_that_would_pass_it
         check_trap(run, nvm::TrapKind::HeapLimit, "starting a host request: held host answers exceed 2000 cells",
                    "hold-start");
         check(run.trace.trap.block == 3, "hold-start: the second start traps");
-        // RULINGS-31 answer 2: a drop releases it without a trap.
+        // A drop releases a marked record without a trap: only a task that looks traps.
         check_equal(started_scenario(environment, "hold-drop", limits).output, std::string("x\n"), "hold-drop");
     }
     // The setting belongs to version 4 only.

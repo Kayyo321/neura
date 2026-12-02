@@ -134,7 +134,7 @@ if(NOT service_status STREQUAL "0" OR
     message(FATAL_ERROR "service fixture: status ${service_status}\n${service_stdout}\n${service_stderr}")
 endif()
 
-# A started request racing a channel (S3, Std.Concurrent.Pending): exactly
+# A started request racing a channel (Std.Concurrent.Pending): exactly
 # one arm commits and the other value is still obtained, under every schedule
 # explored, at quantum 1 and 1024.
 foreach(quantum IN ITEMS 1 1024)

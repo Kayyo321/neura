@@ -1,7 +1,6 @@
-// A task program that starts no host request (the S3 review's
-// tasks_nostart.nra): `--record` with an explicit --max-held-answer-cells
+// A task program that starts no host request: `--record` with an explicit --max-held-answer-cells
 // writes its trace as before (version 3, without the limit, which no held
-// answer exercised), and the trace replays (RULINGS-33 item 4).
+// answer exercised), and the trace replays.
 let console = import:Std.Io.Console;
 let program = import:Std.Program;
 
