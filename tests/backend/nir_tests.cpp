@@ -5,6 +5,7 @@
 #include "ir-optimization/concurrency_support.hpp"
 #include "lexer/lexer.hpp"
 #include "neura-ir/attributes.hpp"
+#include "neura-ir/conformance.hpp"
 #include "neura-ir/host_binding.hpp"
 #include "neura-ir/linker.hpp"
 #include "neura-ir/nir_format.hpp"
@@ -1696,6 +1697,61 @@ export let Main = module : program.Entry (
                   message + "'");
     }
     fs::remove_all(directory);
+}
+
+// The linker reads which contracts a primitive's companion declares from
+// companion_contract_names (conformance.hpp), because a source companion's
+// `implements` list is not kept in the IR. This reads the library files and
+// fails if that list and what a companion declares ever disagree.
+NEURA_TEST(nir, companion_contract_names_match_what_the_library_companions_declare) {
+    const std::pair<TypeKind, const char*> primitives[] = {
+        {TypeKind::Bool, "bool"},       {TypeKind::String, "string"},   {TypeKind::Integer, "int8"},
+        {TypeKind::Integer, "int16"},   {TypeKind::Integer, "int32"},   {TypeKind::Integer, "int64"},
+        {TypeKind::Integer, "uint8"},   {TypeKind::Integer, "uint16"},  {TypeKind::Integer, "uint32"},
+        {TypeKind::Integer, "uint64"},  {TypeKind::Float, "float16"},   {TypeKind::Float, "bfloat16"},
+        {TypeKind::Float, "float32"},   {TypeKind::Float, "float64"},
+    };
+    for (const auto& [kind, name] : primitives) {
+        const IrType primitive{kind, name, no_symbol, {}};
+        const auto wrapper = primitive_wrapper(primitive);
+        check(wrapper.has_value(), std::string(name) + " has a companion in primitive_wrapper");
+        if (!wrapper) continue;
+        std::ifstream in(environment.source_dir / "stdlib" / std::string(wrapper->path));
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        check(!text.empty(), std::string(wrapper->path) + " is readable");
+        // `export let Int8 = module implements A<int8>, B<int8> (` : the names before each '<'.
+        const auto head = "let " + std::string(wrapper->module) + " = module";
+        const auto at = text.find(head);
+        check(at != std::string::npos, std::string(wrapper->path) + " declares module " + std::string(wrapper->module));
+        if (at == std::string::npos) continue;
+        const auto open = text.find('(', at);
+        const auto declaration = text.substr(at + head.size(), open - at - head.size());
+        std::vector<std::string> declared;
+        if (const auto word = declaration.find("implements"); word != std::string::npos) {
+            std::string current;
+            int depth = 0;
+            for (const char c : declaration.substr(word + 10)) {
+                if (c == '<') ++depth;
+                if (c == '>') --depth;
+                if (depth == 0 && (c == ',' || c == '>')) {
+                    if (!current.empty()) declared.push_back(current);
+                    current.clear();
+                    continue;
+                }
+                if (depth == 0 && c != ' ' && c != '\n') current += c;
+            }
+            if (!current.empty()) declared.push_back(current);
+        }
+        std::vector<std::string> listed;
+        for (const auto contract : companion_contract_names(primitive)) listed.emplace_back(contract);
+        std::ranges::sort(declared);
+        std::ranges::sort(listed);
+        std::string shown_declared, shown_listed;
+        for (const auto& item : declared) shown_declared += item + " ";
+        for (const auto& item : listed) shown_listed += item + " ";
+        check(declared == listed, std::string(wrapper->module) + " declares [" + shown_declared +
+                                      "] but companion_contract_names says [" + shown_listed + "]");
+    }
 }
 
 } // namespace neura::testing
