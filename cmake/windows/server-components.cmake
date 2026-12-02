@@ -60,6 +60,11 @@ macro(neura_windows_server_http2)
     add_library(neura_nghttp2 INTERFACE)
     target_include_directories(neura_nghttp2 INTERFACE "${NEURA_NGHTTP2_INCLUDE_DIR}")
     target_compile_definitions(neura_nghttp2 INTERFACE NGHTTP2_STATICLIB)
+    # nghttp2.h declares its callbacks with ssize_t, which MSVC's <sys/types.h>
+    # does not define (nghttp2's own build, curl and vcpkg define it). The
+    # header includes <stddef.h> first, so ptrdiff_t is visible where the name
+    # is used; no Neura source on Windows defines ssize_t itself.
+    target_compile_definitions(neura_nghttp2 INTERFACE "ssize_t=ptrdiff_t")
     target_link_libraries(neura_nghttp2 INTERFACE "${NEURA_NGHTTP2_LIBRARY}" ws2_32)
     target_link_libraries(neura_nvm PRIVATE neura_nghttp2)
     target_compile_definitions(neura_nvm PRIVATE NEURA_NVM_HTTP2)
