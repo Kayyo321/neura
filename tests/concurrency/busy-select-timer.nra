@@ -2,7 +2,7 @@
 // the timer (Concurrency.md section 6), so the deadline is outstanding, a
 // quantum end reads the clock, and the arm becomes ready although the task
 // never parks. The program spawns, so its loop has polls; a program without
-// a spawn has none and does not reach a scheduling point in such a loop. The
+// a spawn has them too (busy-select-timer-spawnless.nra). The
 // number of spins depends on the clock, so only the output is checked; the
 // spin limit bounds the run in case the arm never fires.
 let console = import:Std.Io.Console;

@@ -680,4 +680,17 @@ foreach(quantum IN ITEMS 1 1024)
     endif()
 endforeach()
 
+# The spawn-less twin of busy-select-timer: the program uses a select and a
+# timer, so its loop has polls even without a spawn, and the arm fires.
+foreach(quantum IN ITEMS 1 1024)
+    must("busy-select-timer-spawnless" build "${SOURCE_DIR}/tests/concurrency/busy-select-timer-spawnless.nra"
+         -o busy-select-timer-spawnless.nvr)
+    neura(spawnless run --allow-clock --task-quantum ${quantum} busy-select-timer-spawnless.nvr)
+    if(NOT spawnless_status STREQUAL "0" OR NOT spawnless_stdout STREQUAL "timer arm fired: true\n" OR
+       NOT spawnless_stderr STREQUAL "")
+        message(FATAL_ERROR "busy-select-timer-spawnless, quantum ${quantum}: status ${spawnless_status}\n"
+                            "${spawnless_stdout}\n${spawnless_stderr}")
+    endif()
+endforeach()
+
 message(STATUS "concurrency programs: ${fixture_count} fixtures, ${compared} quantum comparisons")
