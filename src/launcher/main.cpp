@@ -223,11 +223,14 @@ int main(int argc, char** argv) {
         neura::runner::Host host(capabilities);
         neura::runner::provide_native_library(image, host.services);
         return neura::runner::run(image, host, arguments, options, name, executable.image.size());
+    } catch (const std::bad_array_new_length& error) {
+        // A size the runtime should have refused first: a bug, status 70
+        // (docs/runtime/NVM.md, "Host memory").
+        neura::platform::exit_on_internal_error(error.what());
     } catch (const std::bad_alloc&) {
-        // A size refused before any allocation ends as a failed one does.
         neura::platform::exit_out_of_host_memory();
-    } catch (const std::length_error&) {
-        neura::platform::exit_out_of_host_memory();
+    } catch (const std::length_error& error) {
+        neura::platform::exit_on_internal_error(error.what());
     } catch (const std::exception& error) {
         std::cerr << name << ": error: " << error.what() << '\n';
         return 1;
