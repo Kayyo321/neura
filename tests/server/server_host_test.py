@@ -855,6 +855,33 @@ def test_startup_check(args, image):
     host.stop()
 
 
+def test_host_memory_failure(args, image):
+    # A host-memory failure in the host's own main thread ends the process with
+    # the documented status and one line, not a crash or an uncaught exception
+    # (docs/runtime/NVM.md, "Host memory"): 71 for a failed allocation, 70 for
+    # a size refusal. The preload fails the main thread's allocation of the
+    # --config value below, which read_options copies inside main's try block.
+    if not args.fault_preload:
+        print("--", "test_host_memory_failure skipped: needs --fault-preload (Linux)", flush=True)
+        return
+    for fault, status, line in (
+            ("bad_alloc", 71, "neura: fatal: out of host memory"),
+            ("length_error", 70, "neura: fatal: internal error: host_fault_preload"),
+            ("bad_array_new_length", 70, "neura: fatal: internal error: std::bad_array_new_length")):
+        env = dict(os.environ, LD_PRELOAD=args.fault_preload, NEURA_HOST_FAULT=fault, NEURA_HOST_FAULT_SIZE="5001")
+        host = Host(args, image, "--config", "k=" + "a" * 4998, env=env, expect_ready=False)
+        try:
+            try:
+                code = host.process.wait(15)
+            except subprocess.TimeoutExpired:
+                code = None
+            lines = host.stderr().splitlines()
+            check(code == status, f"{fault}: status {code}, want {status}; stderr {lines[-3:]}")
+            check(bool(lines) and lines[-1] == line, f"{fault}: last stderr line {lines[-1:]}, want {line!r}")
+        finally:
+            host.stop()
+
+
 def test_windows_commands(args, image):
     # Windows has no SIGHUP: `neura-server-host --reload <pid>` sets the
     # host's reload event (W27). A worker needs the --channel its host gives
@@ -1188,6 +1215,7 @@ def main():
     parser.add_argument("--openssl")
     parser.add_argument("--curl")
     parser.add_argument("--tls", action="store_true")
+    parser.add_argument("--fault-preload", help="tests/server/host_fault_preload.cpp built as a shared object (Linux)")
     parser.add_argument("--only")
     parser.add_argument("--http2-client", help="tests/server/http2_test_client.cpp, in builds with HTTP/2")
     parser.add_argument("--protocol", choices=["http/1.1", "h2c"], default="http/1.1")
@@ -1206,7 +1234,7 @@ def main():
         return 1
     tests = [test_basic, test_limits, test_step_limit, test_streaming, test_streamed_request_body, test_http_body_adapters,
              test_deadline_from_head, test_keep_alive_latency, test_admin, test_dead_ready_worker, test_refused_assignment, test_zygote_restart,
-             test_process_bound, test_drain_completes_responses, test_startup_check, test_record_replay, test_without_host, test_tls,
+             test_process_bound, test_drain_completes_responses, test_startup_check, test_host_memory_failure, test_record_replay, test_without_host, test_tls,
              test_http2_curl, test_http2_streams, test_http2_reload, test_windows_commands]
     # These read /proc or need the worker zygote, which exists on Linux only
     # (docs/runtime/ServerHost.md, "Worker start").
