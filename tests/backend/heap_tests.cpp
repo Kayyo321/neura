@@ -14,6 +14,11 @@
 #include <string>
 #include <vector>
 
+#if defined(NEURA_HEAP_ANNOTATE_LISTS) && !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 namespace neura::testing {
 namespace {
 
@@ -1140,5 +1145,56 @@ NEURA_TEST(heap, size_arithmetic_refuses_what_would_wrap) {
     check(at_limit <= (max - 64) / 8 || throws([&] { d::allocation_bytes(at_limit, 8, 64); }),
           "an eight-byte collection at the element limit is addressable or refused");
 }
+
+#if defined(NEURA_HEAP_ANNOTATE_LISTS) && !defined(_WIN32)
+// Gap 6 of docs/design/MemorySafety031.md. In an AddressSanitizer build with
+// NEURA_HEAP_ANNOTATE_LISTS, a read or write in a list's spare capacity
+// [count, capacity) is a container overflow, and the elements below the count
+// are addressable after every operation that moves it. Each access runs in a
+// child process, which the sanitizer ends with its report.
+NEURA_TEST(heap, an_access_in_a_lists_spare_capacity_is_reported_and_one_below_the_count_is_not) {
+    enum class Access { LastElement, Spare, SpareAfterRemove, SpareAfterGrow };
+    const auto in_child = [](Access access) {
+        int fds[2];
+        check(::pipe(fds) == 0, "a pipe for the report");
+        const auto child = ::fork();
+        check(child >= 0, "fork");
+        if (child == 0) {
+            ::close(fds[0]);
+            ::dup2(fds[1], 2);
+            Heap heap;
+            const auto handle = heap.create_collection(EntryKind::List, 0, ElementWidth::W8, {});
+            auto ref = heap.find(handle);
+            const auto appended = access == Access::SpareAfterGrow ? 9 : 5;
+            for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(appended); ++i) heap.append(ref, i + 1);
+            if (access == Access::SpareAfterRemove) heap.remove(ref, 0);
+            const auto view = heap.elements(ref);
+            const auto* data = static_cast<const volatile unsigned char*>(view.data);
+            const auto index = access == Access::LastElement ? view.length - 1 : view.length;
+            volatile unsigned char sink = data[index * 8];
+            static_cast<void>(sink);
+            ::_exit(0);
+        }
+        ::close(fds[1]);
+        std::string report;
+        char buffer[4096];
+        for (ssize_t n; (n = ::read(fds[0], buffer, sizeof buffer)) > 0;) report.append(buffer, static_cast<std::size_t>(n));
+        ::close(fds[0]);
+        int status = 0;
+        ::waitpid(child, &status, 0);
+        return std::pair{status, report};
+    };
+    const auto [last_status, last_report] = in_child(Access::LastElement);
+    check(WIFEXITED(last_status) && WEXITSTATUS(last_status) == 0 && last_report.empty(),
+          "the last element is addressable: " + last_report);
+    for (const auto [access, what] : {std::pair{Access::Spare, "the first spare element"},
+                                      std::pair{Access::SpareAfterRemove, "the slot a removed element left"},
+                                      std::pair{Access::SpareAfterGrow, "the spare capacity after growth"}}) {
+        const auto [status, report] = in_child(access);
+        check(!(WIFEXITED(status) && WEXITSTATUS(status) == 0), std::string(what) + ": the child did not end quietly");
+        check(report.find("container-overflow") != std::string::npos, std::string(what) + ": reported as: " + report);
+    }
+}
+#endif
 
 } // namespace neura::testing
