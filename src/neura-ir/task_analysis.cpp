@@ -510,7 +510,7 @@ void TaskAnalysis::item_note(Diagnostic& error, const IrType& type) const {
     if (cls != no_symbol && pointer_class(program_, cls) != PointerKind::None) {
         error.note("a managed pointer refers to storage in the run's heap, but a parallel item runs in a heap of its "
                    "own and receives copies, so a pointer cannot enter one");
-    } else if (cls != no_symbol && concurrent_handle(cls)) {
+    } else if (cls != no_symbol && concurrent_handle(cls) && not_thread_safe_class(cls) == no_symbol) {
         error.note("tasks share a Std.Concurrent handle, but a parallel item runs in a heap of its own and receives "
                    "copies, so a handle cannot enter one");
     } else if (cls != no_symbol && has_attribute(symbol(cls), AttributeId::ClassShareable)) {
