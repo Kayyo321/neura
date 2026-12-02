@@ -164,7 +164,7 @@ let MultipartStreamTests = module (
         test.assert_ok<multipart.MultipartEvent[list]>(half.feed(strings.to_bytes("--AaB03x\r\n\r\nabc\r\n--AaB03x-")));
         test.assert_equal<int>(400, status_of(half.finish()));
         for (let bad in ["--AaB03xZ\r\n\r\n", "--AaB03x Z\r\n", "--AaB03x\rX", "--AaB03x\r\nbad\r\n\r\n",
-                "--AaB03x\r\nA: 1\nB: 2\r\n\r\n", "--AaB03x\r\n folded: 1\r\n\r\n", "--AaB03x\r\nA : 1\r\n\r\n"]) {
+            "--AaB03x\r\nA: 1\nB: 2\r\n\r\n", "--AaB03x\r\n folded: 1\r\n\r\n", "--AaB03x\r\nA : 1\r\n\r\n"]) {
             last parser = new multipart.MultipartParser("AaB03x");
             test.assert_equal<int>(400, status_of(parser.feed(strings.to_bytes(bad))));
             // The failure is kept.

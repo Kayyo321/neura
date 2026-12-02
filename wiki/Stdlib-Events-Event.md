@@ -63,12 +63,12 @@ The following sections are taken from the [standard library specification](Stdli
 | `EventView<T>` | What an owner exports: `subscribe` only. It cannot emit and gives no access to the `Event`. `#Final`, `#NotThreadSafe`. |
 | `Subscription` | The token of one registration. `unsubscribe()` removes that registration and does nothing when called again; `active() -> bool`. Two subscriptions are equal only when they are the same object. `#Final`, `#NotThreadSafe`. |
 
-- `subscribe` keeps its handler until `unsubscribe`; collection is not unsubscription, and an event keeps its handlers alive. The same handler subscribed twice is two registrations with two tokens.
+- `subscribe` keeps its handler until `unsubscribe`; collection is not unsubscription, and an event keeps its handlers alive. A handler that captures is therefore written `new func(...)`, and a bound method `new bound(receiver.method)`; a bare capturing handler is [E0453](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0453.md). The same handler subscribed twice is two registrations with two tokens.
 - `emit` delivers synchronously, in registration order, to the registrations that exist when the emission starts. A registration added or removed by a handler takes effect from the next emission, so a handler removed during an emission is still called by it. A nested `emit` uses the registrations at its own start.
 - Handlers return nothing. A trap in a handler ends the run.
 - `emit` compares nothing and suppresses nothing. An owner commits its state first and then emits the old and new values it accepted, as a tuple payload; it does not read them again through a getter.
 - The registrations are an immutable list that `subscribe` and `unsubscribe` replace, so `emit` copies nothing. `subscribe` and `unsubscribe` allocate; `emit` does not, beyond what handlers do.
 - The three classes are not transferable, so giving one to a task is [E0602](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0602.md).
 - `emit` is not called under a monitor guard ([E0550](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0550.md)): in a `#Synchronized` method, in a lambda passed directly to `Guarded.with`, or in a function either of them reaches through calls the compiler resolves. A call through a function value is not followed, so the check is a check of the known call graph and not a proof.
-- Tests: `stdlib-events`, and `lifetime-programs` for delivery in every execution mode.
+- Tests include `stdlib-events` and the `lifetime-programs-events-*` entries for delivery in every execution mode.
 

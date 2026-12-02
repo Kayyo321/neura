@@ -1,0 +1,28 @@
+// The runtime clears a soft pointer's cell when an allocation would exceed the
+// heap limit (docs/runtime/NVM.md, soft pointers), so the effect summary of
+// every allocation counts as writing the cell's fields, and of nothing else.
+let.promote _ = import:Std.Core.Pointer;
+let program = import:Std.Program;
+
+let Soft = module (
+    // Allocates a list: it writes the soft cell fields.
+    export let allocating = func(size: int64) -> int64 {
+        let values: int64[list] = new([size, size]);
+        return values.length as int64;
+    };
+
+    // Allocates nothing: it writes no field.
+    export let arithmetic = func(size: int64) -> int64 => size * 2;
+
+    // Reads the soft cell through the library.
+    export let available = func(cache: SoftPointer<int64[list]>) -> bool => cache.is_available();
+);
+
+let App = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let strong: SharedPointer<int64[list]> = new(new([1, 2]));
+        let cache: SoftPointer<int64[list]> = new(strong);
+        let total = Soft.allocating(2) + Soft.arithmetic(3);
+        return if (Soft.available(cache) && total > 0) -> program.ExitCode.Ok else -> program.ExitCode.Ok;
+    };
+);

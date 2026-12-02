@@ -81,6 +81,8 @@ private:
     std::map<SymbolId, std::vector<SymbolId>> fields_;
     std::map<SymbolId, std::vector<SymbolId>> derived_;
     std::map<SymbolId, std::vector<SymbolId>> variants_;
+    // The $invoke method of each closure layout.
+    std::map<SymbolId, SymbolId> invokes_;
     std::map<SymbolId, std::vector<SymbolId>> destructors_;
     std::map<SymbolId, Reason> unsafe_;
     // Why a function cannot run as an isolated item of a parallel map
@@ -108,6 +110,9 @@ private:
     // another heap and so cannot be a monitor, whose guard is scheduler state.
     mutable std::map<SymbolId, bool> class_cache_[2];
     mutable std::map<SymbolId, bool> enum_cache_[2];
+    // The answers settled as true, in order, for settle().
+    mutable std::vector<std::pair<std::map<SymbolId, bool>*, SymbolId>> settled_;
+    void settle(std::map<SymbolId, bool>& cache, SymbolId id, bool result, std::size_t settled) const;
     // Per class, the first access to its state that does not go through the
     // receiver of one of its own methods (section 8.1).
     std::map<SymbolId, Problem> stray_access_;
@@ -117,12 +122,16 @@ private:
     // A diagnostic for a value that is not transferable: when its class was
     // meant to be shared, why it is not.
     void explain_class(Diagnostic& error, const IrType& type) const;
+    void item_note(Diagnostic& error, const IrType& type) const;
+    void item_cause(Diagnostic& error, const IrType& type) const;
 
     const IrSymbol& symbol(SymbolId id) const { return program_.symbols[id]; }
     bool valid(SymbolId id) const { return id < program_.symbols.size(); }
     bool signature_layout(SymbolId cls) const;
     bool capture_layout(SymbolId cls) const;
     bool concurrent_handle(SymbolId cls) const;
+    bool guarded_class(SymbolId cls) const;
+    bool in_guarded_library(SymbolId owner) const;
     bool fields_transferable(SymbolId cls) const;
     std::vector<SymbolId> all_fields(SymbolId cls) const;
     void callees(const IrNode& node, std::vector<std::pair<SymbolId, Span>>& out) const;

@@ -127,6 +127,8 @@ std::string_view spelling(IrOp op) {
     case IrOp::TypeOf: return "type_of";
     case IrOp::Reflect: return "reflect";
     case IrOp::RetainCellStorage: return "retain_cell_storage";
+    case IrOp::RetainObjectStorage: return "retain_object_storage";
+    case IrOp::RegisterSoftCell: return "register_soft_cell";
     }
     return "<invalid>";
 }
@@ -342,6 +344,8 @@ void print_nodes(std::ostream& output, const std::vector<IrNode>& nodes, std::si
 }
 
 } // namespace
+
+std::string_view ir_op_spelling(IrOp op) { return spelling(op); }
 
 void print_ir(std::ostream& output, const IrProgram& program) {
     output << "neura.ir\nsymbols {\n";

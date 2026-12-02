@@ -1,0 +1,19 @@
+// E0465: a UniquePointer takes a value that nothing else refers to.
+let.promote _ = import:Std.Core.Pointer;
+
+let Point = class (
+    export let x: int64 = 0;
+);
+
+let take = func(p: UniquePointer<Point>) -> int64 => 1;
+
+let make = func -> UniquePointer<Point> {
+    let made: UniquePointer<Point> = new(new Point());
+    return made;
+};
+
+let run = func -> int64 {
+    let point = new Point();
+    let owner: UniquePointer<Point> = new(point);
+    return point.x;
+};

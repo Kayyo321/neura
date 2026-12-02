@@ -1,0 +1,26 @@
+// Accepted (RULINGS-13): a resource whose get clause keeps nothing of
+// `instance`, though it returns another object, may be used in its block.
+let closeable = import:Std.Io.Closeable;
+let.promote _ = import:Std.Core.Result;
+let.promote _ = import:Std.Core.Unit;
+
+let spare: Resource = nil;
+
+let Resource = class implements closeable.Closeable (
+    | get: {
+        if (spare != nil) {
+            return spare;
+        }
+        return instance;
+    };
+
+    export let flush = func() -> void {};
+    export let close = func -> Result<Unit> => Result<Unit>.Ok(Unit.Value);
+);
+
+let work = func() -> Result<int> {
+    using (source = new Resource()) {
+        source.flush();
+    }
+    return Result<int>.Ok(0);
+};

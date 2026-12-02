@@ -1,0 +1,703 @@
+let errors = import:Std.Core.Error;
+let.promote _ = import:Std.Core.Optional;
+let proto = import:Std.Net.Rpc.ProtoWire;
+let.promote _ = import:Std.Core.Result;
+let strings = import:Std.Text.Strings;
+
+/// @brief The FlatBuffers binary format without a schema compiler: a `FlatBuilder` that writes tables, strings
+/// and vectors, and a `FlatTable` reader over a finished buffer.
+///
+/// A program writes and reads the fields of its tables by slot, the field's position in its schema table
+/// (0 for the first field). The layout is the one every FlatBuffers implementation reads: a little-endian
+/// buffer that starts with the `uoffset` of the root table; a table starts with the `soffset` of its vtable,
+/// whose 16-bit entries give each field's offset in the table (0 for an absent field); strings are a length,
+/// UTF-8 bytes and a NUL; vectors are a length and their elements; references (`uoffset`) point forward.
+/// The builder writes back to front, as the reference builders do, aligns every scalar to its size and omits
+/// a scalar equal to its default. It does not share equal vtables, so its buffers can be larger than the
+/// reference builders' but read the same.
+///
+/// Not provided: file identifiers, unions, inline structs, size-prefixed buffers and vectors of structs. A
+/// builder misused by the program (a table inside a table, a slot outside the table, an offset from another
+/// buffer position that is not a finished object) traps with "invalid argument". Reading never traps on
+/// input: an offset outside the buffer, a vtable or field that does not fit, a string without its NUL or not
+/// UTF-8 is a Parse error naming the byte offset.
+/// @see [Std.Net.Rpc.FlatBuffersWire](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Rpc-FlatBuffersWire)
+.Since("0.3.1")
+export let FlatBuffersWire = module (
+    /// @brief The largest buffer, in bytes: 2^31 - 1, as FlatBuffers allows.
+    export const MaxBufferBytes: int64 = 2147483647;
+
+    /// @brief Builds one FlatBuffers buffer back to front.
+    .[Final, NotThreadSafe]
+    export let FlatBuilder = class (
+        /// @brief The bytes written so far, last byte of the buffer first.
+        last data: uint8[list] = new;
+        /// @brief The largest alignment any written value needs.
+        let min_align: int = 1;
+        /// @brief The builder offset of each field of the open table, 0 when absent.
+        let fields: int[list] = new;
+        /// @brief The builder offset where the open table's fields begin.
+        let table_start: int = 0;
+        /// @brief Whether a table is open.
+        let in_table: bool = false;
+
+        /// @brief An empty builder.
+        export let init = func {
+        };
+
+        /// @brief The current size, which is also the offset of the object written last.
+        .NoDiscard
+        export let size = func -> int => data.length;
+
+        /// @brief Writes `value` as a string and returns its offset.
+        export let create_string = func(value: string) -> int {
+            check_outside_table();
+            last bytes = strings.to_bytes(value);
+            prep(4, bytes.length + 1);
+            data.append(0);
+            for (let i = bytes.length - 1; i >= 0; i--) {
+                data.append(bytes[i]);
+            }
+            place(bytes.length as uint64, 4);
+            return data.length;
+        };
+
+        /// @brief Writes a vector of bytes (`[ubyte]`) and returns its offset.
+        export let create_bytes = func(values: uint8[list]) -> int {
+            check_outside_table();
+            prep(4, values.length);
+            for (let i = values.length - 1; i >= 0; i--) {
+                data.append(values[i]);
+            }
+            place(values.length as uint64, 4);
+            return data.length;
+        };
+
+        /// @brief Writes a vector of `int32` and returns its offset.
+        export let create_int32_vector = func(values: int32[list]) -> int {
+            last bits: uint64[list] = new;
+            for (let v in values) {
+                bits.append(proto.int64_bits(v as int64));
+            }
+            return scalar_vector(bits, 4);
+        };
+
+        /// @brief Writes a vector of `uint32` and returns its offset.
+        export let create_uint32_vector = func(values: uint32[list]) -> int {
+            last bits: uint64[list] = new;
+            for (let v in values) {
+                bits.append(v as uint64);
+            }
+            return scalar_vector(bits, 4);
+        };
+
+        /// @brief Writes a vector of `int64` and returns its offset.
+        export let create_int64_vector = func(values: int64[list]) -> int {
+            last bits: uint64[list] = new;
+            for (let v in values) {
+                bits.append(proto.int64_bits(v));
+            }
+            return scalar_vector(bits, 8);
+        };
+
+        /// @brief Writes a vector of `uint64` and returns its offset.
+        export let create_uint64_vector = func(values: uint64[list]) -> int => scalar_vector(values, 8);
+
+        /// @brief Writes a vector of `float64` and returns its offset.
+        export let create_float64_vector = func(values: float64[list]) -> int {
+            last bits: uint64[list] = new;
+            for (let v in values) {
+                bits.append(v.to_bits());
+            }
+            return scalar_vector(bits, 8);
+        };
+
+        /// @brief Writes a vector of references to strings, vectors or tables written earlier and returns its
+        /// offset.
+        export let create_offset_vector = func(offsets: int[list]) -> int {
+            check_outside_table();
+            prep(4, offsets.length * 4);
+            for (let i = offsets.length - 1; i >= 0; i--) {
+                place_reference(offsets[i]);
+            }
+            place(offsets.length as uint64, 4);
+            return data.length;
+        };
+
+        /// @brief Opens a table with `field_count` slots; a table already open traps with "invalid argument:
+        /// nested table".
+        export let start_table = func(field_count: int) {
+            check_outside_table();
+            if (field_count < 0 || field_count > 32767) {
+                trap_with_message("invalid argument: field count");
+            }
+            fields = new;
+            for (let i = 0; i < field_count; i++) {
+                fields.append(0);
+            }
+            table_start = data.length;
+            in_table = true;
+        };
+
+        /// @brief Adds a `bool` field unless it equals `default_value`.
+        export let add_bool = func(slot: int, value: bool, default_value: bool) =>
+            add_bits(slot, value ? 1 : 0, default_value ? 1 : 0, 1);
+
+        /// @brief Adds an `int8` field unless it equals `default_value`.
+        export let add_int8 = func(slot: int, value: int8, default_value: int8) =>
+            add_bits(slot, proto.int64_bits(value as int64) & 255, proto.int64_bits(default_value as int64) & 255, 1);
+
+        /// @brief Adds a `uint8` field unless it equals `default_value`.
+        export let add_uint8 = func(slot: int, value: uint8, default_value: uint8) =>
+            add_bits(slot, value as uint64, default_value as uint64, 1);
+
+        /// @brief Adds an `int16` field unless it equals `default_value`.
+        export let add_int16 = func(slot: int, value: int16, default_value: int16) =>
+            add_bits(slot, proto.int64_bits(value as int64) & 65535, proto.int64_bits(default_value as int64) & 65535,
+                2);
+
+        /// @brief Adds a `uint16` field unless it equals `default_value`.
+        export let add_uint16 = func(slot: int, value: uint16, default_value: uint16) =>
+            add_bits(slot, value as uint64, default_value as uint64, 2);
+
+        /// @brief Adds an `int32` field unless it equals `default_value`.
+        export let add_int32 = func(slot: int, value: int32, default_value: int32) =>
+            add_bits(slot, proto.int64_bits(value as int64) & Low32, proto.int64_bits(default_value as int64) & Low32,
+                4);
+
+        /// @brief Adds a `uint32` field unless it equals `default_value`.
+        export let add_uint32 = func(slot: int, value: uint32, default_value: uint32) =>
+            add_bits(slot, value as uint64, default_value as uint64, 4);
+
+        /// @brief Adds an `int64` field unless it equals `default_value`.
+        export let add_int64 = func(slot: int, value: int64, default_value: int64) =>
+            add_bits(slot, proto.int64_bits(value), proto.int64_bits(default_value), 8);
+
+        /// @brief Adds a `uint64` field unless it equals `default_value`.
+        export let add_uint64 = func(slot: int, value: uint64, default_value: uint64) =>
+            add_bits(slot, value, default_value, 8);
+
+        /// @brief Adds a `float32` field unless its bits equal those of `default_value`.
+        export let add_float32 = func(slot: int, value: float32, default_value: float32) =>
+            add_bits(slot, value.to_bits() as uint64, default_value.to_bits() as uint64, 4);
+
+        /// @brief Adds a `float64` field unless its bits equal those of `default_value`.
+        export let add_float64 = func(slot: int, value: float64, default_value: float64) =>
+            add_bits(slot, value.to_bits(), default_value.to_bits(), 8);
+
+        /// @brief Adds a reference to a string, vector or table written before the table was opened.
+        export let add_offset = func(slot: int, offset: int) {
+            check_slot(slot);
+            place_reference(offset);
+            fields[slot] = data.length;
+        };
+
+        /// @brief Closes the open table, writes its vtable and returns the table's offset. With no table open it
+        /// traps with "invalid argument: no table".
+        export let end_table = func -> int {
+            if (not in_table) {
+                trap_with_message("invalid argument: no table");
+            }
+            prep(4, 0);
+            place(0, 4);
+            last table = data.length;
+            let used = fields.length;
+            while (used > 0 && fields[used - 1] == 0) {
+                used--;
+            }
+            for (let i = used - 1; i >= 0; i--) {
+                place(fields[i] == 0 ? 0 : (table - fields[i]) as uint64, 2);
+            }
+            place((table - table_start) as uint64, 2);
+            place(((used + 2) * 2) as uint64, 2);
+            // The table's first word is the soffset from the table back to its vtable.
+            last distance = (data.length - table) as uint64;
+            for (let k = 0; k < 4; k++) {
+                data[table - 1 - k] = ((distance >> ((k * 8) as uint64)) & 255) as uint8;
+            }
+            in_table = false;
+            return table;
+        };
+
+        /// @brief The finished buffer whose root is the table at `root`.
+        .NoDiscard
+        export let finish = func(root: int) -> uint8[list] {
+            check_outside_table();
+            prep(min_align, 4);
+            place_reference(root);
+            last out: uint8[list] = new;
+            for (let i = data.length - 1; i >= 0; i--) {
+                out.append(data[i]);
+            }
+            return out;
+        };
+
+        /// @brief `FlatBuilder(N bytes)`.
+        export let.override to_string = func -> string => "FlatBuilder(" .. data.length.to_string() .. " bytes)";
+
+        /// @brief A table must not be open.
+        let check_outside_table = func {
+            if (in_table) {
+                trap_with_message("invalid argument: nested table");
+            }
+        };
+
+        /// @brief The slot must belong to the open table.
+        let check_slot = func(slot: int) {
+            if (not in_table) {
+                trap_with_message("invalid argument: no table");
+            }
+            if (slot < 0 || slot >= fields.length) {
+                trap_with_message("invalid argument: slot");
+            }
+        };
+
+        /// @brief Pads so that after `additional` more bytes the size is a multiple of `width`.
+        let prep = func(width: int, additional: int) {
+            if (width > min_align) {
+                min_align = width;
+            }
+            if ((data.length as int64) + (additional as int64) + 16 > MaxBufferBytes) {
+                trap_with_message("invalid argument: buffer larger than 2^31 - 1 bytes");
+            }
+            last pad = (width - (data.length + additional) % width) % width;
+            for (let i = 0; i < pad; i++) {
+                data.append(0);
+            }
+        };
+
+        /// @brief Prepends `width` little-endian bytes of `bits`.
+        let place = func(bits: uint64, width: int) {
+            for (let k = width - 1; k >= 0; k--) {
+                data.append(((bits >> ((k * 8) as uint64)) & 255) as uint8);
+            }
+        };
+
+        /// @brief Prepends a forward reference to the object at builder offset `offset`.
+        let place_reference = func(offset: int) {
+            prep(4, 0);
+            if (offset <= 0 || offset > data.length) {
+                trap_with_message("invalid argument: offset");
+            }
+            place((data.length - offset + 4) as uint64, 4);
+        };
+
+        /// @brief Adds a scalar field of `width` bytes unless it equals the default.
+        let add_bits = func(slot: int, bits: uint64, default_bits: uint64, width: int) {
+            check_slot(slot);
+            if (bits == default_bits) {
+                return;
+            }
+            prep(width, 0);
+            place(bits, width);
+            fields[slot] = data.length;
+        };
+
+        /// @brief A vector of scalars of `width` bytes each.
+        let scalar_vector = func(values: uint64[list], width: int) -> int {
+            check_outside_table();
+            prep(4, values.length * width);
+            prep(width, values.length * width);
+            for (let i = values.length - 1; i >= 0; i--) {
+                place(values[i], width);
+            }
+            place(values.length as uint64, 4);
+            return data.length;
+        };
+    );
+
+    /// @brief The root table of a finished buffer, after checking that the root offset, the table and its
+    /// vtable lie inside it.
+    .NoDiscard
+    export let root = func(buffer: uint8[list]) -> Result<FlatTable> {
+        if ((buffer.length as int64) > MaxBufferBytes) {
+            return Result<FlatTable>.Err(failure(0, "buffer larger than 2^31 - 1 bytes"));
+        }
+        if (buffer.length < 4) {
+            return Result<FlatTable>.Err(truncated(0, "buffer shorter than its root offset"));
+        }
+        return table_at_position(buffer, uint_at(buffer, 0, 4) as int64);
+    };
+
+    /// @brief One table of a buffer; every read checks the buffer's bounds.
+    .[Final, NotThreadSafe]
+    export let FlatTable = class (
+        /// @brief The whole buffer.
+        last buffer: uint8[list];
+        /// @brief The table's position.
+        export last position: int;
+        /// @brief The position of its vtable.
+        last vtable: int;
+        /// @brief The vtable's size in bytes.
+        last vtable_size: int;
+        /// @brief The table's inline size in bytes.
+        last table_size: int;
+
+        /// @brief Use `root` or a reader; the positions come from a checked buffer.
+        export let init = func(bytes: uint8[list], at: int, table_vtable: int, vtable_bytes: int, inline_bytes: int) {
+            buffer = bytes;
+            position = at;
+            vtable = table_vtable;
+            vtable_size = vtable_bytes;
+            table_size = inline_bytes;
+        };
+
+        /// @brief Whether the field in `slot` is present.
+        .NoDiscard
+        export let has = func(slot: int) -> Result<bool> => Result<bool>.Ok(field_offset(slot)? != 0);
+
+        /// @brief A `bool` field, or `default_value` when absent.
+        .NoDiscard
+        export let bool_at = func(slot: int, default_value: bool) -> Result<bool> {
+            return match (bits_at(slot, 1)?) {
+                Optional.Some(bits) => Result<bool>.Ok(bits != 0),
+                Optional.None => Result<bool>.Ok(default_value),
+            };
+        };
+
+        /// @brief An `int8` field, or `default_value` when absent.
+        .NoDiscard
+        export let int8_at = func(slot: int, default_value: int8) -> Result<int8> {
+            return match (bits_at(slot, 1)?) {
+                Optional.Some(bits) => Result<int8>.Ok(signed(bits, 8) as int8),
+                Optional.None => Result<int8>.Ok(default_value),
+            };
+        };
+
+        /// @brief A `uint8` field, or `default_value` when absent.
+        .NoDiscard
+        export let uint8_at = func(slot: int, default_value: uint8) -> Result<uint8> {
+            return match (bits_at(slot, 1)?) {
+                Optional.Some(bits) => Result<uint8>.Ok(bits as uint8),
+                Optional.None => Result<uint8>.Ok(default_value),
+            };
+        };
+
+        /// @brief An `int16` field, or `default_value` when absent.
+        .NoDiscard
+        export let int16_at = func(slot: int, default_value: int16) -> Result<int16> {
+            return match (bits_at(slot, 2)?) {
+                Optional.Some(bits) => Result<int16>.Ok(signed(bits, 16) as int16),
+                Optional.None => Result<int16>.Ok(default_value),
+            };
+        };
+
+        /// @brief A `uint16` field, or `default_value` when absent.
+        .NoDiscard
+        export let uint16_at = func(slot: int, default_value: uint16) -> Result<uint16> {
+            return match (bits_at(slot, 2)?) {
+                Optional.Some(bits) => Result<uint16>.Ok(bits as uint16),
+                Optional.None => Result<uint16>.Ok(default_value),
+            };
+        };
+
+        /// @brief An `int32` field, or `default_value` when absent.
+        .NoDiscard
+        export let int32_at = func(slot: int, default_value: int32) -> Result<int32> {
+            return match (bits_at(slot, 4)?) {
+                Optional.Some(bits) => Result<int32>.Ok(proto.low_int32(bits)),
+                Optional.None => Result<int32>.Ok(default_value),
+            };
+        };
+
+        /// @brief A `uint32` field, or `default_value` when absent.
+        .NoDiscard
+        export let uint32_at = func(slot: int, default_value: uint32) -> Result<uint32> {
+            return match (bits_at(slot, 4)?) {
+                Optional.Some(bits) => Result<uint32>.Ok(bits as uint32),
+                Optional.None => Result<uint32>.Ok(default_value),
+            };
+        };
+
+        /// @brief An `int64` field, or `default_value` when absent.
+        .NoDiscard
+        export let int64_at = func(slot: int, default_value: int64) -> Result<int64> {
+            return match (bits_at(slot, 8)?) {
+                Optional.Some(bits) => Result<int64>.Ok(proto.bits_int64(bits)),
+                Optional.None => Result<int64>.Ok(default_value),
+            };
+        };
+
+        /// @brief A `uint64` field, or `default_value` when absent.
+        .NoDiscard
+        export let uint64_at = func(slot: int, default_value: uint64) -> Result<uint64> {
+            return match (bits_at(slot, 8)?) {
+                Optional.Some(bits) => Result<uint64>.Ok(bits),
+                Optional.None => Result<uint64>.Ok(default_value),
+            };
+        };
+
+        /// @brief A `float32` field, or `default_value` when absent.
+        .NoDiscard
+        export let float32_at = func(slot: int, default_value: float32) -> Result<float32> {
+            return match (bits_at(slot, 4)?) {
+                Optional.Some(bits) => Result<float32>.Ok(float32.from_bits(bits as uint32)),
+                Optional.None => Result<float32>.Ok(default_value),
+            };
+        };
+
+        /// @brief A `float64` field, or `default_value` when absent.
+        .NoDiscard
+        export let float64_at = func(slot: int, default_value: float64) -> Result<float64> {
+            return match (bits_at(slot, 8)?) {
+                Optional.Some(bits) => Result<float64>.Ok(float64.from_bits(bits)),
+                Optional.None => Result<float64>.Ok(default_value),
+            };
+        };
+
+        /// @brief A string field, or `None` when absent.
+        .NoDiscard
+        export let string_at = func(slot: int) -> Result<Optional<string>> {
+            return match (reference_at(slot)?) {
+                Optional.Some(target) => Result<Optional<string>>.Ok(Optional<string>.Some(read_string(buffer, target)?)),
+                Optional.None => Result<Optional<string>>.Ok(Optional<string>.None),
+            };
+        };
+
+        /// @brief A `[ubyte]` field, or `None` when absent.
+        .NoDiscard
+        export let bytes_at = func(slot: int) -> Result<Optional<uint8[list]>> {
+            return match (vector_at(slot)?) {
+                Optional.Some(vector) => Result<Optional<uint8[list]>>.Ok(Optional<uint8[list]>.Some(vector.to_bytes()?)),
+                Optional.None => Result<Optional<uint8[list]>>.Ok(Optional<uint8[list]>.None),
+            };
+        };
+
+        /// @brief A table field, or `None` when absent.
+        .NoDiscard
+        export let table_at = func(slot: int) -> Result<Optional<FlatTable>> {
+            return match (reference_at(slot)?) {
+                Optional.Some(target) => Result<Optional<FlatTable>>.Ok(
+                    Optional<FlatTable>.Some(table_at_position(buffer, target)?)),
+                Optional.None => Result<Optional<FlatTable>>.Ok(Optional<FlatTable>.None),
+            };
+        };
+
+        /// @brief A vector field, or `None` when absent.
+        .NoDiscard
+        export let vector_at = func(slot: int) -> Result<Optional<FlatVector>> {
+            return match (reference_at(slot)?) {
+                Optional.Some(target) => Result<Optional<FlatVector>>.Ok(
+                    Optional<FlatVector>.Some(vector_at_position(buffer, target)?)),
+                Optional.None => Result<Optional<FlatVector>>.Ok(Optional<FlatVector>.None),
+            };
+        };
+
+        /// @brief `FlatTable(at N)`.
+        export let.override to_string = func -> string => "FlatTable(at " .. position.to_string() .. ")";
+
+        /// @brief The field's offset in the table, 0 when absent; a field outside the table is a Parse error.
+        let field_offset = func(slot: int) -> Result<int> {
+            if (slot < 0 || slot > 32766) {
+                trap_with_message("invalid argument: slot");
+            }
+            last entry = 4 + 2 * slot;
+            if (entry + 2 > vtable_size) {
+                return Result<int>.Ok(0);
+            }
+            last offset = uint_at(buffer, vtable + entry, 2) as int;
+            if (offset != 0 && offset < 4) {
+                return Result<int>.Err(failure(vtable + entry, "field offset inside the vtable reference"));
+            }
+            return if (offset >= table_size) -> Result<int>.Err(failure(vtable + entry, "field outside its table"))
+                else -> Result<int>.Ok(offset);
+        };
+
+        /// @brief The bits of a scalar field of `width` bytes, or `None` when absent.
+        let bits_at = func(slot: int, width: int) -> Result<Optional<uint64>> {
+            last offset = field_offset(slot)?;
+            if (offset == 0) {
+                return Result<Optional<uint64>>.Ok(Optional<uint64>.None);
+            }
+            if (offset + width > table_size) {
+                return Result<Optional<uint64>>.Err(failure(position + offset, "field outside its table"));
+            }
+            return Result<Optional<uint64>>.Ok(Optional<uint64>.Some(uint_at(buffer, position + offset, width)));
+        };
+
+        /// @brief The position a reference field points at, or `None` when absent.
+        let reference_at = func(slot: int) -> Result<Optional<int64>> {
+            last offset = field_offset(slot)?;
+            if (offset == 0) {
+                return Result<Optional<int64>>.Ok(Optional<int64>.None);
+            }
+            if (offset + 4 > table_size) {
+                return Result<Optional<int64>>.Err(failure(position + offset, "reference outside its table"));
+            }
+            last at = position + offset;
+            return Result<Optional<int64>>.Ok(Optional<int64>.Some((at as int64) + (uint_at(buffer, at, 4) as int64)));
+        };
+    );
+
+    /// @brief A vector of a buffer: its length and checked element reads.
+    .[Final, NotThreadSafe]
+    export let FlatVector = class (
+        /// @brief The whole buffer.
+        last buffer: uint8[list];
+        /// @brief The position of the first element.
+        last start: int;
+        /// @brief The number of elements.
+        export last length: int;
+
+        /// @brief Use a reader; the positions come from a checked buffer.
+        export let init = func(bytes: uint8[list], first: int, count: int) {
+            buffer = bytes;
+            start = first;
+            length = count;
+        };
+
+        /// @brief Element `index` as `uint8`.
+        .NoDiscard
+        export let uint8_at = func(index: int) -> Result<uint8> => Result<uint8>.Ok(element(index, 1)? as uint8);
+
+        /// @brief Element `index` as `int32`.
+        .NoDiscard
+        export let int32_at = func(index: int) -> Result<int32> => Result<int32>.Ok(proto.low_int32(element(index, 4)?));
+
+        /// @brief Element `index` as `uint32`.
+        .NoDiscard
+        export let uint32_at = func(index: int) -> Result<uint32> => Result<uint32>.Ok(element(index, 4)? as uint32);
+
+        /// @brief Element `index` as `int64`.
+        .NoDiscard
+        export let int64_at = func(index: int) -> Result<int64> => Result<int64>.Ok(proto.bits_int64(element(index, 8)?));
+
+        /// @brief Element `index` as `uint64`.
+        .NoDiscard
+        export let uint64_at = func(index: int) -> Result<uint64> => Result<uint64>.Ok(element(index, 8)?);
+
+        /// @brief Element `index` as `float64`.
+        .NoDiscard
+        export let float64_at = func(index: int) -> Result<float64> =>
+            Result<float64>.Ok(float64.from_bits(element(index, 8)?));
+
+        /// @brief Element `index` as a string reference.
+        .NoDiscard
+        export let string_at = func(index: int) -> Result<string> => read_string(buffer, reference(index)?);
+
+        /// @brief Element `index` as a table reference.
+        .NoDiscard
+        export let table_at = func(index: int) -> Result<FlatTable> => table_at_position(buffer, reference(index)?);
+
+        /// @brief The elements as bytes, for a `[ubyte]` vector.
+        .NoDiscard
+        export let to_bytes = func -> Result<uint8[list]> {
+            check_span(1)?;
+            last out: uint8[list] = new;
+            for (let i = 0; i < length; i++) {
+                out.append(buffer[start + i]);
+            }
+            return Result<uint8[list]>.Ok(out);
+        };
+
+        /// @brief `FlatVector(N elements)`.
+        export let.override to_string = func -> string => "FlatVector(" .. length.to_string() .. " elements)";
+
+        /// @brief The vector's elements of `width` bytes must lie inside the buffer.
+        let check_span = func(width: int) -> Result<int> {
+            last end = (start as int64) + (length as int64) * (width as int64);
+            return if (end > (buffer.length as int64)) -> Result<int>.Err(truncated(start, "vector past the end"))
+                else -> Result<int>.Ok(0);
+        };
+
+        /// @brief The bits of element `index` of `width` bytes; an index outside the vector traps with
+        /// "invalid argument: index".
+        let element = func(index: int, width: int) -> Result<uint64> {
+            if (index < 0 || index >= length) {
+                trap_with_message("invalid argument: index");
+            }
+            check_span(width)?;
+            return Result<uint64>.Ok(uint_at(buffer, ((start as int64) + (index as int64) * (width as int64)) as int, width));
+        };
+
+        /// @brief The position element `index`, a reference, points at.
+        let reference = func(index: int) -> Result<int64> {
+            last relative = element(index, 4)? as int64;
+            return Result<int64>.Ok((start as int64) + (index as int64) * 4 + relative);
+        };
+    );
+
+    // Internal helpers.
+
+    /// @brief 2^32 - 1.
+    const Low32: uint64 = 4294967295;
+
+    /// @brief The little-endian unsigned value of `width` bytes at `at`, which the caller has bounds-checked.
+    let uint_at = func(buffer: uint8[list], at: int, width: int) -> uint64 {
+        let value: uint64 = 0;
+        for (let k = width - 1; k >= 0; k--) {
+            value = (value << 8) | (buffer[at + k] as uint64);
+        }
+        return value;
+    };
+
+    /// @brief The signed value of the low `bits_wide` bits of `bits`.
+    let signed = func(bits: uint64, bits_wide: int) -> int64 {
+        last limit = (1 as uint64) << ((bits_wide - 1) as uint64);
+        return if (bits < limit) -> bits as int64
+            else -> (bits as int64) - ((limit as int64) * 2);
+    };
+
+    /// @brief The table at `at`, after checking it and its vtable.
+    let table_at_position = func(buffer: uint8[list], at: int64) -> Result<FlatTable> {
+        last size = buffer.length as int64;
+        if (at < 0 || at + 4 > size) {
+            return Result<FlatTable>.Err(truncated(clamp(at, size), "table outside the buffer"));
+        }
+        last place = at as int;
+        // The soffset is subtracted: a positive value puts the vtable before the table.
+        last vtable = at - (proto.low_int32(uint_at(buffer, place, 4)) as int64);
+        if (vtable < 0 || vtable + 4 > size) {
+            return Result<FlatTable>.Err(failure(place, "vtable outside the buffer"));
+        }
+        last vtable_bytes = uint_at(buffer, vtable as int, 2) as int64;
+        last inline_bytes = uint_at(buffer, (vtable as int) + 2, 2) as int64;
+        if (vtable_bytes < 4 || vtable_bytes % 2 != 0 || vtable + vtable_bytes > size) {
+            return Result<FlatTable>.Err(failure(vtable as int, "invalid vtable size"));
+        }
+        if (inline_bytes < 4 || at + inline_bytes > size) {
+            return Result<FlatTable>.Err(failure(vtable as int, "table larger than the buffer"));
+        }
+        return Result<FlatTable>.Ok(new FlatTable(buffer, place, vtable as int, vtable_bytes as int, inline_bytes as int));
+    };
+
+    /// @brief The vector at `at`, after checking its length word.
+    let vector_at_position = func(buffer: uint8[list], at: int64) -> Result<FlatVector> {
+        last size = buffer.length as int64;
+        if (at < 0 || at + 4 > size) {
+            return Result<FlatVector>.Err(truncated(clamp(at, size), "vector outside the buffer"));
+        }
+        last count = uint_at(buffer, at as int, 4) as int64;
+        if (at + 4 + count > size) {
+            return Result<FlatVector>.Err(truncated(at as int, "vector past the end"));
+        }
+        return Result<FlatVector>.Ok(new FlatVector(buffer, (at as int) + 4, count as int));
+    };
+
+    /// @brief The string at `at`: its length, UTF-8 bytes and NUL must lie inside the buffer.
+    let read_string = func(buffer: uint8[list], at: int64) -> Result<string> {
+        last vector = vector_at_position(buffer, at)?;
+        last start = (at as int) + 4;
+        if ((start as int64) + (vector.length as int64) + 1 > (buffer.length as int64)) {
+            return Result<string>.Err(truncated(at as int, "string without its NUL"));
+        }
+        if (buffer[start + vector.length] != 0) {
+            return Result<string>.Err(failure(start + vector.length, "string not terminated by NUL"));
+        }
+        last bytes = vector.to_bytes()?;
+        last text = string.from_utf8(bytes);
+        return if (not text[0]) -> Result<string>.Err(failure(start, "string is not UTF-8"))
+            else -> Result<string>.Ok(text[1]);
+    };
+
+    /// @brief A position for an error message, inside 0 to the buffer size.
+    let clamp = func(at: int64, size: int64) -> int => (at < 0 ? 0 : at > size ? size : at) as int;
+
+    /// @brief A Parse error of kind Syntax.
+    let failure = func(at: int, message: string) -> errors.Error =>
+        errors.Error.Parse { kind: errors.ParseErrorKind.Syntax, offset: at, message: message };
+
+    /// @brief A Parse error of kind UnexpectedEnd.
+    let truncated = func(at: int, message: string) -> errors.Error =>
+        errors.Error.Parse { kind: errors.ParseErrorKind.UnexpectedEnd, offset: at, message: message };
+);

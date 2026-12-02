@@ -1,7 +1,9 @@
+let.promote _ = import:Std.Net.AcceptedConnection;
 let bytes = import:Std.Io.Internal.Bytes;
 let.promote _ = import:Std.Io.Closeable;
 let.promote _ = import:Std.Time.Duration;
 let errors = import:Std.Core.Error;
+let handoff = import:Std.Net.Internal.Handoff;
 let host_error = import:Std.Core.Internal.HostError;
 let.promote _ = import:Std.Core.Result;
 let socket = import:Std.Net.Internal.Socket;
@@ -18,7 +20,8 @@ let.promote _ = import:Std.Core.Unit;
 /// operation finished first, in which case it reports its own result and its effect stays. A cancelled
 /// operation has done this much: a cancelled `connect` leaves no connection, and no stream is returned; a
 /// cancelled `read` consumed no bytes; a cancelled `write` reports in its message how many bytes it had
-/// written, and those bytes were sent. `close` and setting `read_timeout` do not wait and are not cancellable.
+/// written, and those bytes were sent. `close`, `shutdown_write` and setting `read_timeout` do not wait and are not
+/// cancellable.
 /// Name resolution in `connect` still blocks every task for its duration. Without tasks each operation waits
 /// as before.
 /// @see [Std.Net.TcpStream](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-TcpStream)
@@ -42,6 +45,8 @@ export let TcpStream = module (
     let write_socket = func(socket: int64, data: uint8[list]) -> CountOutcome host("neura.net.write", 2);
     /// @brief Requests that the provider release the socket handle.
     let close_socket = func(socket: int64) -> DoneOutcome host("neura.net.close", 1);
+    /// @brief Half-closes or shuts down a connected stream (0 read, 1 write, 2 both).
+    let shutdown_socket = func(socket: int64, how: int) -> DoneOutcome host("neura.net.shutdown", 1);
 
     /// @brief Owns a connected TCP socket with an independently configured read timeout.
     .[Final, NoDiscard(reason: "a stream must be closed"), NotThreadSafe]
@@ -117,6 +122,17 @@ export let TcpStream = module (
             return bytes.ok();
         };
 
+        /// @brief Ends the writing side: the peer reads the end of the stream, and this end can still read. A closed
+        /// stream fails with Closed.
+        .[NoDiscard, Since("0.3.1")]
+        export let shutdown_write = func -> Result<Unit> {
+            return Result<Unit>.Err(bytes.closed("stream", handle.address)) unless open_now;
+            return match (shutdown_socket(handle.id, 1)) {
+                DoneOutcome.Ok => bytes.ok(),
+                DoneOutcome.Error(code) => Result<Unit>.Err(host_error.io(code, "stream shutdown failed", handle.address)),
+            };
+        };
+
         /// @brief Releases the connection. Closing again does nothing and returns Ok; the stream is closed even
         /// when the host reports an error.
         export let close = func -> Result<Unit> {
@@ -143,6 +159,25 @@ export let TcpStream = module (
             IdOutcome.Ok(id) => Result<TcpStream>.Ok(new TcpStream(new socket.Handle(id, address))),
             IdOutcome.Error(code) => Result<TcpStream>.Err(host_error.io(code, "connect failed", address)),
         };
+    };
+
+    /// @brief The stream of a connection another task accepted with `TcpListener.accept_handle` (Concurrency.md
+    /// section 8.4). It succeeds once per connection: a later adoption, by any task and through any copy of the
+    /// handle, fails with the Custom error `AcceptedConnection.AdoptedCode`, and one after the connection was
+    /// closed fails with Closed. A handle of `TlsAcceptor.accept_handle` fails with
+    /// `AcceptedConnection.KindCode` and stays unadopted. The stream's read timeout starts at zero, as an accepted
+    /// stream's does.
+    .[NoDiscard, Since("0.3.1")]
+    export let adopt = func(connection: AcceptedConnection) -> Result<TcpStream> {
+        match (connection.kind) {
+            ConnectionKind.Tls => {
+                return Result<TcpStream>.Err(
+                    errors.custom(KindCode, "a TLS connection is adopted with TlsStream.adopt"));
+            },
+            ConnectionKind.Tcp => {},
+        }
+        handoff.claim(handoff.KindTcp, connection.id, connection.label)?;
+        return Result<TcpStream>.Ok(new TcpStream(new socket.Handle(connection.id, connection.label)));
     };
 
     /// @brief Connects to `host` and `port` without a time limit, runs `body` with the stream, and closes the

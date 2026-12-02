@@ -30,7 +30,7 @@ namespace host_error = nvm::host_error;
 #ifndef NEURA_SQL_POSTGRES
 
 #ifdef _WIN32
-constexpr auto postgres_unavailable = "the PostgreSQL provider is unavailable on Windows in Neura 0.3.0";
+constexpr auto postgres_unavailable = "this build has no PostgreSQL adapter (a Windows limit of 0.3.1)";
 #endif
 
 bool postgres_available() { return false; }

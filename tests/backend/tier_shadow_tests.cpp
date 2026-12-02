@@ -313,6 +313,40 @@ NEURA_TEST(tier, a_difference_planted_in_the_run_is_reported_by_name) {
     const auto rotation = build_program({concurrency_program(environment, "select-rotation")});
     const auto selects = perturbed_item(rotation, Perturb::TaskSelects, 0, "task selects");
     check(starts_with(selects, "task 0 selects: "), "a task's committed selects are named: " + selects);
+    // Which handles are pointer storage (NVR 1.11), which Heap::same does not
+    // read: two Pointers made from one live Cell.
+    const auto pointers = build_program({tier_program(environment, "pointer-storage")});
+    const auto storage = perturbed_item(pointers, Perturb::StorageHandle, 0, "storage handle");
+    check(starts_with(storage, "heap handle ") && contains(storage, " storage handle: "),
+          "a pointer storage handle is named: " + storage);
+}
+
+NEURA_TEST(tier, the_shadow_compares_soft_pointer_state) {
+    // tests/backend/tier/soft-pointer.nra in a heap small enough that the
+    // runtime clears soft cells (NVR 1.13): a clean run has no difference,
+    // and a registration or an eviction count changed in the run is reported
+    // by name.
+    if (!regions_enabled()) return;
+    const auto image = build_program({tier_program(environment, "soft-pointer")});
+    const auto small_heap = [](nvm::RunLimits& limits) { limits.max_heap_cells = 8000; };
+    const auto unlimited = run_captured(image, {});
+    check(unlimited.result.completed && unlimited.output == "80200\n", "without a limit no cell is cleared");
+    {
+        nvm::TierCache cache(image, eager_regions());
+        auto limits = tier_2(&cache);
+        small_heap(limits);
+        Hooks hooks;
+        limits.tier_shadow = &hooks.hooks;
+        const auto run = run_captured(image, limits);
+        check(run.result.completed && run.output != unlimited.output, "the small heap clears soft cells");
+        check(hooks.reports.empty(), "a clean run under the oracle has no difference" +
+                                         (hooks.reports.empty() ? "" : ": " + hooks.reports[0]));
+        check(hooks.hooks.syncs > 0, "the oracle reached sync points");
+    }
+    const auto cells = perturbed_item(image, Perturb::SoftCells, 2000, "soft cells", small_heap);
+    check(starts_with(cells, "registered soft cells: "), "the soft-cell registry is named: " + cells);
+    const auto evictions = perturbed_item(image, Perturb::SoftEvictions, 2000, "soft evictions", small_heap);
+    check(starts_with(evictions, "soft cells cleared: "), "the eviction count is named: " + evictions);
 }
 
 NEURA_TEST(tier, the_shadow_compares_the_storage_regions_that_programs_run) {

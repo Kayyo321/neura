@@ -1,0 +1,18 @@
+// E0466: a UniquePointer is not an enum payload.
+let.promote _ = import:Std.Core.Pointer;
+
+let Point = class (
+    export let x: int64 = 0;
+);
+
+let take = func(p: UniquePointer<Point>) -> int64 => 1;
+
+let make = func -> UniquePointer<Point> {
+    let made: UniquePointer<Point> = new(new Point());
+    return made;
+};
+
+let Slot = enum (
+    Full(UniquePointer<Point>),
+    Empty,
+);

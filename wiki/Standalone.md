@@ -157,16 +157,17 @@ All integers are fixed-width and little-endian, and `text`, `bytes`, and `vector
 | Payload offset | u64 | Absolute offset of the payload; equal to the launcher's size |
 | Payload size | u64 | Bytes of policy and image together |
 | Payload checksum | u32 | IEEE CRC-32 of the payload bytes |
-| Container version | u32 | 3. Version 2 is the same layout without the stack cell limit of the policy, and version 1 without the task settings either. |
+| Container version | u32 | 3, 4 or 5. Version 4 adds the HTTP client origin list and version 5 the `ebpf` capability (below). Version 2 is the version 3 layout without the stack cell limit of the policy, and version 1 without the task settings either. |
 | Magic | 8 bytes | ASCII `NEURAEXE` |
 
 **Policy.**
 
 | Field | Type | Value |
 | --- | --- | --- |
-| Flags | u32 | Bit 0: sealed. Other bits are zero. |
-| Capabilities | u32 | Bit 0 files, 1 network, 2 environment, 3 clock, 4 entropy, 5 native. Other bits are zero. |
+| Flags | u32 | Bit 0: sealed. Since version 5, bit 1: the HTTP client origin list follows the file-system prefixes. Other bits are zero. |
+| Capabilities | u32 | Bit 0 files, 1 network, 2 environment, 3 clock, 4 entropy, 5 native, 6 raw, 7 HTTP client, and since version 5 bit 8 eBPF. Other bits are zero. |
 | File-system prefixes | `vector<text>` | Empty when files are not granted or every path is allowed. Each prefix is non-empty, valid UTF-8 text. |
+| HTTP client origins | `vector<text>` | Version 4 always, and version 5 when flag bit 1 is set. It needs the HTTP client capability. |
 | Maximum steps | u64 | |
 | Maximum frames | u32 | |
 | Maximum heap cells | u64 | |
@@ -178,7 +179,7 @@ All integers are fixed-width and little-endian, and `text`, `bytes`, and `vector
 | Maximum stack cells | u64 | Version 3 only. |
 | Image | `bytes` | The image. An image of 4 GiB or more is a build error. |
 
-`neura build --native` writes version 3. The five task settings sit between the maximum heap cells and the stack cell limit, 36 bytes in all, and the stack cell limit takes 8 more before the image, so the default policy, which has no file-system prefix, is 80 bytes with the image's length word. A version 2 policy ends its fixed fields at the parallel workers, and a version 1 policy at the maximum heap cells.
+`neura build --native` writes version 3, version 4 when the policy has an HTTP client origin list, and version 5 only when it grants `ebpf`, so an executable without the new capability keeps its earlier version and bytes, and an older launcher refuses only the executables that need it. The five task settings sit between the maximum heap cells and the stack cell limit, 36 bytes in all, and the stack cell limit takes 8 more before the image, so the default policy, which has no file-system prefix, is 80 bytes with the image's length word. A version 2 policy ends its fixed fields at the parallel workers, and a version 1 policy at the maximum heap cells.
 
 The checksum detects truncation and accidental damage. It is not a signature and gives no protection against deliberate modification; an operator who needs that signs the whole file with their platform's tools.
 
@@ -190,14 +191,16 @@ A launcher carries one descriptor so that `neura build` can check it without run
 
 A reader locates the 32-byte footer using EOF or the PE certificate table offset (section 5.4). It checks the magic and container version, checks that the payload ends exactly at the footer, and verifies the checksum before it decodes the policy. It bounds every count by the bytes that remain before allocating, as the [NVR loader](NVR#writer-and-loader-requirements) does. Reserved bits that are set, bytes left over after the image, an image length that does not end at the footer, an empty or non-UTF-8 file-system prefix, and a payload that starts inside the launcher or is shorter than the fixed policy fields of its version are errors. The image then goes through the unchanged NVR loader, so an invalid image fails before any host import is invoked.
 
-A reader accepts versions 1, 2 and 3, so an executable with an older container still runs:
+A reader accepts versions 1 to 5, so an executable with an older container still runs:
 
 | Container | Result |
 | --- | --- |
+| Version 5 | As version 4; the origin list is present only when flag bit 1 is set, and capability bit 8 grants `ebpf`. |
+| Version 4 | As version 3, with the origin list. Capability bit 8 is a reserved bit. |
 | Version 3 | The policy's task settings and stack cell limit are used. A task setting of zero, or more than 1,024 parallel workers, is `native executable: invalid task settings`. |
 | Version 2 | The policy has no stack cell limit. It takes the default of `neura run`, and `neura inspect` marks it `(default: container version 2 records none)`. |
 | Version 1 | The policy has no task settings and no stack cell limit. They take the defaults of `neura run`, and `neura inspect` marks them `(defaults: container version 1 records none)` and `(default: container version 1 records none)`. |
-| Version 0, or 4 and above | `native executable: unsupported container version <n>` |
+| Version 0, or 6 and above | `native executable: unsupported container version <n>`, which a reader of an earlier release also gives for version 5 |
 
 The version decides how many policy bytes precede the image, so a policy under the footer of another version, such as a version 2 policy under a version 3 footer or the reverse, does not line up and is refused.
 

@@ -196,6 +196,13 @@ public:
     };
     // The summary of a function with a body or a contract, or nothing.
     const Summary* summary(SymbolId function) const;
+    // Whether `function` may keep the object of `slot` itself past the call
+    // (retain it elsewhere, hand it to unknown code, or return it, also in a
+    // new object that refers to it directly), rather than only objects it
+    // reaches. A call of a function value may return and leak what the
+    // function value captured, but not the function value, so retention,
+    // which counts both, is too coarse for a closure (E0453).
+    bool keeps_object(SymbolId function, std::size_t slot) const;
     // The operation at the end of the chain that causes `fact` of `function`:
     // the first cause that is not a call, or the deepest call that can be
     // followed. Nothing when the fact is absent.

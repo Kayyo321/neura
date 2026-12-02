@@ -20,11 +20,13 @@ backend-cli
 backend-concurrency
 backend-conversion
 backend-each
+backend-encoding-deflate-internal
 backend-fleet
 backend-floats
 backend-format
 backend-generics
 backend-heap
+backend-http-hpack-internal
 backend-install
 backend-jit
 backend-jit-off
@@ -92,7 +94,10 @@ expressions-range-loop-stack
 frontend
 hook-operations
 hook-references
+host-windows-secret-memory
 hpack-codec
+image-fuzz-append-runs
+image-fuzz-corpus
 ir-optimization-behavior
 ir-optimization-cli
 ir-optimization-concurrency
@@ -201,6 +206,7 @@ platform-file
 platform-process
 platform-socket
 platform-text
+pointer-polls
 pointer-qualification
 pointer-unused-import
 program-fuzz
@@ -340,8 +346,10 @@ stdlib-net-quic
 stdlib-net-resilience
 stdlib-net-rpc
 stdlib-net-socket
+stdlib-net-socket-ebpf
 stdlib-net-socket-mptcp
 stdlib-net-socket-raw
+stdlib-net-socket-seqpacket
 stdlib-net-socket-udp-coalescing
 stdlib-net-sse
 stdlib-net-tls
@@ -423,6 +431,7 @@ ui-lists
 ui-matching
 ui-modules
 ui-names
+ui-ownership
 ui-parameters
 ui-parser
 ui-properties

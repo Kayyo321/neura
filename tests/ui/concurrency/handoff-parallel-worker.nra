@@ -1,0 +1,16 @@
+// An accepted connection crosses a spawn, but a parallel map worker cannot
+// adopt one: adopting is a host request, and a worker computes in isolation.
+let accepted = import:Std.Net.AcceptedConnection;
+let parallel = import:Std.Concurrent.Parallel;
+let streams = import:Std.Net.TcpStream;
+
+let served = func(connection: accepted.AcceptedConnection) -> bool {
+    match (streams.adopt(connection)) {
+        _ => {
+            return true;
+        },
+    }
+};
+
+let serve_all = func(connections: accepted.AcceptedConnection[]) -> bool[] =>
+    parallel.map<accepted.AcceptedConnection, bool>(connections, served, parallel.limits(1000, 1000));

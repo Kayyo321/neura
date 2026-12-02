@@ -102,6 +102,8 @@ bool parse_policy_option(Options& options, std::string_view arg, Next next) {
         options.capabilities.net = true;
     } else if (arg == "--allow-raw") {
         options.capabilities.raw = true;
+    } else if (arg == "--allow-ebpf") {
+        options.capabilities.ebpf = true;
     } else if (parse_http_client_option(arg, options.capabilities)) {
         return true;
     } else if (arg == "--allow-env") {
@@ -120,6 +122,8 @@ bool parse_policy_option(Options& options, std::string_view arg, Next next) {
         options.capabilities.net = false;
     } else if (arg == "--deny-raw") {
         options.capabilities.raw = false;
+    } else if (arg == "--deny-ebpf") {
+        options.capabilities.ebpf = false;
     } else if (arg == "--deny-env") {
         options.capabilities.env = false;
     } else if (arg == "--deny-clock") {

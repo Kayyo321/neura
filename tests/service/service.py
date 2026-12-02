@@ -834,12 +834,15 @@ def assigned_workers(work: Work) -> list[int]:
     """Workers of this suite that were given an application: they lead a process group."""
     found = []
     for pid in supervisors(work):
+        # A worker can exit between the listing and any of these reads; it
+        # is then no longer assigned.
         try:
             command = (Path(f"/proc/{pid}") / "cmdline").read_bytes()
             state = (Path(f"/proc/{pid}") / "stat").read_text().split()[2]
+            leads_group = os.getpgid(pid) == pid
         except OSError:
             continue
-        if b"--worker" in command and state != "Z" and os.getpgid(pid) == pid:
+        if b"--worker" in command and state != "Z" and leads_group:
             found.append(pid)
     return found
 
@@ -929,7 +932,9 @@ def run_suite(work: Work) -> None:
     lists = work.root / "lists.txt"
     lists.write_text("a\n")
     trace = work.root / "hello.trace"
-    for label, options in (("--record", ["--record", str(trace)]), ("--each", ["--each", str(lists)])):
+    # An eBPF grant is direct only too: eBPF programs are privileged tools of one run (RULINGS-24 Q4).
+    for label, options in (("--record", ["--record", str(trace)]), ("--each", ["--each", str(lists)]),
+                           ("--allow-ebpf", ["--allow-ebpf"])):
         status, out, err = neura_run(["--runtime=required", *options, hello])
         check(status == 5 and out == b"" and err == f"neura: runtime: {label} is not supported by the service; run "
               f"without --runtime\n".encode(), f"case 58: {label} with required is status 5")

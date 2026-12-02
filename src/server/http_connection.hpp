@@ -14,6 +14,13 @@ namespace neura::server::http {
 
 using ConnectionClock = std::chrono::steady_clock;
 
+// The server host ends its own wait for a request past S-8 this long before the connection's deadline, and then
+// answers 504. A response that starts within this margin of the deadline, or after it, is that answer: it gets
+// `late_response_window` of its own to be written, on HTTP/1.1 and HTTP/2 alike, or a loaded machine that
+// overruns the margin would cut it off (a reset on HTTP/2, a bare close on HTTP/1.1).
+inline constexpr std::chrono::milliseconds host_deadline_margin{50};
+inline constexpr std::chrono::milliseconds late_response_window{1000};
+
 // HTTP/2 on the host's listeners (Backend030, "HTTP/2 and decision 9"),
 // in builds with NEURA_ENABLE_SERVER_HTTP2; other builds speak HTTP/1.1 only.
 struct Http2Settings {

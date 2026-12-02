@@ -4,8 +4,9 @@ let strings = import:Std.Text.Strings;
 let test = import:Std.Test;
 let.promote _ = import:Std.Core.Unit;
 
-// eBPF socket interception: the types and the validation that runs before any host call. Loading, attaching and
-// map updates need a host eBPF service that Neura 0.3.0 lacks; traps/ebpf-load-stub.nra checks that load traps.
+// eBPF socket interception: the types, the validation that runs before any host call, and the capability check.
+// `neura test` does not grant the ebpf group, so every host operation fails with CapabilityDenied here; the
+// loopback driver (tests/stdlib/net-socket/loopback/optional.py, feature ebpf) runs the granted paths.
 // The bytecode below is an arbitrary byte pattern of whole instructions: validation checks shape, not meaning.
 let EbpfTests = module (
     let code = func(instructions: int) -> uint8[list] {
@@ -83,5 +84,31 @@ let EbpfTests = module (
         expect_invalid(test.assert_err<Unit>(ebpf.map_update(map, key, 3)), "key is 1 bytes");
         test.assert_equal_string("LoadedProgram(7, SockOps)", ops.to_string());
         test.assert_equal_string("LoadedMap(9, socks)", map.to_string());
+    };
+
+    let expect_denied = func(outcome: errors.Error) {
+        match (outcome) {
+            errors.Error.Io { kind, message, path } => {
+                test.assert_with(kind == errors.IoErrorKind.CapabilityDenied, message);
+            },
+            _ => {
+                test.assert_with(false, "expected a CapabilityDenied Io error");
+            },
+        }
+    };
+
+    // Without --allow-ebpf every host operation is refused, after validation.
+    export let test_host_operations_need_the_ebpf_group = func {
+        last pass: uint8[list] = new([183, 0, 0, 0, 1, 0, 0, 0, 149, 0, 0, 0, 0, 0, 0, 0]);
+        expect_denied(test.assert_err<ebpf.LoadedProgram>(
+            ebpf.load(new ebpf.EbpfProgram("pass", ebpf.AttachPoint.SkMsg, "GPL", pass))));
+        expect_denied(test.assert_err<ebpf.LoadedMap>(
+            ebpf.create_map(new ebpf.RedirectMap("socks", ebpf.MapKind.SockMap, 4, 16))));
+        last ops = new ebpf.LoadedProgram(7, ebpf.AttachPoint.SockOps);
+        last map = new ebpf.LoadedMap(9, new ebpf.RedirectMap("socks", ebpf.MapKind.SockMap, 4, 16));
+        expect_denied(test.assert_err<Unit>(ebpf.attach_cgroup(ops, "/sys/fs/cgroup")));
+        expect_denied(test.assert_err<Unit>(ebpf.map_update(map, new([0, 0, 0, 0]), 3)));
+        expect_denied(test.assert_err<Unit>(ebpf.detach(ops)));
+        expect_denied(test.assert_err<Unit>(ebpf.close_map(map)));
     };
 );

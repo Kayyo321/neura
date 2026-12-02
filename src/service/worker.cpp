@@ -5,6 +5,7 @@
 #include "service.hpp"
 
 #include "cli/tool.hpp"
+#include "platform/host_memory.hpp"
 #include "platform/text.hpp"
 
 #include "cli/commands.hpp"
@@ -442,7 +443,12 @@ int worker_main(const std::vector<std::string>& arguments) {
 
         // 1. The caller's environment, whole, before anything reads it.
         clear_environment();
-        for (const auto& entry : envelope.environment) ::putenv(::strdup(entry.c_str()));
+        for (const auto& entry : envelope.environment) {
+            // putenv keeps the string: it is never freed.
+            char* const copy = ::strdup(entry.c_str());
+            if (copy == nullptr) platform::exit_out_of_host_memory();
+            ::putenv(copy);
+        }
         nvm::bind_environment();
 
         // 2. The umask, the limits and the nice value.
