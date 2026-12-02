@@ -11,6 +11,7 @@
 #include "util/source_map.hpp"
 
 #include <algorithm>
+#include <stdexcept>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -943,6 +944,15 @@ private:
             // "Recursive enums").
             if (known(node.symbol)) {
                 const auto order = enum_field_order(node.text, node.operands.size());
+                if (!order) {
+                    // The construct's payload order is unreadable, so which
+                    // operand goes into a box is unknown: never "nothing to
+                    // check" (the converter cannot build it either).
+                    for (std::size_t p = 0; p < node.operands.size(); ++p)
+                        if (facts_.boxed(node.symbol, p))
+                            throw std::logic_error("unreadable payload order '" + node.text +
+                                                   "' of a construct of a variant with a boxed payload");
+                }
                 for (std::size_t i = 0; order && i < node.operands.size(); ++i) {
                     if (facts_.boxed(node.symbol, (*order)[i]))
                         arrays_into(EscapeKind::ArrayInBoxedPayload, node, node.operands[i], scope);
