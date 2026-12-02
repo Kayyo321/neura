@@ -765,6 +765,7 @@ std::vector<ParsedFile> read_sources_impl(const std::vector<fs::path>& files, co
         }
         auto syntax = parse(lex(source, name));
         syntax.library_path = library_path(file, trusted);
+        syntax.generated = c_imports && c_imports->sources.contains(file);
         SourceDependencies dependencies{pending.front().parent_path(), {}, {}};
         for (const auto& statement : syntax.statements) {
             collect_imports(statement, dependencies);
@@ -847,6 +848,7 @@ std::vector<ParsedFile> read_sources_impl(const std::vector<fs::path>& files, co
                             auto updated = parse(lex(source, name));
                             updated.imports = std::move(previous->imports);
                             updated.library_path = std::move(previous->library_path);
+                            updated.generated = true;
                             *previous = std::move(updated);
                         }
                     }

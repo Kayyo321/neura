@@ -64,6 +64,34 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${TEST_DIR}/c-impor
 if(NOT different STREQUAL "0")
     message(FATAL_ERROR "repeating the build changed the image")
 endif()
+# An image does not depend on the directory it was built in. qsort.nra imports
+# the system's stdlib.h, so its generated module lies outside the program's
+# directory: the source map's common directory must not widen to the file
+# system root and label the program with the builder's path (F10). The same
+# program built from two other directories gives the same bytes, and the image
+# holds neither directory.
+foreach(place IN ITEMS here/first there/second/deeper)
+    file(MAKE_DIRECTORY "${TEST_DIR}/${place}")
+    file(COPY "${tests}/qsort.nra" DESTINATION "${TEST_DIR}/${place}")
+    execute_process(COMMAND "${NEURA}" build qsort.nra -o qsort.nvr WORKING_DIRECTORY "${TEST_DIR}/${place}"
+        RESULT_VARIABLE status OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr ENCODING UTF-8)
+    if(NOT status STREQUAL "0")
+        message(FATAL_ERROR "building qsort.nra in ${place} returned ${status}\n${stdout}${stderr}")
+    endif()
+    string(REGEX REPLACE "^[A-Za-z]:" "" without_drive "${TEST_DIR}/${place}")
+    string(HEX "${without_drive}" place_hex)
+    file(READ "${TEST_DIR}/${place}/qsort.nvr" image_hex HEX)
+    string(FIND "${image_hex}" "${place_hex}" held)
+    if(NOT held EQUAL -1)
+        message(FATAL_ERROR "the image built in ${TEST_DIR}/${place} holds that directory")
+    endif()
+endforeach()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${TEST_DIR}/here/first/qsort.nvr"
+                "${TEST_DIR}/there/second/deeper/qsort.nvr" RESULT_VARIABLE different)
+if(NOT different STREQUAL "0")
+    message(FATAL_ERROR "the same program built in two directories gave different images")
+endif()
+
 expect_ok(dis disassemble c-import.nvr -o c-import.nvra)
 expect_ok(asm assemble c-import.nvra -o reassembled.nvr)
 execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${TEST_DIR}/c-import.nvr"

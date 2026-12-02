@@ -84,7 +84,9 @@ struct Conversion {
 
 // The source map label of `file`: its path below the standard library root
 // for a trusted library file, and otherwise its path relative to the deepest
-// directory that contains every program (non-library) file.
+// directory that contains every program (non-library) file other than the
+// modules generated for C imports. A generated module outside that directory
+// is labeled by its file name.
 std::string source_label(const IrProgram& program, const std::string& file);
 
 // IRtoNeuronConversion. Converts verified, optimized NeuraIR into an NVR

@@ -127,6 +127,9 @@ struct IrSymbol {
     std::vector<IrAttribute> attributes{};
     // Written field names of a named enum variant, in payload order (NeuraIR 1.13).
     std::vector<std::string> payload_names{};
+    // A file symbol for the module the C import stage generated from a header.
+    // In memory only, like native_units: it is not part of a .nir file.
+    bool generated_source = false;
 };
 
 // Class-owned namespace for class-level storage and receiver-free functions.

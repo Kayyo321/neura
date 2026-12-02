@@ -119,6 +119,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Fixed
 
+- An image built from a program with a `import:c(...)` of a header outside the program's directories, such as `stdlib.h`, no longer holds the directory it was built in. Its source map was labeled relative to the file system root; the module generated for the header no longer sets the common directory, and is labeled by its file name when it lies outside it. The same program built in two directories now gives the same bytes ([Backend](docs/Backend.md#blocks-frames-and-exits)).
 - A parameter whose default is a variant without payload of a generic enum instance, such as `Optional<int>.None`, now builds. `neura check` accepted it, but `neura build` and `neura test` failed NeuraIR verification with `E0899`.
 - A program that uses `Sequence<T>` can call `Guarded.create<T>` for the same `T`. Sequence's own availability checks and element pulls captured lists and iterators with the type `func() -> T`, which made every initializer of that type untransferable (E0602). They now take a private argument, so their type differs.
 - Each `Pointer<T>` created from a live `Cell<T>` takes its own storage handle. Before, a pointer reused an earlier pointer's storage handle only if no collection had reclaimed it, so the handle numbers in later trap details and the point at which the handle limit was reached could depend on when the collector ran. [NVR 1.11](docs/runtime/NVR.md#managed-pointer-storage-111)

@@ -577,6 +577,9 @@ struct ParsedFile {
     std::string file;
     std::vector<ResolvedImport> imports;
     std::string library_path{};
+    // The module the C import stage generated from a header; its file name is
+    // a virtual path beside that header, not a file the program's author wrote.
+    bool generated = false;
     std::optional<Span> untyped_variadic{};
 };
 
