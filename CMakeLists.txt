@@ -802,6 +802,9 @@ elseif(NEURA_ENABLE_SERVER_HTTP2)
     # an ordinary -I directory ahead of any other nghttp2 (see neura_openssl).
     add_library(neura_nghttp2 INTERFACE)
     target_include_directories(neura_nghttp2 INTERFACE "${NEURA_NGHTTP2_INCLUDE_DIR}")
+    # Without nghttp2's deprecated ssize_t API: Neura calls only the *2 forms
+    # (the Windows build needs this, cmake/windows/server-components.cmake).
+    target_compile_definitions(neura_nghttp2 INTERFACE NGHTTP2_NO_SSIZE_T)
     target_link_libraries(neura_nghttp2 INTERFACE "${NEURA_NGHTTP2_LIBRARY}")
     target_link_libraries(neura_nvm PRIVATE neura_nghttp2)
     target_compile_definitions(neura_nvm PRIVATE NEURA_NVM_HTTP2)
