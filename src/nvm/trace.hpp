@@ -32,6 +32,9 @@ struct TraceEntry {
     std::uint64_t tick = 0;
     std::uint8_t mode = 0;
     bool abandoned = false;
+    // Trace file version 4: the request was started (NVR 1.14
+    // request-start), so its task did not park on it.
+    bool started = false;
 
     bool operator==(const TraceEntry& other) const;
 };
@@ -53,7 +56,8 @@ inline bool TraceEntry::operator==(const TraceEntry& other) const {
     return import == other.import && version == other.version && arguments == other.arguments &&
            callbacks == other.callbacks && completion.success == other.completion.success &&
            completion.value == other.completion.value && completion.exit_status == other.completion.exit_status &&
-           task == other.task && tick == other.tick && mode == other.mode && abandoned == other.abandoned;
+           task == other.task && tick == other.tick && mode == other.mode && abandoned == other.abandoned &&
+           started == other.started;
 }
 
 // How a run ended.

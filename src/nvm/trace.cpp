@@ -198,6 +198,7 @@ Trace record_tasks(const nvr::Image& image, const Bindings& bindings, std::span<
         auto entry = recorder.serve(image, event.request);
         entry.task = event.task;
         entry.tick = event.tick;
+        entry.started = event.started;
         auto completion = entry.completion;
         trace.entries.push_back(std::move(entry));
         return completion;
@@ -211,6 +212,7 @@ Trace record_tasks(const nvr::Image& image, const Bindings& bindings, std::span<
         entry.task = event.task;
         entry.tick = event.tick;
         entry.mode = cancellable ? 2 : 1;
+        entry.started = event.started;
         // Until a delivery says otherwise, the run ends without an answer.
         entry.abandoned = true;
         overlapping[event.request.sequence] = trace.entries.size();
@@ -343,6 +345,10 @@ Replay replay_tasks(const nvr::Image& image, const Trace& expected, std::span<co
             if (event.overlapping != (entry.mode != 0)) {
                 return fail(label + (event.overlapping ? " overlaps" : " does not overlap") +
                             " where the trace recorded the opposite");
+            }
+            if (event.started != entry.started) {
+                return fail(label + (event.started ? " was started where the trace recorded a request that was not"
+                                                   : " was not started where the trace recorded a started request"));
             }
             if (event.overlapping) {
                 waiting[event.request.sequence] = {index, false};

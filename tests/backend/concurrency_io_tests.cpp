@@ -14,6 +14,7 @@
 // start.
 
 #include "fixtures.hpp"
+#include "decompiler/assembly.hpp"
 #include "jit/tier3_native.hpp"
 #include "nvm/driver.hpp"
 #include "nvm/providers.hpp"
@@ -27,8 +28,10 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -1623,6 +1626,406 @@ NEURA_TEST(concurrency, only_an_image_importing_background_work_is_sliced_or_kep
     } else {
         std::cout << "sparse frames: skipped, no sparse-frame machine code for function programs here\n";
     }
+}
+
+// Started host requests (NVR 1.14 request-start, request-wait, request-take,
+// request-cancel and the request select arm; docs/runtime/NVR.md, "Started
+// host requests", and docs/lang/Concurrency.md sections 10.3 and 10.4). The compiler emits none of them before milestone S3, so the
+// images are hand-built: tests/backend/concurrency-io/started/*.nvra. The
+// fakes above serve them: a read of socket N is pending until N is released
+// and answers 10 * N bytes, and a close releases it.
+namespace {
+
+const nvr::Image& started_image(const Environment& environment, const std::string& name) {
+    static std::map<std::string, nvr::Image> images;
+    if (const auto found = images.find(name); found != images.end()) return found->second;
+    std::ifstream file(environment.source_dir / "tests" / "backend" / "concurrency-io" / "started" / (name + ".nvra"));
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    return images.emplace(name, nvr::load(nvr::encode(decompiler::assemble(text)))).first->second;
+}
+
+struct StartedSetting {
+    std::string label;
+    std::uint8_t tier = 0;
+    jit::Mode jit = jit::Mode::Off;
+};
+
+const std::vector<StartedSetting>& started_settings() {
+    static const std::vector<StartedSetting> settings{
+        {"tier 0", 0, jit::Mode::Off}, {"tier 1", 1, jit::Mode::Off}, {"tier 2", 2, jit::Mode::Off},
+        {"tier 2 with the JIT", 2, jit::Mode::On}};
+    return settings;
+}
+
+struct StartedRun {
+    nvm::Trace trace;
+    std::string text;
+    std::string output;
+    std::vector<std::uint64_t> schedule;
+    State state;
+};
+
+// One recorded run with the fakes, or nothing where this platform has no JIT.
+std::optional<StartedRun> record_started(const nvr::Image& image, nvm::RunLimits limits, const StartedSetting& setting,
+                                         bool reads_cancellable) {
+    World world;
+    world.state.reads_cancellable = reads_cancellable;
+    StartedRun run;
+    nvm::TierCache cache(image, {});
+    limits.schedule = &run.schedule;
+    limits.tier = setting.tier;
+    limits.jit = setting.jit;
+    limits.tier_cache = setting.tier == 0 ? nullptr : &cache;
+    const auto bindings = world.bind(image);
+    try {
+        run.trace = nvm::record(image, bindings, std::vector<std::string>{}, limits, &world.clock);
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    }
+    run.text = nvm::write_trace(run.trace);
+    run.output = world.console.output();
+    run.state = world.state;
+    return run;
+}
+
+void shadow_started(const nvr::Image& image, const std::string& name, nvm::RunLimits limits, bool reads_cancellable,
+                    const std::string& output);
+
+// Records scenario `name` in every tier. Each tier gives tier 0's trace bytes,
+// output, steps, schedule, peak heap cells and trap, run after run, and the
+// trace replays with no service bound to the same output, steps and bytes.
+// Returns the tier-0 run.
+StartedRun started_scenario(const Environment& environment, const std::string& name, nvm::RunLimits limits = {},
+                            bool reads_cancellable = true) {
+    const auto& image = started_image(environment, name);
+    std::optional<StartedRun> reference;
+    std::size_t settings = 0;
+    for (const auto& setting : started_settings()) {
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            auto run = record_started(image, limits, setting, reads_cancellable);
+            if (!run) {
+                check(setting.jit == jit::Mode::On, name + ", " + setting.label + ": runs");
+                continue;
+            }
+            if (repeat == 0) ++settings;
+            if (!reference) {
+                reference = std::move(run);
+                continue;
+            }
+            const auto label = name + ", " + setting.label + (repeat == 0 ? "" : ", repeated");
+            check_equal(run->text, reference->text, label + ": the trace bytes");
+            check_equal(run->output, reference->output, label + ": the output");
+            check_equal(run->trace.steps, reference->trace.steps, label + ": the steps");
+            check(run->schedule == reference->schedule, label + ": the scheduling decisions");
+            check_equal(run->trace.peak_heap_cells, reference->trace.peak_heap_cells, label + ": the peak heap cells");
+            check(run->trace.trap.kind == reference->trace.trap.kind && run->trace.trap.detail == reference->trace.trap.detail &&
+                      run->trace.trap.function == reference->trace.trap.function &&
+                      run->trace.trap.block == reference->trace.trap.block,
+                  label + ": the trap");
+        }
+    }
+    check(settings >= 3, name + ": ran in at least tiers 0, 1 and 2");
+    const auto parsed = nvm::read_trace(reference->text);
+    check_equal(nvm::write_trace(parsed), reference->text, name + ": the trace reads back to the same bytes");
+    nvm::StringSink output;
+    nvm::StringSink error;
+    // The heap limit is not in a trace's settings: the replay is given the run's.
+    nvm::RunLimits replay_limits;
+    replay_limits.max_heap_cells = limits.max_heap_cells;
+    const auto replayed = nvm::replay(image, parsed, std::vector<std::string>{}, replay_limits, [&](const nvm::TraceEntry& entry) {
+        nvm::replay_console_output(entry.import, entry.version, entry.arguments, entry.completion, output, error);
+    });
+    check(replayed.matches, name + ": the trace replays: " + replayed.difference);
+    check_equal(output.contents(), reference->output, name + ": the replay prints what the run printed");
+    check_equal(nvm::write_trace(replayed.trace), reference->text, name + ": the replay records the same trace");
+    check_equal(replayed.trace.steps, reference->trace.steps, name + ": the replay's steps");
+    shadow_started(image, name, limits, reads_cancellable, reference->output);
+    return std::move(*reference);
+}
+
+// The scenario at tier 2 under the shadow-run oracle (NEURA_TIER_CHECK=2):
+// no difference and the output of the recorded run. The oracle compares the
+// scheduler fields it knows; it does not yet compare the started records
+// themselves.
+void shadow_started(const nvr::Image& image, const std::string& name, nvm::RunLimits limits, bool reads_cancellable,
+                    const std::string& output) {
+    World world;
+    world.state.reads_cancellable = reads_cancellable;
+    std::vector<std::string> reports;
+    std::vector<std::string> notices;
+    nvm::TierShadowHooks hooks;
+    hooks.report = [&](const std::string& text) { reports.push_back(text); };
+    hooks.notice = [&](const std::string& text) { notices.push_back(text); };
+    nvm::TierCache cache(image, {});
+    limits.tier = 2;
+    limits.tier_cache = &cache;
+    limits.tier_shadow = &hooks;
+    const auto bindings = world.bind(image);
+    nvm::run(image, bindings, std::vector<std::string>{}, limits, &world.clock);
+    check(reports.empty(), name + ", under the shadow oracle: no difference" + (reports.empty() ? "" : ": " + reports[0]));
+    check(notices.empty(), name + ", under the shadow oracle: no notice" + (notices.empty() ? "" : ": " + notices[0]));
+    check_equal(world.console.output(), output, name + ", under the shadow oracle: the output");
+}
+
+std::size_t occurrences(const std::string& text, const std::string& part) {
+    std::size_t count = 0;
+    for (auto at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++count;
+    return count;
+}
+
+void check_trap(const StartedRun& run, nvm::TrapKind kind, const std::string& detail, const std::string& label) {
+    check(!run.trace.outcome.completed && run.trace.trap.kind == kind, label + ": traps with " +
+                                                                           std::string(nvm::describe(kind)) + ", got " +
+                                                                           run.text);
+    check(run.trace.trap.detail.find(detail) != std::string::npos,
+          label + ": the detail '" + run.trace.trap.detail + "' mentions '" + detail + "'");
+}
+
+} // namespace
+
+NEURA_TEST(concurrency, a_started_request_keeps_its_answer_until_its_task_takes_it) {
+    {
+        const auto run = started_scenario(environment, "wait-take");
+        check_equal(run.output, std::string("0\n50\n"), "wait-take: the outcome and the length taken");
+        check(run.text.starts_with("neura-trace 4\n"), "a run that starts a request writes trace version 4");
+        check(run.text.find("\nrequest neura.net.read 2 [5, 1000, 0] task 0 tick 0 cancellable started\n") !=
+                  std::string::npos,
+              "the started request's line: " + run.text);
+        check(run.text.find("\nrequest neura.net.close 1 [5] task 0 tick 0\nok 0\n") != std::string::npos,
+              "a request that was not started has no flag");
+        check_equal(occurrences(run.text, " started\n"), std::size_t{1}, "one started request");
+    }
+    {
+        // A service that does not overlap answers at once; the answer is kept.
+        const auto run = started_scenario(environment, "request-operations");
+        check_equal(run.output, std::string("x\n"), "request-operations: the start wrote x");
+        check(run.trace.outcome.completed && run.trace.outcome.status == 0, "request-operations completes");
+        check(run.text.find("\nrequest neura.console.write_line 1 [\"x\"] task 0 tick 0 started\nok 0\n") !=
+                  std::string::npos,
+              "a started request without a mode: " + run.text);
+    }
+    {
+        const auto run = started_scenario(environment, "take-early");
+        check_trap(run, nvm::TrapKind::InvalidTaskOperation, "started host request taken before it completed",
+                   "take-early");
+        check(run.trace.trap.function == 0 && run.trace.trap.block == 1, "the trap names the take's block");
+        check_equal(nvm::exit_status(run.trace.trap), 132, "take-early: the status of an invalid task operation");
+    }
+    {
+        const auto run = started_scenario(environment, "cancel");
+        check_equal(run.output, std::to_string(1 | (std::uint64_t{15} << 32)) + "\n",
+                    "cancel: the wait reports error 15 (Cancelled)");
+        check_equal(occurrences(run.text, " cancelled\n"), std::size_t{1}, "cancel: one cancelled delivery");
+        check_equal(run.state.cancel_attempts, std::size_t{1}, "cancel: a second cancel sends nothing");
+    }
+    {
+        const auto run = started_scenario(environment, "cancel-after");
+        check_equal(run.output, std::string("0\n"), "cancel-after: the answer of socket 0 is empty");
+        check_equal(occurrences(run.text, " cancelled\n"), std::size_t{0}, "cancel-after: nothing is cancelled");
+        check_equal(run.state.cancel_attempts, std::size_t{0}, "cancel-after: no cancel reaches the provider");
+    }
+    {
+        const auto run = started_scenario(environment, "failed-take");
+        check_trap(run, nvm::TrapKind::InvalidTaskOperation, "started host request taken after it failed", "failed-take");
+    }
+}
+
+NEURA_TEST(concurrency, a_started_request_ends_with_the_task_that_started_it) {
+    {
+        const auto run = started_scenario(environment, "orphan");
+        check_equal(run.output, std::string("x\n"), "orphan: the run completes");
+        check(run.state.cancelled == std::vector<std::int64_t>{5}, "orphan: the read was cancelled");
+    }
+    {
+        // Not cancellable: the request stays in flight, unanswered, and the
+        // run ends without it.
+        const auto run = started_scenario(environment, "orphan", {}, false);
+        check_equal(run.output, std::string("x\n"), "orphan, not cancellable: the run completes");
+        check(run.state.cancelled.empty(), "orphan, not cancellable: nothing was cancelled");
+        check(run.text.find(" overlapping started\nabandoned\n") != std::string::npos,
+              "orphan, not cancellable: the request is abandoned: " + run.text);
+    }
+    {
+        const auto run = started_scenario(environment, "orphan-delivered");
+        check_equal(run.output, std::string("x\n"), "orphan-delivered: the run completes");
+    }
+    {
+        const auto run = started_scenario(environment, "untaken-deadlock");
+        check_trap(run, nvm::TrapKind::Deadlock, "all tasks are parked", "untaken-deadlock");
+        check(run.text.find("\ndeliver ") != std::string::npos, "untaken-deadlock: the answer was delivered first");
+    }
+}
+
+NEURA_TEST(concurrency, a_started_request_counts_toward_the_pending_request_limit_until_it_is_taken) {
+    nvm::RunLimits two;
+    two.max_pending_requests = 2;
+    nvm::RunLimits three;
+    three.max_pending_requests = 3;
+    check_trap(started_scenario(environment, "limit", two), nvm::TrapKind::RequestLimit,
+               "starting another host request", "limit at 2");
+    check_equal(started_scenario(environment, "limit", three).output, std::string("x\n"), "limit at 3");
+    check_equal(started_scenario(environment, "limit-taken", two).output, std::string("x\n"), "limit-taken at 2");
+    check_trap(started_scenario(environment, "limit-plain", two), nvm::TrapKind::RequestLimit,
+               "issuing another overlapping host request", "limit-plain at 2");
+    check_equal(started_scenario(environment, "limit-plain", three).output, std::string("x\n"), "limit-plain at 3");
+}
+
+NEURA_TEST(concurrency, a_started_request_costs_8_cells_and_its_answer_is_charged_when_taken) {
+    const auto peak = [&](const std::string& name, nvm::RunLimits limits = {}) {
+        return started_scenario(environment, name, limits);
+    };
+    const auto none = peak("cells-none");
+    const auto held = peak("cells-held");
+    check_equal(held.trace.peak_heap_cells - none.trace.peak_heap_cells, std::uint64_t{8},
+                "a delivered, untaken request costs 8 cells");
+    // Concurrency.md section 10.3: a 65,540-byte answer delivered and
+    // never taken is host data, outside the peak heap cells; taken, it is in.
+    const auto baseline = peak("answer-none");
+    const auto untaken = peak("answer-untaken");
+    const auto taken = peak("answer-taken");
+    std::cout << "peak heap cells: answer-none " << baseline.trace.peak_heap_cells << ", answer-untaken "
+              << untaken.trace.peak_heap_cells << ", answer-taken " << taken.trace.peak_heap_cells << "\n";
+    check_equal(untaken.trace.peak_heap_cells - baseline.trace.peak_heap_cells, std::uint64_t{8},
+                "the untaken answer adds only its record's 8 cells");
+    check(taken.trace.peak_heap_cells >= untaken.trace.peak_heap_cells + 65'540,
+          "the taken answer is in the peak heap cells");
+    // A heap limit that the untaken answer fits under: the take converts it
+    // and traps, as a fault of the taking task at the take.
+    nvm::RunLimits small;
+    small.max_heap_cells = untaken.trace.peak_heap_cells + 1'000;
+    check(peak("answer-untaken", small).trace.outcome.completed, "the untaken answer fits under the limit");
+    const auto converted = peak("answer-taken", small);
+    check_trap(converted, nvm::TrapKind::HeapLimit, "(task 0", "answer-taken under the limit");
+    check(converted.trace.trap.function == 0 && converted.trace.trap.block == 3, "the trap names the take's block");
+}
+
+NEURA_TEST(concurrency, a_select_waits_for_a_started_request_beside_a_channel) {
+    check_equal(started_scenario(environment, "select-parked").output, std::string("0\n0\n50\n"),
+                "select-parked: the delivery commits the request arm, then the wait and the take");
+    check_equal(started_scenario(environment, "select-rotation").output, std::string("0\n1\n7\n0\n0\n0\n"),
+                "select-rotation: ready arms rotate, and handle 0 is always ready");
+    const auto cancelled = std::to_string(1 | (std::uint64_t{2} << 32));
+    const auto error = std::to_string(1 | (std::uint64_t{15} << 32));
+    check_equal(started_scenario(environment, "select-cancelled").output,
+                cancelled + "\n0\n" + error + "\nx\n",
+                "select-cancelled: Cancelled on the channel arm, the request arm by its answer");
+    for (const std::uint64_t quantum : {1ULL, 1024ULL}) {
+        nvm::RunLimits limits;
+        limits.task_quantum = quantum;
+        check_equal(started_scenario(environment, "scope-cancel", limits).output, error + "\nx\n",
+                    "scope-cancel at quantum " + std::to_string(quantum));
+    }
+}
+
+NEURA_TEST(concurrency, the_trace_of_a_started_request_is_version_4_and_its_replay_checks_the_flag) {
+    const auto run = started_scenario(environment, "wait-take");
+    const auto diverges = [&](const std::function<void(nvm::Trace&)>& change, const std::string& expected) {
+        auto trace = nvm::read_trace(run.text);
+        change(trace);
+        const auto replayed =
+            nvm::replay(started_image(environment, "wait-take"), trace, std::vector<std::string>{}, {});
+        check(!replayed.matches, expected + ": must not replay");
+        check(replayed.difference.find(expected) != std::string::npos,
+              "the difference '" + replayed.difference + "' mentions '" + expected + "'");
+    };
+    diverges([](nvm::Trace& trace) { trace.entries.at(0).started = false; },
+             "request 0 (neura.net.read) was started where the trace recorded a request that was not");
+    diverges([](nvm::Trace& trace) { trace.entries.at(1).started = true; },
+             "request 1 (neura.net.close) was not started where the trace recorded a started request");
+
+    const auto rejects = [](const std::string& text, std::size_t line, const std::string& message) {
+        try {
+            nvm::read_trace(text);
+        } catch (const nvm::TraceFormatError& failure) {
+            check_equal(failure.line, line, "the line of '" + message + "'");
+            check(std::string(failure.what()).find(message) != std::string::npos,
+                  "'" + std::string(failure.what()) + "' mentions '" + message + "'");
+            return;
+        }
+        fail("accepted: " + text);
+    };
+    const std::string settings = "settings quantum 1 max-tasks 2 max-queued-messages 3 max-pending-requests 4\n";
+    rejects("neura-trace 3\n" + settings + "request a.b 1 [] task 0 tick 0 started\nok 0\noutcome completed 0\n", 3,
+            "'started' requires trace version 4");
+    rejects("neura-trace 3\n" + settings + "request a.b 1 [] task 0 tick 0 cancellable started\nok 0\n", 3,
+            "'started' requires trace version 4");
+    rejects("neura-trace 4\n" + settings + "request a.b 1 [] task 0 tick 0 started cancellable\nok 0\n", 3,
+            "unexpected text 'cancellable'");
+    rejects("neura-trace 4\n" + settings + "request a.b 1 [] task 0 tick 0 sideways\nok 0\n", 3,
+            "expected 'overlapping', 'cancellable', 'started', or the end of the line");
+    rejects("neura-trace 5\n", 1, "unsupported trace version 5; expected 1 through 4");
+    // Version 4 reads back. A trace with no started request is written as
+    // version 3, the lowest that holds it.
+    const auto text = "neura-trace 4\n" + settings +
+                      "request a.b 1 [] task 0 tick 0 cancellable started\nok 0\nrequest c.d 1 [] task 0 tick 0 started\n"
+                      "error 7\ndeliver 0 0 cancelled\noutcome completed 0\n";
+    const auto trace = nvm::read_trace(text);
+    check(trace.entries.at(0).started && trace.entries.at(0).mode == 2 && trace.entries.at(1).started &&
+              trace.entries.at(1).mode == 0,
+          "both started requests");
+    check_equal(nvm::write_trace(trace), text, "version 4 survives the round trip");
+    auto plain = trace;
+    for (auto& entry : plain.entries) entry.started = false;
+    check(nvm::write_trace(plain).starts_with("neura-trace 3\n"), "without a started request, version 3");
+}
+
+NEURA_TEST(concurrency, request_operations_assemble_losslessly_and_need_nvr_1_14) {
+    std::ifstream file(environment.source_dir / "tests" / "backend" / "concurrency-io" / "started" /
+                       "request-operations.nvra");
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const auto image = nvr::load(nvr::encode(decompiler::assemble(text)));
+    check_equal(image.minor_version, std::uint16_t{14}, "the writer declares 1.14 for request operations");
+    check(decompiler::assemble(decompiler::disassemble(image)) == image, "assembly round-trips the operations");
+    const auto disassembly = decompiler::disassemble(image);
+    for (const auto* name : {"request-start target 0", "request-wait", "request-take target 4", "request-cancel"}) {
+        check(disassembly.find(name) != std::string::npos, std::string("the disassembly names ") + name);
+    }
+    // The assembler refuses the operations under an older header.
+    auto older = text;
+    older.replace(older.find("nvr 1.14"), 8, "nvr 1.13");
+    try {
+        decompiler::assemble(older);
+        fail("the assembler accepted request operations in an NVR 1.13 image");
+    } catch (const std::exception& error) {
+        check(std::string(error.what()).find("started host request operations require NVR 1.14") != std::string::npos,
+              std::string("the assembler's reason: ") + error.what());
+    }
+    // The loader refuses an image that declares 1.13 and uses them; the
+    // minor version is the u16 at byte 6 of the header.
+    const auto refuses_as_1_13 = [](std::vector<std::uint8_t> bytes, const std::string& what) {
+        bytes.at(6) = 13;
+        bytes.at(7) = 0;
+        try {
+            nvr::load(bytes);
+            fail(what + ": loaded as NVR 1.13");
+        } catch (const nvr::LoadError& error) {
+            check(error.kind == nvr::LoadError::Kind::Malformed &&
+                      std::string(error.what()).find("uses NVR 1.14 features but declares 1.13") != std::string::npos,
+                  what + ": " + error.what());
+        }
+    };
+    refuses_as_1_13(nvr::encode(image), "request operations");
+    // A request select arm alone needs 1.14 too.
+    auto arm_only = image;
+    auto& exits = arm_only.functions.at(0).blocks;
+    for (std::size_t block = 0; block < exits.size(); ++block) {
+        auto& exit = exits[block].exits.at(0);
+        if (exit.kind == nvr::ExitKind::Scheduler && exit.scheduler != nvr::SchedulerOp::Select) {
+            exit = nvr::Exit{};
+            exit.kind = nvr::ExitKind::Continue;
+            exit.resume = static_cast<std::uint32_t>(block + 1);
+        }
+    }
+    arm_only.minor_version = 5;
+    const auto arm_bytes = nvr::encode(arm_only);
+    check_equal(nvr::load(arm_bytes).minor_version, std::uint16_t{14}, "the writer declares 1.14 for a request arm");
+    refuses_as_1_13(arm_bytes, "a request select arm");
+    // An image without them keeps its version.
+    auto without = arm_only;
+    without.functions.at(0).blocks.at(2).exits.at(0) = without.functions.at(0).blocks.at(1).exits.at(0);
+    without.functions.at(0).blocks.at(2).exits.at(0).resume = 3;
+    check_equal(nvr::load(nvr::encode(without)).minor_version, std::uint16_t{5},
+                "without request operations or arms the version stays");
 }
 
 } // namespace neura::testing
