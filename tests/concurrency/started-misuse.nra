@@ -5,12 +5,15 @@
 // `guarded`, `guarded-cancel`, `guarded-abandon`: a Guarded<T> built by create
 // holds a Pending and another task waits on, cancels or abandons it inside
 // `with` (132, belongs to the task that started it);
+// `locked`: a Std.Core.Pointer.locked pointer holds a Pending and another
+// task waits on it inside `with` (132, as `guarded`);
 // `abandon`: a wait after abandon() (134, a program failure).
 let console = import:Std.Io.Console;
 let program = import:Std.Program;
 let durations = import:Std.Time.Duration;
 let pending = import:Std.Concurrent.Pending;
 let guarded = import:Std.Concurrent.Guarded;
+let pointer = import:Std.Core.Pointer;
 let result = import:Std.Core.Result;
 let.promote _ = import:Std.Core.Unit;
 
@@ -32,6 +35,8 @@ let abandon_it = func(request: pending.Pending<result.Result<Unit>>) -> bool {
 };
 
 let wait_inside = func(guard: guarded.Guarded<pending.Pending<result.Result<Unit>>>) -> bool => guard.with<bool>(ok);
+let wait_locked = func(locked: pointer.LockedPointer<pending.Pending<result.Result<Unit>>>) -> bool =>
+    locked.with<bool>(ok);
 let cancel_inside = func(guard: guarded.Guarded<pending.Pending<result.Result<Unit>>>) -> bool =>
     guard.with<bool>(cancel_it);
 let abandon_inside = func(guard: guarded.Guarded<pending.Pending<result.Result<Unit>>>) -> bool =>
@@ -48,6 +53,12 @@ export let Main = module:program.Entry (
             last guard = guarded.create<pending.Pending<result.Result<Unit>>>(start);
             scope {
                 last task = spawn wait_inside(guard);
+                console.print_line(task.join().to_string());
+            }
+        } else if (args.length > 0 && args[0] == "locked") {
+            last locked = pointer.locked<pending.Pending<result.Result<Unit>>>(start);
+            scope {
+                last task = spawn wait_locked(locked);
                 console.print_line(task.join().to_string());
             }
         } else if (args.length > 0 && args[0] == "guarded-cancel") {
