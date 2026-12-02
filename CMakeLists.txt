@@ -1997,6 +1997,13 @@ if(BUILD_TESTING AND NEURA_SDK)
     add_test(NAME lifetime-wide-recursive-enum COMMAND neura check
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/lifetime/accepted-wide-recursive-enum.nra")
     set_tests_properties(lifetime-wide-recursive-enum PROPERTIES TIMEOUT 30)
+    # Whether value members support an enum is decided once per enum. On
+    # these 42 enums held by value in layers, following each path took
+    # minutes in `neura build`.
+    add_test(NAME value-members-layered-enums COMMAND neura build
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/programs/recursive-enum-layers.nra"
+        -o "${CMAKE_CURRENT_BINARY_DIR}/recursive-enum-layers.nvr")
+    set_tests_properties(value-members-layered-enums PROPERTIES TIMEOUT 60)
     add_test(NAME laws-qualification COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/laws/qualification.py" "$<TARGET_FILE:neura>")
     add_test(NAME laws-proof-core COMMAND "${Python3_EXECUTABLE}"

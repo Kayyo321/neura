@@ -241,8 +241,8 @@ NEURA_TEST(structure, containment_of_the_backend_programs) {
         if (cycles) found.insert(name);
     }
     check_equal(joined({found.begin(), found.end()}),
-                std::string("recursive-enum.nra | recursive-enums-deep.nra | recursive-enums-tasks.nra | "
-                            "recursive-enums.nra"),
+                std::string("recursive-enum-layers.nra | recursive-enum.nra | recursive-enums-deep.nra | "
+                            "recursive-enums-tasks.nra | recursive-enums.nra"),
                 "the programs that declare an enum that contains itself");
 }
 
