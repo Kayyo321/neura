@@ -366,10 +366,16 @@ struct Event {
     // - Cancel: the task waiting for request `sequence` was cancelled. The
     //   driver asks the provider to cancel; the provider still answers
     //   exactly once, with the completion or with error 15.
+    //
+    // A HostRequest with `started` set (NVR 1.14 request-start) leaves its
+    // task running: the driver begins an overlapping one and keeps
+    // advancing, as for a parked one, and answers one that does not overlap
+    // with complete(), which keeps the answer for the task to take.
     enum class Kind { Completed, Trapped, HostRequest, Poll, Waiting, Cancel };
 
     Kind kind = Kind::Completed;
     bool overlapping = false;
+    bool started = false;
     // Poll and Waiting: a timer is armed, and when the earliest one is due
     // on the monotonic clock, in nanoseconds.
     bool timer = false;
