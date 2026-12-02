@@ -118,6 +118,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Fixed
 
+- E0608 on a `#ThreadSafe` standard-library method, such as `Guarded.with`, points at the program's call of the method, with the library's tag as a second label, instead of at the tag in library code. [E0608](docs/diagnostics/E0608.md)
 - A parameter whose default is a variant without payload of a generic enum instance, such as `Optional<int>.None`, now builds. `neura check` accepted it, but `neura build` and `neura test` failed NeuraIR verification with `E0899`.
 - A program that uses `Sequence<T>` can call `Guarded.create<T>` for the same `T`. Sequence's own availability checks and element pulls captured lists and iterators with the type `func() -> T`, which made every initializer of that type untransferable (E0602). They now take a private argument, so their type differs.
 - Each `Pointer<T>` created from a live `Cell<T>` takes its own storage handle. Before, a pointer reused an earlier pointer's storage handle only if no collection had reclaimed it, so the handle numbers in later trap details and the point at which the handle limit was reached could depend on when the collector ran. [NVR 1.11](docs/runtime/NVR.md#managed-pointer-storage-111)
