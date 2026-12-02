@@ -701,6 +701,56 @@ NEURA_TEST(nir, started_request_rules_hold_for_nir_input) {
           "a request operation in program code is refused");
 }
 
+// The started-request rules trust a file's library path, which a .nir file
+// states itself. A .nir whose program file claims std/concurrent/pending.nra
+// can therefore hold a request.cancel in its own code and pass the verifier.
+// What refuses it is the check that a .nir's library files are the installed
+// ones (check_artifact_library, E0706/E0707), which this base does not have
+// yet. Until then this test pins today's behaviour: accepted and built. When
+// that check is on the base, set `artifact_library_check` to true: the test
+// then expects the load to refuse the file.
+NEURA_TEST(nir, a_nir_claiming_a_started_request_file_needs_the_artifact_check) {
+    constexpr bool artifact_library_check = false;
+    const auto concurrency = environment.source_dir / "tests" / "concurrency";
+    auto forged = lower_files({concurrency / "started-join-arm.nra"});
+    std::size_t main_body = forged.bodies.size();
+    for (std::size_t i = 0; i < forged.bodies.size(); ++i) {
+        const auto owner = forged.bodies[i].owner;
+        const auto file = source_file(forged, owner);
+        if (forged.symbols[owner].name == "main" && file != no_symbol && forged.symbols[file].library_path.empty())
+            main_body = i;
+    }
+    check(main_body < forged.bodies.size(), "the program's main has a body");
+    const auto file = source_file(forged, forged.bodies[main_body].owner);
+    forged.symbols[file].library_path = "std/concurrent/pending.nra";
+    IrNode cancel{};
+    cancel.op = IrOp::SchedulerCall;
+    cancel.text = "request.cancel";
+    cancel.type = IrType{TypeKind::Void, "void", no_symbol, {}};
+    IrNode handle{};
+    handle.op = IrOp::Integer;
+    handle.text = "2";
+    handle.type = IrType{TypeKind::Integer, "uint64", no_symbol, {}};
+    cancel.operands.push_back(handle);
+    IrNode discard{};
+    discard.op = IrOp::Discard;
+    discard.operands.push_back(cancel);
+    auto& instructions = forged.bodies[main_body].instructions;
+    const auto span = instructions.front().span;
+    discard.span = discard.operands.front().span = discard.operands.front().operands.front().span = span;
+    discard.type = IrType{TypeKind::Void, "void", no_symbol, {}};
+    instructions.insert(instructions.begin(), discard);
+    const auto bytes = write_nir(forged);
+    if constexpr (artifact_library_check) {
+        // Enable with the artifact check: the .nir route must refuse the claim.
+        fail("call the artifact library check on read_nir(bytes) here and expect E0706 or E0707");
+    } else {
+        const auto read = read_nir(bytes, "claims-pending.nir");
+        check(verify_started_requests(read).empty(), "today the verifier trusts the claimed library path");
+        check(!backend::build(read).image.functions.empty(), "and the file builds");
+    }
+}
+
 NEURA_TEST(nir, task_files_are_rejected_when_malformed_or_newer) {
     const auto program = without_attributes(lower_files({environment.fixtures() / "concurrency" / "discard.nra"}));
     const auto bytes = write_nir(program);
