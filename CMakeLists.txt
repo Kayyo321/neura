@@ -536,6 +536,7 @@ add_library(neura_compiler STATIC
     src/neura-ir/monitors.cpp
     src/neura-ir/kernel_signature.cpp
     src/neura-ir/verifier.cpp
+    src/neura-ir/visibility.cpp
     src/neura-ir/nir_format.cpp
     src/neura-ir/law_core.cpp
     src/neura-ir/law_program.cpp
