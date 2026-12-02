@@ -11,6 +11,6 @@ error[E0608]: method 'with<bool>' of #ThreadSafe class 'Guarded<Box>' is not tas
    |              ---------- #ThreadSafe promises task safety
    |
    = note: `neura check --task-safety` reports for every function whether it is task-safe, and why not
-   = help: remove #ThreadSafe, or remove the use of shared state
+   = help: remove the use of shared state from the function labelled above; every function value of the same type is checked together, so it may be one that is not passed at this call
 
 For more information about this error, try `neura explain E0608`.

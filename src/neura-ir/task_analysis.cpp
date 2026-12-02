@@ -1022,7 +1022,15 @@ void TaskAnalysis::check_tags() const {
         for (const auto& [callee, span] : hops) error.label(span, "calls '" + symbol(callee).name + "'");
         error.label(reason.span, reason.operation + " here");
         error.note("`neura check --task-safety` reports for every function whether it is task-safe, and why not");
-        error.help("remove #ThreadSafe, or remove the use of shared state");
+        // The tag is in the library when the error is at the call: the program can only change the function it
+        // labels. Function values are judged by their type (Concurrency 5.2), so that function need not be the one
+        // given at this call.
+        if (at_call) {
+            error.help("remove the use of shared state from the function labelled above; every function value of "
+                       "the same type is checked together, so it may be one that is not passed at this call");
+        } else {
+            error.help("remove #ThreadSafe, or remove the use of shared state");
+        }
         return error;
     };
     for (SymbolId id = 0; id < program_.symbols.size(); ++id) {
