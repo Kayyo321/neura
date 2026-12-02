@@ -388,6 +388,60 @@ NEURA_TEST(structure, escape_of_an_array_given_to_a_task) {
     check(refused, "specialization refuses an array that crosses to a task");
 }
 
+// The scoped value that lowers a range literal ends with the load of `$range_items`, the list its own body allocated.
+IrNode* range_value(IrProgram& program, std::vector<IrNode>& nodes) {
+    for (auto& node : nodes) {
+        if (node.op == IrOp::ScopedValue && !node.body.empty() && node.body.back().op == IrOp::Load &&
+            node.body.back().symbol < program.symbols.size() &&
+            program.symbols[node.body.back().symbol].name == "$range_items") {
+            return &node;
+        }
+        for (auto* region : {&node.operands, &node.body, &node.alternative}) {
+            if (auto* found = range_value(program, *region)) return found;
+        }
+    }
+    return nullptr;
+}
+
+// E0465 takes a range literal as fresh only by its structure, not by the name of its list: IR that was edited, or
+// that a .nir file carries, can name a list `$range_items` and also let it out of the scoped value. Specialization,
+// which every route to an image passes (`build` and `emit-ir`, from source and from .nir), enforces the rule.
+NEURA_TEST(structure, a_range_target_is_fresh_only_while_its_list_stays_in_the_range) {
+    {
+        auto program = lowered(environment, "range-pointer.nra");
+        specialize(program);
+    }
+    const auto code_of_stray_use = [&](auto&& edit) {
+        auto program = lowered(environment, "range-pointer.nra");
+        auto* range = range_value(program, body_of(program, "Ranges.take"));
+        check(range != nullptr, "the range literal is a scoped value that ends with its list");
+        edit(*range);
+        try {
+            specialize(program);
+        } catch (const Diagnostic& error) {
+            return std::string(error.code());
+        }
+        return std::string("accepted");
+    };
+    // The list is also read in the middle of the range's body.
+    check_equal(code_of_stray_use([](IrNode& range) {
+                    IrNode discard = range.body.back();
+                    discard.op = IrOp::Discard;
+                    discard.operands = {range.body.back()};
+                    range.body.insert(range.body.end() - 1, std::move(discard));
+                }),
+                std::string("E0465"), "a load of the list before the end of the range");
+    // The list is stored into itself, so a name for it outlives the range: the Index store of lowering takes
+    // a second form with the list as the value.
+    check_equal(code_of_stray_use([](IrNode& range) {
+                    IrNode store = range.body.back();
+                    store.op = IrOp::Store;
+                    store.operands = {range.body.back(), range.body.back()};
+                    range.body.insert(range.body.end() - 1, std::move(store));
+                }),
+                std::string("E0465"), "a store of the list");
+}
+
 NEURA_TEST(structure, escape_of_an_array_sent_on_a_channel) {
     // An array cannot be a message in a program that specializes (it is not
     // transferable), so the instance is built by hand: the send of the
