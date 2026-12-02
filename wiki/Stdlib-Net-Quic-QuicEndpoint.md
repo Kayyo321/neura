@@ -32,7 +32,7 @@ The following public declarations are taken from the module source; each links t
   Closes the endpoint and every connection it accepted, and releases the port.
 - **QuicEndpoint.QuicEndpoint** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/quic/quic-endpoint.nra#L70)
   Text such as "QuicEndpoint(0.0.0.0:443)".
-- **QuicEndpoint** · [`export let bind = func(address: SocketAddr, config: QuicConfig) -> Result<QuicEndpoint>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/quic/quic-endpoint.nra#L84)
+- **QuicEndpoint** · [`export let bind = func(address: SocketAddr, config: QuicConfig) -> Result<QuicEndpoint>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/quic/quic-endpoint.nra#L102)
   Listens for QUIC on `address` (port 0 asks for a free port) with a server configuration. Tagged `#NoDiscard`.
 <!-- END SOURCE API -->
 
