@@ -862,7 +862,7 @@ def test_host_memory_failure(args, image):
     # a size refusal. The preload fails the main thread's allocation of the
     # --config value below, which read_options copies inside main's try block.
     if not args.fault_preload:
-        print("--", "test_host_memory_failure skipped: needs --fault-preload (Linux)", flush=True)
+        print("--", "test_host_memory_failure skipped: needs --fault-preload (a sanitizer build or not Linux has none)", flush=True)
         return
     for fault, status, line in (
             ("bad_alloc", 71, "neura: fatal: out of host memory"),
