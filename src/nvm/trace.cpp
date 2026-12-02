@@ -244,8 +244,25 @@ Trace record(const nvr::Image& image, const Bindings& bindings, std::span<const 
     Recorder recorder(execution, bindings);
     recorder.set_image(image);
     Trace trace;
+    // As the live run: while background work is live, the run advances in
+    // slices and the work runs between them, which changes nothing recorded.
+    SteadyTaskClock steady;
+    PendingRequests servicing(clock ? *clock : steady);
+    for (const auto* service : bindings.services) {
+        if (service) servicing.add_background(service->background());
+    }
     for (;;) {
-        const auto event = execution.advance();
+        std::optional<Event> next;
+        if (servicing.background_live()) {
+            next = execution.advance_slice(service_steps);
+            if (!next) {
+                servicing.service();
+                continue;
+            }
+        } else {
+            next = execution.advance();
+        }
+        const auto event = std::move(*next);
         if (event.kind != Event::Kind::HostRequest) {
             trace.outcome = outcome_of(event);
             trace.trap = event.trap;

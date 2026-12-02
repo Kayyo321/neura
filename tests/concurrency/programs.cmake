@@ -46,7 +46,7 @@ endfunction()
 # (empty: standard error must be empty). Extra arguments are run options.
 set(fixtures fan-out values detached child-trap child-exit task-limit
     channel-order backpressure select-rotation cancellation tasks-helpers worker-group
-    collect-parked queued-limit deadlock deadline spawn-sites)
+    collect-parked queued-limit deadlock deadline spawn-sites select-timer-default)
 set(status_fan-out 0)
 set(status_values 0)
 set(status_detached 0)
@@ -55,7 +55,7 @@ set(stderr_child-trap "child-trap.nvr: trap: source arithmetic failure \\(trap r
 set(status_child-exit 7)
 set(status_task-limit 0)
 foreach(phase2 IN ITEMS channel-order backpressure select-rotation cancellation tasks-helpers worker-group
-        collect-parked queued-limit deadline spawn-sites)
+        collect-parked queued-limit deadline spawn-sites select-timer-default)
     set(status_${phase2} 0)
 endforeach()
 # A deadlock ends the run with status 134 (Abort), the diagnostic, the wait chain, and a task dump (10.5).
@@ -63,6 +63,8 @@ set(status_deadlock 134)
 set(stderr_deadlock "^[^\n]*deadlock.nvr: trap: deadlock: all tasks are parked\nwait chain: task 0 \\(parked: join of task 1\\) -> task 1 \\(parked: receive on channel 1 \\(0 of 0 queued, 0 senders waiting\\)\\)\ntask 0  root  parked: join of task 1\n")
 # Timers and deadlines read the monotonic clock; the output never contains a duration.
 set(options_deadline --allow-clock)
+# Virtual time makes the ticks before a select's timer arm fires exact.
+set(options_select-timer-default --allow-clock --virtual-time)
 
 file(GLOB found "${programs}/*.nra")
 list(LENGTH found found_count)
@@ -573,6 +575,99 @@ foreach(quantum IN ITEMS 1 1024)
     endif()
 endforeach()
 
+# A select that keeps taking `_` arms its timer arm, so the arm fires although
+# the task never parks (Concurrency.md section 6). The program spawns, so its
+# loop has polls. A recorded run replays to the same output.
+foreach(quantum IN ITEMS 1 1024)
+    must("busy-select-timer" build "${SOURCE_DIR}/tests/concurrency/busy-select-timer.nra" -o busy-select-timer.nvr)
+    neura(selecting run --allow-clock --task-quantum ${quantum} --record busy-select-${quantum}.trace
+          busy-select-timer.nvr)
+    if(NOT selecting_status STREQUAL "0" OR NOT selecting_stdout STREQUAL "timer arm fired: true\n" OR
+       NOT selecting_stderr STREQUAL "")
+        message(FATAL_ERROR "busy-select-timer, quantum ${quantum}: status ${selecting_status}\n${selecting_stdout}\n"
+                            "${selecting_stderr}")
+    endif()
+    neura(replayed run --deny-all --replay busy-select-${quantum}.trace busy-select-timer.nvr)
+    if(NOT replayed_status STREQUAL "0" OR NOT replayed_stdout STREQUAL selecting_stdout)
+        message(FATAL_ERROR "busy-select-timer, quantum ${quantum}: the replay differs (status ${replayed_status})\n"
+                            "${replayed_stdout}\n${replayed_stderr}")
+    endif()
+endforeach()
+
+# An armed timer is a root until it fires (Concurrency.md section 6), so
+# collection never removes a deadline. The same create-and-drop loop records
+# the same trace at a heap limit that makes the collector run often and at
+# one that leaves it nearly idle, in every tier; with long deadlines the
+# armed timers fill a small heap and trap with HeapLimit at the same step in
+# every tier.
+must("dropped-timers" build "${SOURCE_DIR}/tests/concurrency/dropped-timers.nra" -o dropped-timers.nvr)
+set(timer_tiers "--tier=0" "--tier=1" "--tier=2|--jit=off")
+# Windows has no JIT (`--jit=on` is refused there), so it runs the other three.
+if(NOT WIN32)
+    list(APPEND timer_tiers "--tier=2|--jit=on")
+endif()
+set(timer_reference "")
+foreach(tier IN LISTS timer_tiers)
+    string(REPLACE "|" ";" tier_options "${tier}")
+    foreach(limit IN ITEMS 1100 100000)
+        neura(dropped run --allow-clock --virtual-time ${tier_options} --max-heap-cells ${limit}
+              --record dropped-${limit}.trace dropped-timers.nvr -- 50 5)
+        if(NOT dropped_status STREQUAL "0" OR NOT dropped_stdout MATCHES "armed and dropped 50 timers\n$")
+            message(FATAL_ERROR "dropped-timers ${tier} ${limit}: status ${dropped_status}\n${dropped_stdout}\n"
+                                "${dropped_stderr}")
+        endif()
+        file(READ "${TEST_DIR}/dropped-${limit}.trace" dropped_trace)
+        if(timer_reference STREQUAL "")
+            set(timer_reference "${dropped_trace}")
+        elseif(NOT dropped_trace STREQUAL timer_reference)
+            message(FATAL_ERROR "dropped-timers ${tier} ${limit}: the trace depends on the heap limit or the tier")
+        endif()
+    endforeach()
+    neura(filled run --allow-clock --virtual-time ${tier_options} --max-heap-cells 3000 --stats dropped-timers.nvr
+          -- 2000 60000)
+    string(REGEX MATCH "trap: heap limit exceeded[^\n]*" filled_trap "${filled_stderr}")
+    string(REGEX MATCH "steps [0-9]+" filled_steps "${filled_stderr}")
+    if(NOT filled_status STREQUAL "137" OR filled_trap STREQUAL "")
+        message(FATAL_ERROR "dropped-timers ${tier}, long deadlines: expected HeapLimit (137), got ${filled_status}\n"
+                            "${filled_stderr}")
+    endif()
+    if(NOT DEFINED filled_reference)
+        set(filled_reference "${filled_steps} ${filled_trap}")
+    elseif(NOT "${filled_steps} ${filled_trap}" STREQUAL filled_reference)
+        message(FATAL_ERROR "dropped-timers ${tier}, long deadlines: ${filled_steps} ${filled_trap}, "
+                            "not ${filled_reference}")
+    endif()
+endforeach()
+
+# The deadline a task armed by taking `_` ends with the task, unless another
+# task waits on the timer: an orphaned 60 s timer leaves a deadlock at once,
+# without a clock reading, and a handed-over one is armed again by its new
+# waiter and fires. The same traces in every tier.
+must("armed-task" build "${SOURCE_DIR}/tests/concurrency/armed-task.nra" -o armed-task.nvr)
+unset(orphan_reference)
+unset(handed_reference)
+foreach(tier IN LISTS timer_tiers)
+    string(REPLACE "|" ";" tier_options "${tier}")
+    neura(orphan run --allow-clock --virtual-time ${tier_options} --record orphan.trace armed-task.nvr -- orphan)
+    file(READ "${TEST_DIR}/orphan.trace" orphan_trace)
+    if(NOT orphan_status STREQUAL "134" OR NOT orphan_stderr MATCHES "deadlock: all tasks are parked" OR
+       orphan_trace MATCHES "\nclock ")
+        message(FATAL_ERROR "armed-task orphan ${tier}: status ${orphan_status}\n${orphan_stderr}\n${orphan_trace}")
+    endif()
+    neura(handed run --allow-clock --virtual-time ${tier_options} --record handed.trace armed-task.nvr -- handed)
+    file(READ "${TEST_DIR}/handed.trace" handed_trace)
+    if(NOT handed_status STREQUAL "0" OR NOT handed_stdout STREQUAL "armed through _: true\nthe handed timer: Fired\n" OR
+       NOT handed_trace MATCHES "\nclock [0-9]+ 60000000000\n")
+        message(FATAL_ERROR "armed-task handed ${tier}: status ${handed_status}\n${handed_stdout}\n${handed_trace}")
+    endif()
+    if(NOT DEFINED orphan_reference)
+        set(orphan_reference "${orphan_trace}")
+        set(handed_reference "${handed_trace}")
+    elseif(NOT orphan_trace STREQUAL orphan_reference OR NOT handed_trace STREQUAL handed_reference)
+        message(FATAL_ERROR "armed-task ${tier}: a trace differs between tiers")
+    endif()
+endforeach()
+
 # A program that never spawns sees a scope deadline in a busy select: its
 # loop polls because the program uses tasks, and a poll ends the turn while
 # the deadline is armed. Without polls the step limit would end the run.
@@ -583,6 +678,32 @@ foreach(quantum IN ITEMS 1 1024)
        NOT select_stderr STREQUAL "")
         message(FATAL_ERROR "busy-select, quantum ${quantum}: status ${select_status}\n${select_stdout}\n${select_stderr}")
     endif()
+endforeach()
+
+# The spawn-less twin of busy-select-timer: the program uses a select and a
+# timer, so its loop has polls even without a spawn, and the arm fires. As for
+# the spawned twin, a recorded run replays with --deny-all to the same output;
+# here in every tier of timer_tiers as well.
+must("busy-select-timer-spawnless" build "${SOURCE_DIR}/tests/concurrency/busy-select-timer-spawnless.nra"
+     -o busy-select-timer-spawnless.nvr)
+foreach(tier IN LISTS timer_tiers)
+    string(REPLACE "|" ";" tier_options "${tier}")
+    foreach(quantum IN ITEMS 1 1024)
+        neura(spawnless run --allow-clock ${tier_options} --task-quantum ${quantum}
+              --record spawnless-${quantum}.trace busy-select-timer-spawnless.nvr)
+        if(NOT spawnless_status STREQUAL "0" OR NOT spawnless_stdout STREQUAL "timer arm fired: true\n" OR
+           NOT spawnless_stderr STREQUAL "")
+            message(FATAL_ERROR "busy-select-timer-spawnless ${tier}, quantum ${quantum}: status ${spawnless_status}\n"
+                                "${spawnless_stdout}\n${spawnless_stderr}")
+        endif()
+        neura(spawnless_replay run --deny-all ${tier_options} --replay spawnless-${quantum}.trace
+                     busy-select-timer-spawnless.nvr)
+        if(NOT spawnless_replay_status STREQUAL "0" OR NOT spawnless_replay_stdout STREQUAL spawnless_stdout)
+            message(FATAL_ERROR "busy-select-timer-spawnless ${tier}, quantum ${quantum}: the replay differs "
+                                "(status ${spawnless_replay_status})\n${spawnless_replay_stdout}\n"
+                                "${spawnless_replay_stderr}")
+        endif()
+    endforeach()
 endforeach()
 
 message(STATUS "concurrency programs: ${fixture_count} fixtures, ${compared} quantum comparisons")

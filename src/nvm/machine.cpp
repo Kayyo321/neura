@@ -565,9 +565,21 @@ public:
     }
 #endif
 
+    // advance() that also stops at a block boundary once `budget` steps have
+    // run, with nothing returned: the browser runtime's slices and, while a
+    // provider has live background work, the native driver's
+    // (docs/runtime/NVM.md, "Background work"). The stop is the region
+    // allowance that fleet rounds and shadow sync points use too, so it
+    // changes no VM state: not the steps, the polls, the ticks, or a pending
+    // scheduling decision. A run with a shadow (NEURA_TIER_CHECK=2) keeps the
+    // shadow's sync points and never stops early.
+    std::optional<Event> advance_slice(std::uint64_t budget)
 #ifdef NEURA_WASM_RUNTIME
-    std::optional<Event> advance_slice(std::uint64_t budget) try {
+    try
+#endif
+    {
         if (budget == 0) throw std::invalid_argument("a slice needs a positive step budget");
+        if (shadow_) return shadowed_advance();
         if (finished_) return *finished_;
         if (pending_) throw std::logic_error("advance_slice() called while a host request is pending");
         serve_dump_request();
@@ -589,7 +601,9 @@ public:
         }
         time_as(TierTimes::Category::Host);
         return std::nullopt;
-    } catch (const std::bad_alloc&) {
+    }
+#ifdef NEURA_WASM_RUNTIME
+    catch (const std::bad_alloc&) {
         try {
             fault(TrapKind::HeapLimit, "the wasm memory allocator could not grow");
         } catch (const Fault& failure) {
@@ -1030,6 +1044,14 @@ private:
         // Selects this task has committed. A scan starts at this count
         // modulo the number of arms, so no ready arm starves another.
         std::uint64_t selects = 0;
+        // Timers this task's selects armed by taking `_`; released when the
+        // task finishes, unless another task waits on one. Entries of timers
+        // that fired are pruned when the list doubles, so it stays within
+        // twice the armed timers, which the heap limit bounds.
+        // Each entry is the timer's handle and its number, which no later
+        // timer shares, so a reused handle never names another timer.
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> armed_timers;
+        std::size_t armed_timers_pruned = 0;
         // A received value or a selected join's result, until Take.
         bool stashed = false;
         std::uint64_t stash = 0;
@@ -1736,6 +1758,13 @@ private:
                     else if (arm.kind != nvr::SelectArm::Join) mark(arm.handle);
                 }
                 if (task.stashed) mark_typed(task.stash, task.stash_type);
+            }
+            // An armed timer is reachable through the deadline set until it
+            // fires: collection then never removes a deadline, so it cannot
+            // change the schedule, and the timer's cells count against the
+            // heap limit while it is armed.
+            for (const auto& [deadline, entry] : scheduler_->deadlines) {
+                if (!entry.scope) mark(entry.id);
             }
         }
         for (const auto handle : temporary_roots) {
@@ -2927,7 +2956,7 @@ private:
 
     // Finishes every item `list` names, in order, into a new array.
     std::uint64_t finish_parallel_items(std::uint64_t list, std::uint32_t list_type, std::uint32_t array_type,
-                                        std::optional<std::uint64_t> region_token) {
+                                        const std::uint64_t* region_token) {
         const auto source = typed_entry(list, list_type);
         std::vector<std::uint64_t> ids(heap_.length(source));
         heap_.copy_out(source, ids.data(), ElementWidth::W8);
@@ -3274,7 +3303,11 @@ private:
             break;
         case Op::ParallelFinish: {
             const auto slot_type = image_.functions[frame.function].frame_types[exit.result_slot];
-            const auto token = arguments.size() == 2 ? std::optional{arguments[1]} : std::nullopt;
+            // The region token, or null. A pointer, not a std::optional:
+            // GCC 14 warns -Wmaybe-uninitialized on the optional's storage
+            // here once machine.cpp's inlining changes.
+            const std::uint64_t token_value = arguments.size() == 2 ? arguments[1] : 0;
+            const std::uint64_t* token = arguments.size() == 2 ? &token_value : nullptr;
             const auto value = finish_parallel_items(arguments[0], exit.arguments[0].type, slot_type, token);
             write_result(frames_.back(), exit.result_slot, value);
             break;
@@ -3334,8 +3367,27 @@ private:
             }
             if (!committed && (exit.target & 1U) != 0) {
                 // Nothing was ready and the select has a default arm, whose
-                // index follows the listed ones.
+                // index follows the listed ones. Its timer arms are armed as
+                // parking would arm them, once each (arm_timer does nothing
+                // for an armed or fired timer): the deadline is then
+                // outstanding, a later poll can read the clock, and the arm
+                // becomes ready in a select that keeps taking `_`.
                 committed = {count, Outcome::Done};
+                for (const auto& arm : arms) {
+                    if (arm.kind != nvr::SelectArm::Timer) continue;
+                    auto& target = timer(arm.handle);
+                    if (target.armed || target.fired) continue;
+                    arm_timer(arm.handle, target);
+                    if (task.armed_timers.size() >= std::max<std::size_t>(16, 2 * task.armed_timers_pruned)) {
+                        std::erase_if(task.armed_timers, [&](const auto& entry) {
+                            const auto found = scheduler_->timers.find(entry.first);
+                            return found == scheduler_->timers.end() || found->second.number != entry.second ||
+                                   !found->second.armed;
+                        });
+                        task.armed_timers_pruned = task.armed_timers.size();
+                    }
+                    task.armed_timers.emplace_back(arm.handle, target.number);
+                }
             }
             if (!committed && cancelled(task.context)) {
                 for (std::size_t offset = 0; offset < count && !committed; ++offset) {
@@ -3383,6 +3435,19 @@ private:
         child.frames = FrameStack{};
         std::vector<TaskScope>().swap(child.scopes);
         child.stashed = false;
+        // The deadlines this task armed by taking `_` end with it: a timer no
+        // task waits on is disarmed, and parking on it later arms it again.
+        for (const auto& [handle, number] : child.armed_timers) {
+            const auto found = scheduler_->timers.find(handle);
+            if (found == scheduler_->timers.end() || found->second.number != number) continue;
+            auto& armed = found->second;
+            if (armed.armed && !armed.fired && armed.waiters.empty()) {
+                disarm(armed.deadline, false, handle);
+                armed.armed = false;
+            }
+        }
+        decltype(child.armed_timers)().swap(child.armed_timers);
+        child.armed_timers_pruned = 0;
         --scheduler_->live;
         const auto result_type = child.result_type;
         const auto parent_id = child.parent;
@@ -3455,6 +3520,8 @@ private:
             remove_live_cells(channel_record_cells + found->second.buffer.size());
             scheduler_->channels.erase(found);
         } else if (const auto timed = scheduler_->timers.find(handle); timed != scheduler_->timers.end()) {
+            // An armed timer is a root (collect), so only an unarmed one is
+            // swept; the disarm is kept for safety.
             if (timed->second.armed) disarm(timed->second.deadline, false, handle);
             remove_live_cells(timer_record_cells);
             scheduler_->timers.erase(timed);
@@ -5452,9 +5519,7 @@ Execution::ReferenceRounds Execution::advance_reference_rounds(std::vector<std::
 }
 
 Event Execution::advance() { return state_->advance(); }
-#ifdef NEURA_WASM_RUNTIME
 std::optional<Event> Execution::advance_slice(std::uint64_t budget) { return state_->advance_slice(budget); }
-#endif
 std::string Execution::dump_tasks(TaskDumpFormat format) const { return state_->dump_tasks(format); }
 DebugPosition Execution::debug_position() const { return state_->debug_position(); }
 DebugSnapshot Execution::debug_snapshot() const { return state_->debug_snapshot(); }
@@ -5549,11 +5614,34 @@ RunResult run(const nvr::Image& image, const Bindings& bindings, std::span<const
     std::uint64_t requests = 0;
     if (!image.transferable_layouts) {
         // An image without tasks answers every request before it continues.
+        // One that imports a service with background work advances in
+        // slices while that work is live and runs it between them
+        // (docs/runtime/NVM.md, "Background work"). Its Tier 3 code keeps
+        // full frames, the variant whose stops at a finite allowance the
+        // shadow oracle already exercises; every other image runs as before.
         Execution execution(image, arguments, limits);
-        execution.state_->allow_sparse_frames();
+        const bool background = imports_background_work(bindings);
+        if (!background) execution.state_->allow_sparse_frames();
         detail::ServiceCallbacks callbacks(execution, bindings, requests);
+        SteadyTaskClock steady;
+        PendingRequests servicing(clock ? *clock : steady);
+        if (background) {
+            for (const auto* service : bindings.services) {
+                if (service) servicing.add_background(service->background());
+            }
+        }
         for (;;) {
-            const auto event = execution.advance();
+            std::optional<Event> next;
+            if (background && servicing.background_live()) {
+                next = execution.advance_slice(service_steps);
+                if (!next) {
+                    servicing.service();
+                    continue;
+                }
+            } else {
+                next = execution.advance();
+            }
+            const auto event = std::move(*next);
             if (event.kind == Event::Kind::HostRequest) {
                 execution.complete(callbacks.serve(event.request));
             } else {

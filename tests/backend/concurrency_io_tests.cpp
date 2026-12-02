@@ -14,17 +14,23 @@
 // start.
 
 #include "fixtures.hpp"
+#include "jit/tier3_native.hpp"
 #include "nvm/driver.hpp"
 #include "nvm/providers.hpp"
 #include "nvm/tier1.hpp"
+#include "nvm/tier3.hpp"
 #include "nvm/trace.hpp"
 #include "nvm/trace_file.hpp"
+#include "nvr/names.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 
@@ -77,6 +83,8 @@ struct State {
     std::size_t read_begins = 0;
     std::size_t exit_begins = 0;
     bool reads_cancellable = true;
+    // Background work shared by the fakes (HostService::background), or none.
+    nvm::BackgroundWork* background = nullptr;
 };
 
 class FakeConnect final : public nvm::HostService {
@@ -152,6 +160,7 @@ public:
         : state_(state), signature_(make_signature("neura.net.close", 1, {HostType(TypeKind::Signed, 64)},
                                               HostType(TypeKind::Void))) {}
     const nvm::HostSignature& signature() const override { return signature_; }
+    nvm::BackgroundWork* background() const override { return state_.background; }
     HostCompletion invoke(const HostRequest& request) override {
         const auto socket = static_cast<std::int64_t>(request.arguments.at(0).bits);
         state_.released.insert(socket);
@@ -1123,5 +1132,497 @@ NEURA_TEST(concurrency, ipv6_wildcard_sockets_also_serve_ipv4) {
     check_equal(host.services.open_sockets(), std::size_t{0}, "every socket is closed when the run ends");
 }
 #endif
+
+
+// Background work between slices of a run (docs/runtime/NVM.md, "Background
+// work"). The fake work counts its runs and notes those that happen while
+// the console holds exactly `watch`: at that point no driver check can run
+// it, so such a run proves it was serviced while the program computed.
+namespace {
+
+struct Servicing final : nvm::BackgroundWork {
+    explicit Servicing(const CapturingConsole& console) : console(console) {}
+    bool live() const override {
+        ++live_calls;
+        return is_live;
+    }
+    std::vector<nvm::PosixWait::Interest> interests() override { return {}; }
+    std::int64_t wake_at(std::int64_t now) override { return due ? now : PendingOperation::no_deadline; }
+    void run() override {
+        ++runs;
+        if (!watch.empty() && console.output() == watch) ++watched;
+    }
+
+    const CapturingConsole& console;
+    bool is_live = true;
+    // Due on every call, so service() runs it after every slice.
+    bool due = true;
+    std::uint64_t runs = 0;
+    std::uint64_t watched = 0;
+    mutable std::uint64_t live_calls = 0;
+    std::string watch;
+};
+
+// A registered service no test image imports, with background work.
+class RegisteredOnly final : public nvm::HostService {
+public:
+    explicit RegisteredOnly(nvm::BackgroundWork* work)
+        : work_(work), signature_(make_signature("test.registered_only", 1, {}, HostType(TypeKind::Void))) {}
+    const nvm::HostSignature& signature() const override { return signature_; }
+    HostCompletion invoke(const HostRequest&) override { return HostCompletion::ok(); }
+    nvm::BackgroundWork* background() const override { return work_; }
+
+private:
+    nvm::BackgroundWork* work_;
+    nvm::HostSignature signature_;
+};
+
+// The console of a program without tasks, with the background work of its provider.
+class BackgroundConsole final : public nvm::HostService {
+public:
+    BackgroundConsole(CapturingConsole& console, nvm::BackgroundWork* work) : console_(console), work_(work) {}
+    const nvm::HostSignature& signature() const override { return console_.signature(); }
+    HostCompletion invoke(const HostRequest& request) override { return console_.invoke(request); }
+    nvm::BackgroundWork* background() const override { return work_; }
+
+private:
+    CapturingConsole& console_;
+    nvm::BackgroundWork* work_;
+};
+
+const nvr::Image& compute_image(const Environment& environment) {
+    static const nvr::Image image =
+        build_program({environment.source_dir / "tests" / "backend" / "concurrency-io" / "compute.nra"});
+    return image;
+}
+
+// What a driven run of a task image did that the trace and the program see:
+// every request with its task and tick, every delivery and clock reading
+// with its tick, the schedule, the output, the steps, and the outcome.
+struct Driven {
+    std::string log;
+    std::string output;
+    std::vector<std::uint64_t> schedule;
+    std::uint64_t steps = 0;
+    bool completed = false;
+    std::uint64_t background_runs = 0;
+    std::uint64_t watched = 0;
+    nvm::TierStatistics statistics;
+};
+
+struct DriveSetting {
+    std::uint8_t tier = 2;
+    jit::Mode jit = jit::Mode::Off;
+    // Zero: no live background work, so the driver calls advance() only.
+    std::uint64_t slice = 0;
+    // Regions only: no function programs and no tier 3, so a region of the
+    // hot loop is tier 2 region code, which --jit=on compiles. By default a
+    // platform with tier 3 machine code (Linux x86-64) forms function
+    // programs, and a task image runs those on the program interpreter.
+    bool regions_only = false;
+};
+
+std::optional<Driven> drive_scenario(const Environment& environment, const std::string& scenario,
+                                     const DriveSetting& setting, const std::string& watch = {}) {
+    const auto& image = scenarios(environment);
+    World world;
+    Servicing work(world.console);
+    work.watch = watch;
+    if (setting.slice != 0) world.state.background = &work;
+    const auto bindings = world.bind(image);
+    const auto modes = nvm::host_modes_for(image, bindings);
+    nvm::TierOptions options;
+    if (setting.regions_only) {
+        options.programs = nvm::TierOptions::Programs::Off;
+        options.tier3 = nvm::TierOptions::Tier3::Off;
+    }
+    nvm::TierCache cache(image, options);
+    Driven driven;
+    nvm::RunLimits limits;
+    limits.host_modes = &modes;
+    limits.schedule = &driven.schedule;
+    limits.tier = setting.tier;
+    limits.jit = setting.jit;
+    limits.tier_cache = &cache;
+    std::optional<nvm::Execution> execution;
+    try {
+        execution.emplace(image, std::vector<std::string>{scenario}, limits);
+    } catch (const std::invalid_argument&) {
+        return std::nullopt; // --jit=on where this platform has no code generator
+    }
+    nvm::DriveHooks hooks;
+    hooks.serve = [&](const nvm::Event& event) {
+        driven.log += "serve " + std::to_string(event.request.import) + " task " + std::to_string(event.task) +
+                      " tick " + std::to_string(event.tick) + "\n";
+        return bindings.services.at(event.request.import)->invoke(event.request);
+    };
+    hooks.issued = [&](const nvm::Event& event, bool cancellable) {
+        driven.log += "issue " + std::to_string(event.request.sequence) + " task " + std::to_string(event.task) +
+                      " tick " + std::to_string(event.tick) + (cancellable ? " cancellable" : "") + "\n";
+    };
+    hooks.delivered = [&](std::uint64_t tick, std::uint64_t sequence, bool cancelled, const HostCompletion&) {
+        driven.log += "deliver " + std::to_string(sequence) + " tick " + std::to_string(tick) +
+                      (cancelled ? " cancelled" : "") + "\n";
+    };
+    hooks.clock_read = [&](std::uint64_t tick, std::int64_t now) {
+        driven.log += "clock " + std::to_string(now) + " tick " + std::to_string(tick) + "\n";
+    };
+    if (setting.slice != 0) hooks.slice_steps = setting.slice;
+    const auto last = nvm::drive(*execution, bindings, world.clock, hooks);
+    driven.completed = last.kind == nvm::Event::Kind::Completed;
+    driven.steps = execution->steps();
+    driven.output = world.console.output();
+    driven.background_runs = work.runs;
+    driven.watched = work.watched;
+    // An execution hands its region counts to the cache when it ends.
+    execution.reset();
+    driven.statistics = cache.statistics();
+    return driven;
+}
+
+// A program without tasks, advanced by hand in slices of `slice` steps
+// (zero: advance() only), as the task-less run() and record() do.
+struct Sliced {
+    std::string output;
+    std::uint64_t steps = 0;
+    bool completed = false;
+    std::uint64_t yields = 0;
+    nvm::TierStatistics statistics;
+};
+
+std::optional<Sliced> slice_compute(const Environment& environment, std::uint8_t tier, jit::Mode mode,
+                                    std::uint64_t slice) {
+    const auto& image = compute_image(environment);
+    CapturingConsole console;
+    nvm::HostRegistry registry;
+    registry.add(console);
+    const auto bindings = nvm::bind(image, registry);
+    nvm::TierCache cache(image);
+    nvm::RunLimits limits;
+    limits.tier = tier;
+    limits.jit = mode;
+    limits.tier_cache = &cache;
+    std::optional<nvm::Execution> execution;
+    try {
+        execution.emplace(image, std::vector<std::string>{}, limits);
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    }
+    Sliced sliced;
+    for (;;) {
+        auto next = slice == 0 ? std::optional(execution->advance()) : execution->advance_slice(slice);
+        if (!next) {
+            ++sliced.yields;
+            continue;
+        }
+        if (next->kind == nvm::Event::Kind::HostRequest) {
+            execution->complete(bindings.services.at(next->request.import)->invoke(next->request));
+            continue;
+        }
+        sliced.completed = next->kind == nvm::Event::Kind::Completed;
+        break;
+    }
+    sliced.output = console.output();
+    sliced.steps = execution->steps();
+    execution.reset();
+    sliced.statistics = cache.statistics();
+    return sliced;
+}
+
+// Whether a plain run makes Tier 3 machine code here, and whether such a run
+// keeps sparse frames: the same conditions as tier3_native_tests.cpp and
+// State::allow_sparse_frames, whose verify, region-check, shadow and
+// frame-hook settings force full frames.
+bool machine_code_runs() { return nvm::tier_ceiling() >= 2 && jit::native::supported(); }
+bool sparse_frames_expected() {
+    bool full_frames = false;
+#ifdef NEURA_TEST_FRAME_HOOKS
+    full_frames = std::getenv("NEURA_TIER3_TEST_FULL_FRAMES") != nullptr;
+#endif
+    return machine_code_runs() && nvm::tier3::passes_enabled() && !nvm::tier3::verify_enabled() &&
+           !nvm::tier_check_enabled() && !nvm::tier_shadow_enabled() && !full_frames;
+}
+// Whether the default thresholds apply, so a hot loop is turned native.
+bool thresholds_kept() { return !nvm::tier_eager() && nvm::tier3_after() == 0; }
+
+std::string setting_label(std::uint8_t tier, jit::Mode mode, std::uint64_t slice) {
+    return "tier " + std::to_string(tier) + (mode == jit::Mode::On ? " jit on" : " jit off") + ", slice " +
+           std::to_string(slice);
+}
+
+} // namespace
+
+// T1: the same program records the same ticks whether or not live background
+// work is serviced, and the work runs while a task computes with nothing
+// outstanding. Before the driver serviced background work between slices,
+// nothing ran it there (RETURN-03, Q6).
+NEURA_TEST(concurrency, live_background_work_is_serviced_while_a_task_computes_without_changing_the_trace) {
+    const auto& image = scenarios(environment);
+    struct Serviced {
+        Recorded recorded;
+        std::uint64_t runs = 0;
+        std::uint64_t watched = 0;
+    };
+    const auto record = [&](bool live) {
+        World world;
+        Servicing work(world.console);
+        work.is_live = live;
+        work.watch = "compute start\n";
+        world.state.background = &work;
+        Serviced serviced;
+        nvm::RunLimits limits;
+        limits.schedule = &serviced.recorded.schedule;
+        const auto bindings = world.bind(image);
+        serviced.recorded.trace =
+            nvm::record(image, bindings, std::vector<std::string>{"compute"}, limits, &world.clock);
+        serviced.recorded.text = nvm::write_trace(serviced.recorded.trace);
+        serviced.recorded.output = world.console.output();
+        serviced.runs = work.runs;
+        serviced.watched = work.watched;
+        return serviced;
+    };
+    const auto quiet_run = record(false);
+    const auto live_run = record(true);
+    const auto& quiet = quiet_run.recorded;
+    const auto& live = live_run.recorded;
+    check_equal(quiet.output, std::string("compute start\nbusy done 1799970000\nafter 0 -> 0\nidle 1\n"),
+                "the scenario's output");
+    check_equal(live.text, quiet.text, "live background work changes no byte of the trace");
+    check(live.schedule == quiet.schedule, "the same scheduling decisions");
+    check_equal(live.trace.steps, quiet.trace.steps, "the same steps");
+    check_equal(live.output, quiet.output, "the same output");
+    check_equal(quiet_run.runs, std::uint64_t{0}, "work that is not live never runs");
+    check(live_run.watched > 0, "the live work ran while the root task computed with nothing outstanding");
+    // The request after the computation is at the tick it has without any
+    // background work: the busy task's quantum ends stayed no decisions.
+    const auto request = quiet.text.find("\nrequest neura.net.connect 2 [\"fake\", 0, 0] task 0 tick ");
+    check(request != std::string::npos, "the root's request after the computation is recorded");
+    const auto replayed = replay_scenario(environment, live.trace, "compute");
+    check(replayed.replay.matches, "the trace of the serviced run replays: " + replayed.replay.difference);
+}
+
+// T2: a slice ends at a block boundary and changes nothing the run does, at
+// every tier, with and without native code, in a task image and in an image
+// without tasks. Tier 3 runs only in the image without tasks, and only where
+// it is enabled (Linux x86-64); the driver keeps its frames full there.
+NEURA_TEST(concurrency, slices_of_any_size_change_nothing_a_run_does) {
+    struct Mode {
+        std::uint8_t tier;
+        jit::Mode jit;
+        // Regions only (DriveSetting): the task-image region code --jit=on
+        // compiles, on every platform.
+        bool regions_only = false;
+    };
+    const std::vector<Mode> modes{{0, jit::Mode::Off},
+                                  {1, jit::Mode::Off},
+                                  {2, jit::Mode::Off},
+                                  {2, jit::Mode::On},
+                                  {2, jit::Mode::On, true}};
+    for (const auto* scenario : {"compute", "mixed", "order"}) {
+        const auto reference = drive_scenario(environment, scenario, {0, jit::Mode::Off, 0});
+        check(reference.has_value() && reference->completed, std::string(scenario) + ": the reference completes");
+        for (const auto& mode : modes) {
+            // The budget exits of the same setting without slices.
+            const auto unsliced = drive_scenario(environment, scenario, {mode.tier, mode.jit, 0, mode.regions_only});
+            const std::uint64_t reference_budget = unsliced ? unsliced->statistics.region_counts.budget : 0;
+            for (const std::uint64_t slice : {0ULL, 1ULL, 7ULL, 64ULL, 1'000ULL, 65'536ULL}) {
+                const auto label = std::string(scenario) + ", " + setting_label(mode.tier, mode.jit, slice) +
+                                   (mode.regions_only ? ", regions only" : "");
+                const auto run = drive_scenario(environment, scenario, {mode.tier, mode.jit, slice, mode.regions_only});
+                if (!run) {
+                    std::cout << label << ": skipped, no code generator here\n";
+                    continue;
+                }
+                check_equal(run->log, reference->log, label + ": requests, deliveries and clock readings");
+                check(run->schedule == reference->schedule, label + ": the schedule");
+                check_equal(run->output, reference->output, label + ": the output");
+                check_equal(run->steps, reference->steps, label + ": the steps");
+                check(run->completed, label + ": completes");
+                if (slice != 0) check(run->background_runs > 0, label + ": the work ran between slices");
+                // Region code in a task image stops at the slice's allowance:
+                // at slices 1 and 7 the hot loop's region entries end in
+                // budget exits far more often than without slices (on macOS
+                // arm64, regions only: 176,991 and 25,401 native entries
+                // against 174). With regions only the code is the tier 2
+                // JIT's on every platform. In the default setting a platform
+                // with tier 3 machine code forms function programs, which a
+                // task image runs on the program interpreter, without native
+                // code; there only the budget exits are required.
+                if (std::string(scenario) == "compute" && mode.jit == jit::Mode::On && thresholds_kept()) {
+                    const auto& counts = run->statistics.region_counts;
+                    const auto counted = " (compiled " + std::to_string(run->statistics.jit_compiled) +
+                                         ", native entries " + std::to_string(counts.native) + ", budget exits " +
+                                         std::to_string(counts.budget) + ", unsliced budget exits " +
+                                         std::to_string(reference_budget) + ")";
+                    if (mode.regions_only) {
+                        check(run->statistics.jit_compiled > 0,
+                              label + ": regions were compiled to native code" + counted);
+                        check(counts.native > 0, label + ": native region code was entered" + counted);
+                    } else {
+                        std::cout << label << ":" << counted << "\n";
+                    }
+                    check(counts.budget > 0, label + ": region code stopped at budgets" + counted);
+                    if (slice == 1 || slice == 7) {
+                        check(counts.budget > 10 * std::max<std::uint64_t>(reference_budget, 1),
+                              label + ": region code stopped at the slice's allowance" + counted);
+                    }
+                }
+            }
+        }
+    }
+    const auto reference = slice_compute(environment, 0, jit::Mode::Off, 0);
+    check(reference.has_value() && reference->completed, "compute: the reference completes");
+    for (const auto& mode : modes) {
+        // The image without tasks takes the platform's own tiers.
+        if (mode.regions_only) continue;
+        for (const std::uint64_t slice : {0ULL, 1ULL, 7ULL, 64ULL, 65'536ULL}) {
+            const auto label = "compute without tasks, " + setting_label(mode.tier, mode.jit, slice);
+            const auto run = slice_compute(environment, mode.tier, mode.jit, slice);
+            if (!run) {
+                std::cout << label << ": skipped, no code generator here\n";
+                continue;
+            }
+            check_equal(run->output, reference->output, label + ": the output");
+            check_equal(run->steps, reference->steps, label + ": the steps");
+            check(run->completed, label + ": completes");
+            if (slice != 0 && slice < reference->steps) check(run->yields > 0, label + ": the run yielded");
+        }
+    }
+    // Tier 3 with full frames and a finite allowance, where it runs. A slice
+    // shorter than a native program's checkpoint segment ends before the
+    // program can run one (the Budget check compares the segment with the
+    // room left), so at slices 1 and 7 machine code may be entered and leave
+    // at once, or never be made; only the identity is required there. From
+    // 1,000 steps on, the programs run as machine code and stop at the slice's
+    // allowance. Every slice prints its counts, and the failures are reported
+    // together.
+    if (machine_code_runs()) {
+        std::vector<std::string> failures;
+        for (const std::uint64_t slice : {1ULL, 7ULL, 64ULL, 1'000ULL, 4'096ULL, 65'536ULL}) {
+            const auto label = "tier 3 in slices of " + std::to_string(slice) + " steps";
+            const auto run = slice_compute(environment, 2, jit::Mode::Auto, slice);
+            if (!run) {
+                failures.push_back(label + ": the run could not start");
+                continue;
+            }
+            const auto& native = run->statistics.native;
+            const auto counted = " (native programs " + std::to_string(run->statistics.native_programs) +
+                                 ", entered " + std::to_string(native.entered) + ", refused " +
+                                 std::to_string(native.refused) + ", native steps " + std::to_string(native.steps) +
+                                 ", budget exits " + std::to_string(native.budget) + ", yields " +
+                                 std::to_string(run->yields) + ")";
+            std::cout << label << ":" << counted << "\n";
+            if (run->output != reference->output || run->steps != reference->steps || !run->completed) {
+                failures.push_back(label + ": the output or the steps differ from tier 0" + counted);
+            }
+            if (!thresholds_kept() || !nvm::tier3::passes_enabled() || slice < 1'000) continue;
+            if (run->statistics.native_programs == 0) failures.push_back(label + ": no program was made native" + counted);
+            if (native.steps == 0) failures.push_back(label + ": machine code ran no steps" + counted);
+            if (slice < reference->steps && native.budget == 0) {
+                failures.push_back(label + ": machine code never stopped at the slice's allowance" + counted);
+            }
+        }
+        std::string report;
+        for (const auto& failure : failures) report += "\n  " + failure;
+        check(failures.empty(), "tier 3 slices:" + report);
+    } else {
+        std::cout << "tier 3 slices: skipped, no machine code for function programs here\n";
+    }
+}
+
+// Condition 2 of RULINGS-12: only an image that imports a service whose
+// provider has background work is sliced and keeps Tier 3's full frames.
+// Every other image runs as before: advance() only, with sparse frames where
+// Tier 3 makes them.
+NEURA_TEST(concurrency, only_an_image_importing_background_work_is_sliced_or_kept_to_full_frames) {
+    const auto& image = compute_image(environment);
+    CapturingConsole plain_console;
+    nvm::HostRegistry plain;
+    plain.add(plain_console);
+    check(!nvm::imports_background_work(nvm::bind(image, plain)), "a plain console has no background work");
+    {
+        World world;
+        check(!nvm::imports_background_work(world.bind(scenarios(environment))),
+              "the scenarios' fakes have no background work by default");
+    }
+    CapturingConsole console;
+    Servicing work(console);
+    work.watch = "round 0 ";
+    BackgroundConsole with_work(console, &work);
+    nvm::HostRegistry background;
+    background.add(with_work);
+    const auto bindings = nvm::bind(image, background);
+    check(nvm::imports_background_work(bindings), "an imported service with background work is found");
+
+    // The standard providers: a program that uses only the console imports
+    // no QUIC service, whichever build this is.
+    nvm::StringSink standard_output;
+    nvm::StringSink standard_error;
+    nvm::StringSource standard_input("");
+    nvm::ConsoleWriteLine standard_console(standard_output);
+    nvm::StandardServices standard(standard_output, standard_error, standard_input, {});
+    nvm::HostRegistry standard_registry;
+    standard_registry.add(standard_console);
+    standard.register_all(standard_registry);
+    check(!nvm::imports_background_work(nvm::bind(image, standard_registry)),
+          "a console program bound to the standard providers imports no background work");
+    // A program that links Std.Net (TcpStream) imports no QUIC service: an
+    // image's imports are the host bindings it calls.
+    const auto& net_image = scenarios(environment);
+    for (const auto& import : net_image.imports) {
+        check(!import.name.starts_with("neura.net.quic."), "the TCP scenarios import " + import.name);
+    }
+    check(!nvm::imports_background_work(nvm::bind(net_image, standard_registry)),
+          "a TCP program bound to the standard providers imports no background work");
+    {
+        // Background work of a service that is registered but not imported
+        // is never asked whether it is live, and never runs.
+        World world;
+        CapturingConsole unused_console;
+        Servicing unused(unused_console);
+        RegisteredOnly extra(&unused);
+        world.registry.add(extra);
+        const auto run = run_scenario(world, net_image, "compute");
+        check(run.result.completed, "the compute scenario completes with an extra registered service");
+        check_equal(unused.live_calls, std::uint64_t{0}, "work of a service that is not imported is never asked");
+        check_equal(unused.runs, std::uint64_t{0}, "work of a service that is not imported never runs");
+    }
+
+    // run() of the same image: same output and steps, sliced only with work.
+    nvm::TierCache plain_cache(image);
+    nvm::RunLimits plain_limits;
+    plain_limits.tier_cache = &plain_cache;
+    const auto expected = nvm::run(image, nvm::bind(image, plain), {}, plain_limits);
+    nvm::TierCache work_cache(image);
+    nvm::RunLimits work_limits;
+    work_limits.tier_cache = &work_cache;
+    const auto sliced = nvm::run(image, bindings, {}, work_limits);
+    check(expected.completed && sliced.completed, "both runs complete");
+    check_equal(console.output(), plain_console.output(), "the same output");
+    check_equal(sliced.steps, expected.steps, "the same steps");
+    check(work.runs > 0, "the work ran between slices of a run without tasks");
+    check(work.watched == 0, "nothing watched for this program");
+    // Where Tier 3 makes machine code, the run without background work makes
+    // the sparse variant of the hot function and the other only the full one.
+    if (sparse_frames_expected() && thresholds_kept()) {
+        const auto names = nvr::decode_names(image);
+        std::optional<std::uint32_t> mix;
+        for (std::uint32_t f = 0; names && f < names->functions.size(); ++f) {
+            if (names->functions[f].ends_with("mix")) mix = f;
+        }
+        check(mix.has_value(), "the image names mix");
+        if (mix) {
+            const auto sparse = [&](nvm::TierCache& cache) {
+                const auto resolved = cache.program(*mix, std::uint64_t{1} << 40);
+                return resolved.region != nullptr &&
+                       cache.native_code(*resolved.region, nvm::tier3::Variant::SparseFrames) != nullptr;
+            };
+            check(sparse(plain_cache), "a run without background work keeps sparse frames");
+            check(!sparse(work_cache), "a run with background work makes no sparse-frame code");
+        }
+    } else {
+        std::cout << "sparse frames: skipped, no sparse-frame machine code for function programs here\n";
+    }
+}
 
 } // namespace neura::testing

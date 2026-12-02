@@ -101,6 +101,7 @@ frontend
 hook-operations
 hook-references
 host-mdns-admission
+host-quic-provider
 host-socket-transfers
 host-zerocopy-readiness
 hpack-codec
@@ -362,6 +363,7 @@ stdlib-net-http-proto-hpack
 stdlib-net-http-wire
 stdlib-net-mesh
 stdlib-net-quic
+stdlib-net-quic-loopback
 stdlib-net-resilience
 stdlib-net-rpc
 stdlib-net-socket
