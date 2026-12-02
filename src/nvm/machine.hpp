@@ -163,6 +163,11 @@ struct RunLimits {
     // and not yet delivered.
     std::uint64_t max_queued_messages = 1'048'576;
     std::uint64_t max_pending_requests = 4'096;
+    // The cells of started host requests' answers (NVR 1.14) delivered and
+    // not yet released, counted as a take would charge them; 0 means
+    // max_heap_cells. An answer that would pass it is marked and its host
+    // data dropped at delivery; the owner traps HeapLimit where it observes it.
+    std::uint64_t max_held_answer_cells = 0;
     // How each import is served in an image with tasks, by import index:
     // 0 completes before the scheduler continues, 1 overlaps, 2 overlaps
     // and can be cancelled. Null or short: every import is synchronous. It

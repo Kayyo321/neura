@@ -175,7 +175,8 @@ private:
 namespace {
 
 TraceSettings settings_of(const RunLimits& limits) {
-    return {limits.task_quantum, limits.max_tasks, limits.max_queued_messages, limits.max_pending_requests};
+    return {limits.task_quantum, limits.max_tasks, limits.max_queued_messages, limits.max_pending_requests,
+            limits.max_held_answer_cells};
 }
 
 // Records a run of an image with tasks: the same driver as an unrecorded run,
@@ -294,6 +295,7 @@ Replay replay_tasks(const nvr::Image& image, const Trace& expected, std::span<co
         limits.max_tasks = expected.settings->max_tasks;
         limits.max_queued_messages = expected.settings->max_queued_messages;
         limits.max_pending_requests = expected.settings->max_pending_requests;
+        limits.max_held_answer_cells = expected.settings->max_held_answer_cells;
         result.trace.settings = expected.settings;
     }
     // How each import was served in the recorded run.

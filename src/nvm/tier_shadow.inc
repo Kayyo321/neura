@@ -869,6 +869,8 @@
                d.differs(task.cancel_sent, peer.cancel_sent, [&] { return item() + " cancel sent"; }) ||
                d.differs(task.started_wait, peer.started_wait, [&] { return item() + " waits for a started request"; }) ||
                d.differs(task.deferred_fault, peer.deferred_fault, [&] { return item() + " deferred fault"; }) ||
+               d.differs(static_cast<std::uint64_t>(task.deferred_kind), static_cast<std::uint64_t>(peer.deferred_kind),
+                         [&] { return item() + " deferred fault kind"; }) ||
                d.differs(task.deferred_detail, peer.deferred_detail, [&] { return item() + " deferred fault detail"; }) ||
                d.differs(task.fault_block, peer.fault_block, [&] { return item() + " fault block"; }) ||
                d.differs(task.started, peer.started, [&] { return item() + " started"; }) ||
@@ -1004,7 +1006,9 @@
         }
         // Started host requests (NVR 1.14): the records and their answers.
         if (d.differs(a.started.size(), b.started.size(), [] { return std::string("started host requests"); }) ||
-            d.differs(a.held, b.held, [] { return std::string("started host requests held"); })) {
+            d.differs(a.held, b.held, [] { return std::string("started host requests held"); }) ||
+            d.differs(a.held_answer_cells, b.held_answer_cells, [] { return std::string("held answer cells"); }) ||
+            d.differs(a.over_limit_records, b.over_limit_records, [] { return std::string("answers over the held limit"); })) {
             return true;
         }
         for (auto x = a.started.begin(), y = b.started.begin(); x != a.started.end(); ++x, ++y) {
@@ -1024,7 +1028,9 @@
                 d.differs(p.completion.exit_status.has_value(), q.completion.exit_status.has_value(),
                           [&] { return item() + " exit"; }) ||
                 d.differs(p.completion.value == q.completion.value, true, [&] { return item() + " answer"; }) ||
-                d.differs(p.problem, q.problem, [&] { return item() + " problem"; })) {
+                d.differs(p.problem, q.problem, [&] { return item() + " problem"; }) ||
+                d.differs(p.answer_cells, q.answer_cells, [&] { return item() + " answer cells"; }) ||
+                d.differs(p.over_limit, q.over_limit, [&] { return item() + " over the held-answer limit"; })) {
                 return true;
             }
         }

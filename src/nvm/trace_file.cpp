@@ -345,7 +345,16 @@ std::string write_trace(const Trace& trace) {
         out += "settings quantum " + std::to_string(settings.quantum) + " max-tasks " +
                std::to_string(settings.max_tasks) + " max-queued-messages " +
                std::to_string(settings.max_queued_messages) + " max-pending-requests " +
-               std::to_string(settings.max_pending_requests) + "\n";
+               std::to_string(settings.max_pending_requests);
+        // Version 4: a --max-held-answer-cells given explicitly (0 is the
+        // run's heap limit, which a replay is given like its own).
+        if (settings.max_held_answer_cells != 0) {
+            if (version < trace_started_version) {
+                throw std::invalid_argument("max-held-answer-cells needs a trace of a run that started a request");
+            }
+            out += " max-held-answer-cells " + std::to_string(settings.max_held_answer_cells);
+        }
+        out += "\n";
     }
     write_entries(out, trace.entries, trace.settings.has_value());
     for (const auto& event : trace.events) {
@@ -420,6 +429,12 @@ Trace read_trace(std::string_view text) {
             settings.max_tasks = field("max-tasks");
             settings.max_queued_messages = field("max-queued-messages");
             settings.max_pending_requests = field("max-pending-requests");
+            reader.skip_spaces();
+            if (!reader.at_end()) {
+                if (version < trace_started_version) reader.error("'max-held-answer-cells' requires trace version 4");
+                settings.max_held_answer_cells = field("max-held-answer-cells");
+                if (settings.max_held_answer_cells == 0) reader.error("max-held-answer-cells must be positive");
+            }
             reader.finish();
             trace.settings = settings;
             settings_seen = true;

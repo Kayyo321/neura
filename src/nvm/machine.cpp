@@ -1080,6 +1080,7 @@ private:
         // InvalidCompletion with this detail at the block of the operation
         // that waited (`fault_block`), its own trap and not the delivery's.
         bool deferred_fault = false;
+        TrapKind deferred_kind = TrapKind::InvalidCompletion;
         std::string deferred_detail;
         std::uint32_t fault_block = nvr::absent;
         // For --profile: the steps the task executed, and the scheduling
@@ -1214,6 +1215,11 @@ private:
         bool waited = false;
         std::uint32_t arm = nvr::absent;
         HostCompletion completion;
+        // The cells the answer counts toward --max-held-answer-cells, or, for
+        // an answer that would have passed it, `over_limit` (its host data is
+        // dropped at delivery and observing it traps HeapLimit).
+        std::uint64_t answer_cells = 0;
+        bool over_limit = false;
         // Why the delivered answer is not a valid answer of the import (a
         // process exit where the plain path would trap, or an error value
         // wider than uint32), or empty. Set at delivery without faulting; the
@@ -1262,6 +1268,10 @@ private:
         // delivered and not yet taken or dropped.
         std::map<std::uint64_t, Started> started;
         std::uint64_t held = 0;
+        // Cells of held answers (--max-held-answer-cells), and how many
+        // unreleased records hold an answer that would have passed it.
+        std::uint64_t held_answer_cells = 0;
+        std::uint64_t over_limit_records = 0;
         // Equal deadlines expire in the order they were armed.
         std::multimap<std::int64_t, Deadline> deadlines;
         // Requests whose cancellation the driver has yet to be told.
@@ -1365,20 +1375,36 @@ private:
         record.delivered = true;
         record.completion = completion;
         record.problem = completion_problem(completion);
+        if (record.problem.empty() && completion.success) {
+            // Counted from the answer alone, so the same for a given trace in
+            // every run; an answer that would pass the limit is not held.
+            const auto cells = answer_cells(completion.value, import.success_type, 0);
+            if (cells > held_answer_limit() - std::min(held_answer_limit(), scheduler_->held_answer_cells)) {
+                record.over_limit = true;
+                record.completion.value = HostValue{};
+                ++scheduler_->over_limit_records;
+            } else {
+                record.answer_cells = cells;
+                scheduler_->held_answer_cells += cells;
+            }
+        }
         ++scheduler_->held;
         scheduler_->peak_requests = std::max(scheduler_->peak_requests, pending_request_count());
         if (!record.waited) return;
         record.waited = false;
         const auto owner = record.task;
         auto& task = scheduler_->tasks.at(owner);
-        if (!record.problem.empty()) {
+        const bool observable = record.problem.empty() && !record.over_limit;
+        if (!observable) {
             // The task that waits traps when it runs, at its operation.
+            const auto [kind, detail] = observation_fault(record);
             task.deferred_fault = true;
-            task.deferred_detail = record.problem;
+            task.deferred_kind = kind;
+            task.deferred_detail = detail;
         }
         if (record.arm == nvr::absent) {
             task.started_wait = false;
-            if (record.problem.empty()) {
+            if (observable) {
                 const auto outcome = request_outcome(record);
                 write_result(task.frames.back(), task.join_slot, outcome);
                 // The outcome of an error carries the whole answer: the record goes.
@@ -1387,6 +1413,59 @@ private:
             make_runnable(owner, task);
         } else {
             commit_select(owner, task, record.arm, nvr::SchedulerOutcome::Done);
+        }
+    }
+
+    std::uint64_t held_answer_limit() const {
+        return limits_.max_held_answer_cells != 0 ? limits_.max_held_answer_cells : limits_.max_heap_cells;
+    }
+
+    std::string held_answer_text() const {
+        return "held host answers exceed " + std::to_string(held_answer_limit()) + " cells";
+    }
+
+    // The heap cells host_to_value would charge to convert `value` to
+    // `type_index`: one per entry plus one per field, element or byte.
+    std::uint64_t answer_cells(const HostValue& value, std::uint32_t type_index, unsigned depth) const {
+        if (depth > 128) return 0; // the take traps on such nesting
+        const auto& t = type(type_index);
+        switch (t.kind) {
+        case nvr::TypeKind::Text:
+        case nvr::TypeKind::Bytes:
+            return 1 + value.bytes.size();
+        case nvr::TypeKind::Object:
+        case nvr::TypeKind::Array:
+        case nvr::TypeKind::List: {
+            const bool tuple = t.kind == nvr::TypeKind::Object;
+            if (!tuple && byte_element(t.reference)) return 1 + value.bytes.size();
+            std::uint64_t cells = 1 + value.elements.size();
+            for (std::size_t i = 0; i < value.elements.size(); ++i) {
+                std::uint32_t element = t.reference;
+                if (tuple) {
+                    const auto& fields = image_.layouts[t.reference].fields;
+                    if (i >= fields.size()) break;
+                    element = fields[i];
+                }
+                if (nvr::is_reference(type(element).kind)) cells += answer_cells(value.elements[i], element, depth + 1);
+            }
+            return cells;
+        }
+        default:
+            return 0;
+        }
+    }
+
+    // The trap of the operation that observes a delivered answer it cannot
+    // have: an invalid one, or one over --max-held-answer-cells.
+    std::pair<TrapKind, std::string> observation_fault(const Started& record) const {
+        if (!record.problem.empty()) return {TrapKind::InvalidCompletion, record.problem};
+        return {TrapKind::HeapLimit, held_answer_text()};
+    }
+
+    void observe(const Started& record) const {
+        if (!record.problem.empty() || record.over_limit) {
+            const auto [kind, detail] = observation_fault(record);
+            fault(kind, detail);
         }
     }
 
@@ -1410,6 +1489,8 @@ private:
     // Releases a started request's record: it is taken, or dropped.
     void drop_started(std::map<std::uint64_t, Started>::iterator found) {
         if (found->second.delivered) --scheduler_->held;
+        scheduler_->held_answer_cells -= found->second.answer_cells;
+        if (found->second.over_limit) --scheduler_->over_limit_records;
         scheduler_->started.erase(found);
         remove_live_cells(started_request_cells);
     }
@@ -2446,7 +2527,7 @@ private:
             task.deferred_fault = false;
             auto frame = frames_.back();
             frame.block = task.fault_block;
-            fault(TrapKind::InvalidCompletion, std::exchange(task.deferred_detail, std::string()));
+            fault(task.deferred_kind, std::exchange(task.deferred_detail, std::string()));
         }
         return std::nullopt;
     }
@@ -3215,6 +3296,9 @@ private:
             if (pending_request_count() >= limits_.max_pending_requests) {
                 fault(TrapKind::RequestLimit, "starting another host request");
             }
+            // While an answer over --max-held-answer-cells is unreleased, the
+            // run is over that limit and starts no more requests.
+            if (scheduler_->over_limit_records != 0) fault(TrapKind::HeapLimit, "starting a host request: " + held_answer_text());
             for (std::size_t i = 0; i < arguments.size(); ++i) {
                 if (nvr::is_reference(type(exit.arguments[i].type).kind)) roots.push_back(arguments[i]);
             }
@@ -3555,9 +3639,9 @@ private:
                     }
                     const auto& record = scheduler_->started.at(arm.handle - 1);
                     if (!record.delivered) break;
-                    if (!record.problem.empty()) {
+                    if (!record.problem.empty() || record.over_limit) {
                         frame.block = block;
-                        fault(TrapKind::InvalidCompletion, record.problem);
+                        observe(record);
                     }
                     attempt = Attempt::Done;
                     break;
@@ -3677,7 +3761,7 @@ private:
             const auto found = owned_request(handle);
             auto& record = found->second;
             if (record.delivered) {
-                if (!record.problem.empty()) fault(TrapKind::InvalidCompletion, record.problem);
+                observe(record);
                 write_result(frame, exit.result_slot, request_outcome(record));
                 // An error's outcome carries the whole answer: the record goes,
                 // and the handle names no request any more.
@@ -3707,7 +3791,7 @@ private:
                 fault(TrapKind::InvalidTaskOperation, "started host request taken as another type");
             }
             if (!record.delivered) fault(TrapKind::InvalidTaskOperation, "started host request taken before it completed");
-            if (!record.problem.empty()) fault(TrapKind::InvalidCompletion, record.problem);
+            observe(record);
             if (!record.completion.success) {
                 fault(TrapKind::InvalidTaskOperation, "started host request taken after it failed");
             }

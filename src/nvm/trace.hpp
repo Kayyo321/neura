@@ -79,6 +79,8 @@ struct TraceSettings {
     std::uint64_t max_tasks = 0;
     std::uint64_t max_queued_messages = 0;
     std::uint64_t max_pending_requests = 0;
+    // Trace version 4 only, and only when given: 0 is the run's heap limit.
+    std::uint64_t max_held_answer_cells = 0;
 
     bool operator==(const TraceSettings&) const = default;
 };

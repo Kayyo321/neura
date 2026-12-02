@@ -392,6 +392,8 @@ const char* usage_text() {
            "  --task-quantum N         polls per turn for a concurrent image\n"
            "  --max-queued-messages N  bound the values buffered in all channels\n"
            "  --max-pending-requests N bound the overlapping host requests in flight\n"
+           "  --max-held-answer-cells N bound the cells of started requests' untaken answers\n"
+           "                           (default: --max-heap-cells)\n"
            "  --parallel-workers N     threads that evaluate the items of a parallel map (default 1)\n"
            "  --task-dump[=text|json]  print every task when one traps; SIGQUIT prints a dump at any time\n"
            "  --virtual-time           timers, deadlines, and the clock follow a clock that moves only when\n"

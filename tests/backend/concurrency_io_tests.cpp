@@ -1911,10 +1911,13 @@ NEURA_TEST(concurrency, a_started_request_costs_8_cells_and_its_answer_is_charge
                 "the untaken answer adds only its record's 8 cells");
     check(taken.trace.peak_heap_cells >= untaken.trace.peak_heap_cells + 65'540,
           "the taken answer is in the peak heap cells");
-    // A heap limit that the untaken answer fits under: the take converts it
-    // and traps, as a fault of the taking task at the take.
+    // A heap limit that the untaken answer fits under, with the held-answer
+    // limit raised above the answer (by default it is the heap limit): the
+    // take converts the answer and traps, as a fault of the taking task at
+    // the take.
     nvm::RunLimits small;
     small.max_heap_cells = untaken.trace.peak_heap_cells + 1'000;
+    small.max_held_answer_cells = 100'000;
     check(peak("answer-untaken", small).trace.outcome.completed, "the untaken answer fits under the limit");
     const auto converted = peak("answer-taken", small);
     check_trap(converted, nvm::TrapKind::HeapLimit, "(task 0", "answer-taken under the limit");
@@ -2290,6 +2293,59 @@ NEURA_TEST(concurrency, the_assembler_refuses_a_request_arm_under_nvr_1_13) {
     } catch (const std::exception& error) {
         check(std::string(error.what()).find("a request select arm requires NVR 1.14") != std::string::npos,
               std::string("the assembler's reason: ") + error.what());
+    }
+}
+
+// --max-held-answer-cells (RULINGS-31, answer 1): the cells of untaken
+// answers are bounded, an answer that would pass the bound is not held (its
+// host data goes at delivery), and the owner traps HeapLimit where it looks.
+NEURA_TEST(concurrency, the_held_answer_limit_drops_an_answer_that_would_pass_it) {
+    {
+        // The default is the heap limit: a 65,540-byte answer under 2,000 cells.
+        nvm::RunLimits limits;
+        limits.max_heap_cells = 2'000;
+        const auto run = started_scenario(environment, "hold-big", limits);
+        check_trap(run, nvm::TrapKind::HeapLimit, "held host answers exceed 2000 cells", "hold-big");
+        check(run.trace.trap.function == 0 && run.trace.trap.block == 2, "hold-big: the parked wait traps at its block");
+        check(run.output.empty(), "hold-big: nothing printed");
+        // The same run under the default heap limit takes nothing and completes.
+        check_equal(started_scenario(environment, "hold-big").output, std::string("0\n"), "hold-big unconstrained");
+    }
+    {
+        // Ten 1-cell answers fit under 10; the eleventh does not.
+        nvm::RunLimits limits;
+        limits.max_held_answer_cells = 10;
+        const auto run = started_scenario(environment, "hold-loop", limits);
+        check_trap(run, nvm::TrapKind::HeapLimit, "held host answers exceed 10 cells", "hold-loop");
+        check_equal(std::ranges::count_if(run.trace.entries, [](const nvm::TraceEntry& entry) { return entry.started; }),
+                    std::ptrdiff_t{11}, "hold-loop: eleven starts, the last one's answer over the limit");
+        check(run.text.find(" max-held-answer-cells 10\n") != std::string::npos,
+              "hold-loop: the limit is in the settings: " + run.text.substr(0, 160));
+        // A replay with another limit diverges: the trace's setting governs.
+        auto trace = nvm::read_trace(run.text);
+        trace.settings->max_held_answer_cells = 12;
+        const auto replayed = nvm::replay(started_image(environment, "hold-loop"), trace, std::vector<std::string>{}, {});
+        check(!replayed.matches, "hold-loop: a trace edited to limit 12 does not replay: " + replayed.difference);
+    }
+    {
+        nvm::RunLimits limits;
+        limits.max_heap_cells = 2'000;
+        limits.task_quantum = 1;
+        const auto run = started_scenario(environment, "hold-start", limits);
+        check_trap(run, nvm::TrapKind::HeapLimit, "starting a host request: held host answers exceed 2000 cells",
+                   "hold-start");
+        check(run.trace.trap.block == 3, "hold-start: the second start traps");
+        // RULINGS-31 answer 2: a drop releases it without a trap.
+        check_equal(started_scenario(environment, "hold-drop", limits).output, std::string("x\n"), "hold-drop");
+    }
+    // The setting belongs to version 4 only.
+    try {
+        nvm::read_trace("neura-trace 3\nsettings quantum 1 max-tasks 2 max-queued-messages 3 max-pending-requests 4 "
+                        "max-held-answer-cells 5\noutcome completed 0\n");
+        fail("a version 3 trace accepted max-held-answer-cells");
+    } catch (const nvm::TraceFormatError& error) {
+        check(std::string(error.what()).find("'max-held-answer-cells' requires trace version 4") != std::string::npos,
+              error.what());
     }
 }
 
