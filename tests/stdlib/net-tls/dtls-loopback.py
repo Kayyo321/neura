@@ -170,6 +170,11 @@ class Relay:
         self.sockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
         for sock in self.sockets:
             sock.bind(("127.0.0.1", 0))
+            if hasattr(socket, "SIO_UDP_CONNRESET"):
+                # Windows reports an ICMP port-unreachable for an earlier send
+                # (the peer's socket was closed or not yet open) as a
+                # WSAECONNRESET on the next receive; the relay must go on.
+                sock.ioctl(socket.SIO_UDP_CONNRESET, False)
         self.destinations = [None, None]
         self.lock = threading.Lock()
         self.mode = handshake
