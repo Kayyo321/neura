@@ -60,6 +60,7 @@
         "NEURA_NGHTTP2_ROOT": "$env{NEURA_SERVER_COMPONENTS}/nghttp2",
         "NEURA_COMPONENT_LICENSES": "$env{NEURA_SERVER_COMPONENTS}/licenses",
         "NEURA_SERVER_TEST_OPENSSL": "$env{NEURA_SERVER_COMPONENTS}/openssl/bin/openssl.exe",
+        "NEURA_SERVER_TEST_CURL": "$env{NEURA_SERVER_TEST_CURL}",
         "NEURA_ENABLE_POSTGRES": "OFF"
       }
     },
