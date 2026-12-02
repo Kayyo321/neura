@@ -167,8 +167,8 @@ export let TcpStream = module (
 
         /// @brief The error of a failed read, as `read` returns it; for `Std.Net.TcpPending`.
         .Hidden
-        export let read_failed = func(code: uint32) -> Result<uint8[list]> =>
-            Result<uint8[list]>.Err(host_error.io(code, "stream read failed", handle.address));
+        export let read_failed = func(code: uint32) -> Result<uint8[list]> => code == 1 ? read_closed()
+            : Result<uint8[list]>.Err(host_error.io(code, "stream read failed", handle.address));
 
         /// @brief The result of a started write of `data` whose first host write took `count` bytes: the rest is
         /// written as `write` does; for `Std.Net.TcpPending`.
@@ -185,8 +185,9 @@ export let TcpStream = module (
 
         /// @brief The error of a failed started write, as `write` returns it; for `Std.Net.TcpPending`.
         .Hidden
-        export let write_failed = func(code: uint32) -> Result<Unit> => Result<Unit>.Err(host_error.io(code,
-            code == 15 ? "stream write cancelled after 0 bytes" : "stream write failed", handle.address));
+        export let write_failed = func(code: uint32) -> Result<Unit> => code == 1 ? write_closed()
+            : Result<Unit>.Err(host_error.io(code, code == 15 ? "stream write cancelled after 0 bytes"
+                : "stream write failed", handle.address));
     );
 
     /// @brief Connects to `host` (a name or an address) and `port`, waiting at most `timeout` (zero waits
