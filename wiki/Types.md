@@ -76,7 +76,20 @@ Local and global reference declarations require initializers. Static reference f
 
 A constructor can bind a field in separate branches. Binding for the first time inside a loop body or step is rejected, as is an assignment reached with the field bound on only some paths. Direct reads of a field before binding are errors.
 
-A borrow of a local or value parameter is valid within the binding's activation region. A call can use that borrow if its parameter does not retain it. Returning the borrow, storing it in a heap field, or capturing it in an escaping closure is [E0452](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0452.md). The rule follows a borrow wherever a value holds it: in an enum payload, a tuple element or an array element, at any depth. Returning such a value, storing it in a heap field, a global or a list element, keeping it in the boxed payload of a [recursive enum](#recursive-enums), or capturing it in an escaping closure is E0452 as for the borrow itself, and such a value may be used and passed to calls within the borrow's region. A function returning `&T` can return a borrow of a global, static field, or field of an explicitly constructed owner. A field borrow keeps its owner reachable for collection. After explicit destruction of that owner, accessing the borrow traps with `invalid reference handle`. Reading an uninitialized referent also traps. Primitive references are unavailable as generic type arguments. See [primitive-references.nra](https://github.com/Kayyo321/neura/blob/main/examples/types/primitive-references.nra).
+A borrow of a local or value parameter is valid within the binding's activation region. A call can use that borrow if its parameter does not retain it. Returning the borrow, storing it in a heap field, or capturing it in an escaping closure is [E0452](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0452.md). A value that holds a borrow, in an enum payload, a tuple element or an array element at any depth, obeys the same rules as the borrow itself. For a borrow of a local or value parameter:
+
+- **Allowed:** using the value in the borrow's own block or an inner one, assigning it to a binding of that block, and passing it to a named function that neither keeps nor returns it.
+- **E0452:**
+  - returning it, including from the function that received it as a parameter;
+  - storing it in a field or a global;
+  - storing it in a list element, or in an element of an array of an outer block;
+  - assigning it to a binding of an outer block;
+  - keeping it in the boxed payload of a [recursive enum](#recursive-enums), even within its frame;
+  - capturing it in an escaping closure or a task;
+  - passing it to a closure, a function value or a generic function that may keep or return it, even within its frame.
+- **Library generics:** a generic that keeps or returns its type argument cannot be instantiated with a type that holds a borrow, even when only borrows of globals are stored. `HashMap<int, S>`, `IntMap<S>` and `value_or<S>` are E0452 at the program's use, as `HashMap<int, int[]>` is E0451. `ArrayList<S>`, `Cell.of<S>` and `Optional.map` are accepted.
+
+A borrow of a global, a static field or a field of a long-lived owner may be kept and returned. A function returning `&T` can return a borrow of a global, static field, or field of an explicitly constructed owner. A field borrow keeps its owner reachable for collection. After explicit destruction of that owner, accessing the borrow traps with `invalid reference handle`. Reading an uninitialized referent also traps. Primitive references are unavailable as generic type arguments. See [primitive-references.nra](https://github.com/Kayyo321/neura/blob/main/examples/types/primitive-references.nra).
 
 ## Tuples
 
