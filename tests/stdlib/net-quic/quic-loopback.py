@@ -20,7 +20,18 @@ replays it with every capability denied, and checks the trace:
 7. images without tasks deliver every byte written through close and the
    run's end, and a client that writes and then computes, with or without a
    parked task, acknowledges what the server sends it, because its connection
-   is serviced between slices of the computation.
+   is serviced between slices of the computation;
+8. the started operations of Std.Net.Quic.QuicPending (loopback/started.nra):
+   1,000 chunks through started writes and a select over a started read and a
+   channel arrive with the same byte count and checksum; a blocking and a
+   second started read beside a pending started one fail with quic.busy; a
+   cancelled started read gives Cancelled; every started operation is a
+   `started` request in the trace, and the replay reproduces the run;
+9. a started 64 KiB read's answer is held outside the heap until it is taken
+   (loopback/held.nra): the run that takes it peaks at least the answer's
+   cells above the run that never does, and with --max-held-answer-cells
+   below the answer the taking run traps HeapLimit at its wait while the
+   other ends normally.
 """
 
 import argparse
@@ -157,6 +168,56 @@ def computing_client(neura, root, cert, key, client_name, mode, size):
     return out
 
 
+def started_operations(neura, root, program):
+    """Check 8: the started QUIC operations, live twice, recorded and replayed."""
+    here = pathlib.Path(__file__).parent / "loopback"
+    expected = (here / "started.expected").read_text()
+    image = root / "started.nvr"
+    run([str(neura), "build", str(here / "started.nra"), "-o", str(image)])
+    for attempt in range(2):
+        trace = root / f"started-{attempt}.trace"
+        live = run([str(neura), "run", "--allow-net", "--allow-fs", "--record", str(trace), str(image)] + program)
+        assert live == expected, (attempt, live)
+    lines = (root / "started-0.trace").read_text().splitlines()
+    assert lines[0] == "neura-trace 4", lines[0]
+    started = [line for line in lines if line.startswith("request ") and line.endswith(" started")]
+    for service in ("accept", "accept_stream", "stream_read", "stream_write"):
+        count = sum(1 for line in started if line.startswith(f"request neura.net.quic.{service} "))
+        assert count >= 1, (service, "no started request")
+    writes = sum(1 for line in started if line.startswith("request neura.net.quic.stream_write "))
+    assert writes == 1000, ("1,000 started writes", writes)
+    replayed = run([str(neura), "run", "--deny-all", "--replay", str(root / "started-0.trace"), str(image)] + program)
+    assert replayed == expected, replayed
+    return len(started)
+
+
+def held_answer(neura, root, program):
+    """Check 9: a delivered 64 KiB answer costs no heap cells until it is taken."""
+    here = pathlib.Path(__file__).parent / "loopback"
+    image = root / "held.nvr"
+    run([str(neura), "build", str(here / "held.nra"), "-o", str(image)])
+    peaks = {}
+    for mode in ("take", "leave"):
+        result = subprocess.run([str(neura), "run", "--allow-net", "--allow-fs", "--stats", str(image)] + program
+                                + [mode], text=True, capture_output=True, timeout=120)
+        assert result.returncode == 0, (mode, result.returncode, result.stdout, result.stderr)
+        taken = "took 65536 bytes\n" if mode == "take" else "left the answer\n"
+        assert result.stdout == "client acknowledged: true\n" + taken + "ballast 20000\n", (mode, result.stdout)
+        peaks[mode] = int(re.search(r"peak heap cells (\d+)", result.stderr).group(1))
+    # The answer is 65,536 bytes in one list: 65,537 cells once taken.
+    assert peaks["take"] - peaks["leave"] >= 65537, peaks
+    assert peaks["leave"] < 65536, peaks
+    limited = subprocess.run([str(neura), "run", "--allow-net", "--allow-fs", "--max-held-answer-cells", "10000",
+                              str(image)] + program + ["take"], text=True, capture_output=True, timeout=120)
+    assert limited.returncode == 137, (limited.returncode, limited.stdout, limited.stderr)
+    assert "held host answers exceed 10000 cells" in limited.stderr, limited.stderr
+    assert limited.stdout == "client acknowledged: true\n", limited.stdout
+    left = subprocess.run([str(neura), "run", "--allow-net", "--allow-fs", "--max-held-answer-cells", "10000",
+                           str(image)] + program + ["leave"], text=True, capture_output=True, timeout=120)
+    assert left.returncode == 0 and "left the answer" in left.stdout, (left.returncode, left.stdout, left.stderr)
+    return peaks
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--neura", type=pathlib.Path, required=True)
@@ -216,6 +277,12 @@ def main():
             server = computing_client(args.neura, root, cert, key, client_name, mode, 16)
             assert server == "server read 16 bytes\nserver acknowledged true\n", (label, server)
         print("PASS a computing client's connection is serviced, without tasks and with a task parked", flush=True)
+        count = started_operations(args.neura, root, program)
+        print(f"PASS started QUIC operations: 1,000 chunks through a select lose nothing, quic.busy beside a "
+              f"started read, a cancelled read, {count} started requests in the trace, and the replay", flush=True)
+        peaks = held_answer(args.neura, root, program)
+        print(f"PASS a held 64 KiB answer costs no heap cells until taken (peak {peaks['take']} taken, "
+              f"{peaks['leave']} left), and over --max-held-answer-cells it traps only where it is taken", flush=True)
 
 
 if __name__ == "__main__":
