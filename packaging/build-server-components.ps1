@@ -323,10 +323,11 @@ Licence 'openssl' 'openssl-LICENSE.txt'
 # nghttp2: the library only, static, with the static runtime. Its consumers define NGHTTP2_STATICLIB
 # (cmake/windows/server-components.cmake), which the header needs to drop dllimport.
 Write-Host "nghttp2: building $nghttp2Version"
-Invoke-Step 'nghttp2: unpack' $tar @('-xf', $nghttp2Archive, '-C', $work) "$work\nghttp2-unpack.log" 10
+# CMake's own tar reads the .tar.xz (libarchive with liblzma), so no external decompressor is started over pipes.
+Invoke-Step 'nghttp2: unpack' $cmake @('-E', 'tar', 'xf', $nghttp2Archive) "$work\nghttp2-unpack.log" 10 $work
 $generator = if (Get-Command ninja -ErrorAction SilentlyContinue) { 'Ninja' } else { 'NMake Makefiles' }
-# The compiler is named, as the windows-msvc presets name it: on a runner CMake's own search with Ninja can find a
-# MinGW gcc on the PATH (C:\mingw64\bin, Strawberry Perl's C toolchain) before cl.
+# The compiler is named, as the windows-msvc presets name it, so a MinGW gcc on the runner's PATH (C:\mingw64\bin,
+# Strawberry Perl's C toolchain) cannot be chosen by CMake's search (a precaution; not shown to be a cause).
 Invoke-Step 'nghttp2: configure' $cmake @('-S', "$work\nghttp2-$nghttp2Version", '-B', "$work\nghttp2-build",
     '-G', $generator, '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl',
     "-DCMAKE_INSTALL_PREFIX=$Prefix\nghttp2", '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
