@@ -626,7 +626,7 @@ int prove(const Options& options) {
     const auto format = options.diagnostics.format;
     try {
         const auto program = load_program(options);
-        neura::require_valid_ir(program, "after proof checking");
+        neura::require_valid_lowered_ir(program, "after proof checking");
         Json::Array verdicts;
         std::int64_t proven = 0;
         std::int64_t abstract = 0;
