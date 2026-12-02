@@ -2013,6 +2013,34 @@ if(BUILD_TESTING AND NEURA_SDK)
                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ui-test.py" --neura "$<TARGET_FILE:neura>" "${area_dir}")
         endif()
     endforeach()
+    # Type arguments that grow at each instantiation are E0808 at once. Before
+    # the size bound, `neura check` of this test never finished and `neura
+    # build` grew past 2 GB, so it has a short limit of its own.
+    add_test(NAME specialization-growing-arguments COMMAND neura check
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/types/polymorphic-doubling.nra")
+    set_tests_properties(specialization-growing-arguments PROPERTIES
+        PASS_REGULAR_EXPRESSION "error\\[E0808\\]" TIMEOUT 60)
+    # The same growth inside a generic wrapper: an instance counts with its
+    # own type arguments. Before, these ran out of memory or printed a type
+    # name of hundreds of megabytes; no line of the message is that long now.
+    foreach(wrapper IN ITEMS wide wider tuple)
+        add_test(NAME specialization-growing-wrapper-${wrapper} COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/diagnostics/bounded_error.py" "$<TARGET_FILE:neura>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/types/polymorphic-wrapper-${wrapper}.nra" E0808)
+        set_tests_properties(specialization-growing-wrapper-${wrapper} PROPERTIES TIMEOUT 30)
+    endforeach()
+    # Whether a type holds frame storage (E0473, E0477) is answered once per
+    # enum. Following each payload to a fixed depth took minutes on this test.
+    add_test(NAME lifetime-wide-recursive-enum COMMAND neura check
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/lifetime/accepted-wide-recursive-enum.nra")
+    set_tests_properties(lifetime-wide-recursive-enum PROPERTIES TIMEOUT 30)
+    # Whether value members support an enum is decided once per enum. On
+    # these 42 enums held by value in layers, following each path took
+    # minutes in `neura build`.
+    add_test(NAME value-members-layered-enums COMMAND neura build
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/programs/recursive-enum-layers.nra"
+        -o "${CMAKE_CURRENT_BINARY_DIR}/recursive-enum-layers.nvr")
+    set_tests_properties(value-members-layered-enums PROPERTIES TIMEOUT 60)
     add_test(NAME laws-qualification COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/laws/qualification.py" "$<TARGET_FILE:neura>")
     add_test(NAME laws-proof-core COMMAND "${Python3_EXECUTABLE}"

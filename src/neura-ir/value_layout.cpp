@@ -39,7 +39,16 @@ bool inline_value(const IrProgram& program, const IrType& type) {
            has_enum_payload(program, type.symbol);
 }
 
-ValueLayouts::ValueLayouts(const IrProgram& program) : program_(program), hooks_(program) {
+IrType box_word(const IrType& payload) { return IrType{TypeKind::Object, "$box", no_symbol, {payload}}; }
+
+const IrType* boxed_payload(const IrType& word) {
+    if (word.kind != TypeKind::Object || word.symbol != no_symbol || word.name != "$box" || word.arguments.size() != 1)
+        return nullptr;
+    return &word.arguments.front();
+}
+
+ValueLayouts::ValueLayouts(const IrProgram& program)
+    : program_(program), hooks_(program), boxed_(recursive_payloads(program)) {
     for (SymbolId id = 0; id < program.symbols.size(); ++id) {
         const auto& item = program.symbols[id];
         if (item.kind == SymbolKind::Class && item.name == "$class") any_reference_ = item.type;
@@ -52,6 +61,10 @@ ValueLayouts::ValueLayouts(const IrProgram& program) : program_(program), hooks_
 bool ValueLayouts::inline_value(const IrType& type) const {
     if (type.kind == TypeKind::Tuple || type.kind == TypeKind::Any) return true;
     return hooks_.carrying(type) || (type.kind == TypeKind::Enum && payload_enums_.contains(type.symbol));
+}
+
+bool ValueLayouts::boxed(SymbolId variant, std::size_t payload) const {
+    return boxed_.contains(RecursivePayload{variant, payload});
 }
 
 const std::vector<SymbolId>& ValueLayouts::variants(SymbolId enumeration) const {
@@ -78,6 +91,8 @@ std::string ValueLayouts::word_key(const IrType& word) {
         // A fieldless enum is its uint32 ordinal.
         return "u32";
     case TypeKind::Object:
+        // Boxes of one payload type share a pool; a box is never a class.
+        if (const auto* payload = boxed_payload(word)) return "B[" + type_identity(*payload) + "]";
         return "o" + std::to_string(word.symbol);
     case TypeKind::Array:
     case TypeKind::List: {
@@ -101,11 +116,13 @@ std::string ValueLayouts::word_key(const IrType& word) {
 
 void ValueLayouts::enter(SymbolId enumeration) {
     if (active_.insert(enumeration).second) return;
-    // The enum holds itself inline. The containment check reports this
-    // first; a conversion route that skips it still never recurses forever.
-    const auto cycles = find_containment_cycles(program_);
-    if (!cycles.empty()) throw containment_diagnostic(program_, cycles.front());
-    throw std::logic_error("an enum contains itself: " + program_.symbols[enumeration].name);
+    // Boxing every recursive payload leaves no enum that holds itself inline,
+    // so meeting one again is a defect in recursive_payloads, not a program
+    // error; the walk stops instead of recursing forever.
+    std::string path;
+    if (const auto cycles = find_containment_cycles(program_); !cycles.empty())
+        path = ": " + describe_containment_cycle(program_, cycles.front());
+    throw std::logic_error("an enum holds itself inline after boxing: " + program_.symbols[enumeration].name + path);
 }
 
 ValueLayouts::Counts ValueLayouts::counts(const IrType& type) {
@@ -134,7 +151,9 @@ ValueLayouts::Counts ValueLayouts::counts(const IrType& type) {
     Counts pools;
     for (const auto variant : variants(type.symbol)) {
         Counts own;
-        for (const auto& payload : program_.symbols[variant].payload_types) add(own, counts(payload));
+        const auto& payloads = program_.symbols[variant].payload_types;
+        for (std::size_t p = 0; p < payloads.size(); ++p)
+            add(own, counts(boxed(variant, p) ? box_word(payloads[p]) : payloads[p]));
         for (const auto& [key, count] : own) {
             const auto found = std::ranges::find(pools, key, &Counts::value_type::first);
             if (found == pools.end()) pools.emplace_back(key, count);
@@ -228,8 +247,11 @@ ValueLayout ValueLayouts::build(const IrType& type, const Span& where) {
         const auto& variant = program_.symbols[result.variants[v]];
         std::vector<std::size_t> own;
         for (std::size_t p = 0; p < variant.payload_types.size(); ++p) {
+            // `parts` keeps the declared payload type, boxed or not.
             result.parts.push_back(variant.payload_types[p]);
-            const auto& inner = layout(variant.payload_types[p], where);
+            const auto& inner = layout(boxed(result.variants[v], p) ? box_word(variant.payload_types[p])
+                                                                     : variant.payload_types[p],
+                                       where);
             result.carries_policy |= inner.carries_policy;
             for (std::size_t w = 0; w < inner.words.size(); ++w) {
                 const auto key = word_key(inner.words[w]);

@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -80,6 +81,16 @@ std::string type_text(const IrType& type) {
     std::string text = type.name + "<";
     for (std::size_t i = 0; i < type.arguments.size(); ++i) text += (i ? ", " : "") + type_text(type.arguments[i]);
     return text + ">";
+}
+
+// A type name for a diagnostic: an instance's name holds the names of its
+// arguments, so a long one keeps its start and ends in "...".
+std::string bounded(const std::string& name) {
+    constexpr std::size_t budget = 120;
+    if (name.size() <= budget) return name;
+    auto end = budget - 3;
+    while (end > 0 && (static_cast<unsigned char>(name[end]) & 0xC0) == 0x80) --end;
+    return name.substr(0, end) + "...";
 }
 
 bool concrete(const IrType& type) {
@@ -311,7 +322,7 @@ private:
         for (const auto& argument : arguments) {
             if (!holds_owner(argument)) continue;
             auto error = Diagnostic(where, "a UniquePointer cannot be a type argument")
-                .with_code("E0466").label("'" + name + "' would hold an owner the compiler cannot follow");
+                .with_code("E0466").label("'" + bounded(name) + "' would hold an owner the compiler cannot follow");
             if (!origin.span.file.empty() && origin.span.offset != where.offset)
                 error.label(origin.span, "instantiated here");
             error.note("a generic type or function can copy what its type parameter stands for; a UniquePointer "
@@ -355,8 +366,8 @@ private:
         };
         if (!needs.empty()) {
             auto error = Diagnostic(where, std::string(pointer_kind_name(pointer)) + " needs " + needs + ", not " +
-                                               type_text(target))
-                .with_code("E0418").label("in '" + name + "'");
+                                               bounded(type_text(target)))
+                .with_code("E0418").label("in '" + bounded(name) + "'");
             label(error);
             if (pointer != PointerKind::Atomic) error.help("hold a value in a LockedPointer, or in a Pointer to a Cell");
             throw error;
@@ -366,7 +377,8 @@ private:
         // and can keep it, which no ownership check sees.
         if (pointer == PointerKind::Unique && has_class_hooks(program_) && HookIndex(program_, true).carrying(target)) {
             auto error = Diagnostic(where, "a UniquePointer cannot own an instance of a class with a get or set clause")
-                .with_code("E0466").label("'" + type_text(target) + "' or a class assignable to it has a class hook");
+                .with_code("E0466")
+                .label("'" + bounded(type_text(target)) + "' or a class assignable to it has a class hook");
             label(error);
             error.note("a get or set clause runs with the instance whenever it is read or stored, and can keep it, "
                        "so the owner would not be the only reference to its target");
@@ -376,7 +388,8 @@ private:
         if (pointer == PointerKind::Atomic) {
             if (const auto problem = mutable_part(program_, target)) {
                 auto error = Diagnostic(where, "an AtomicPointer can hold only a deeply immutable value")
-                    .with_code("E0580").label("'" + name + "' would publish a mutable " + type_text(target));
+                    .with_code("E0580")
+                    .label("'" + bounded(name) + "' would publish a mutable " + bounded(type_text(target)));
                 if (problem->span) error.label(*problem->span, problem->text);
                 label(error);
                 error.help("mark the class #Immutable, or guard mutable state with a LockedPointer");
@@ -385,11 +398,12 @@ private:
         }
     }
 
-    void check_limits(const std::string& name, std::size_t nesting, const Span& where, const Origin& origin) {
+    void check_limits(const std::string& full_name, std::size_t nesting, const Span& where, const Origin& origin) {
+        const auto name = bounded(full_name);
         // The instantiation that the program wrote, where the chain starts.
         const auto start = [&](Diagnostic& error) {
             error.label(origin.span, origin.name.empty() ? "the chain of instantiations starts here"
-                                                         : "in this instantiation of '" + origin.name + "'");
+                                                         : "in this instantiation of '" + bounded(origin.name) + "'");
         };
         if (nesting > limits_.max_depth) {
             auto error = Diagnostic(where, "generic specialization does not terminate: the type arguments of '" + name +
@@ -406,6 +420,92 @@ private:
             start(error);
             throw error;
         }
+    }
+
+    static std::size_t add_parts(std::size_t a, std::size_t b) {
+        return a > std::numeric_limits<std::size_t>::max() - b ? std::numeric_limits<std::size_t>::max() : a + b;
+    }
+
+    // The parts of `type`: the type and its arguments, at any depth. An
+    // instance counts with its own type arguments (instance_parts_), so a
+    // type that grows inside a generic wrapper such as W<[T, T]> is counted
+    // as it grows. The count saturates.
+    std::size_t parts(const IrType& type) const {
+        if (type.arguments.empty() && (type.kind == TypeKind::Object || type.kind == TypeKind::Enum)) {
+            if (const auto found = instance_parts_.find(type.symbol); found != instance_parts_.end())
+                return found->second;
+        }
+        return add_parts(1, parts(type.arguments));
+    }
+
+    std::size_t parts(const std::vector<IrType>& arguments) const {
+        std::size_t count = 0;
+        for (const auto& argument : arguments) {
+            count = add_parts(count, parts(argument));
+            if (count > limits_.max_type_size) break;
+        }
+        return count;
+    }
+
+
+    // True when the chain of instantiations that leads to this one, with
+    // `generic` itself, names some generic twice: the chain of instances
+    // being copied, or the owners of a copied method, leads back to an
+    // instance of a generic already on it, as E<W<T>> inside E<T> does. Only
+    // then can type arguments keep growing.
+    bool recurring(SymbolId generic, const Context& context) const {
+        if (!context.copying) return false;
+        std::set<SymbolId> generics{generic};
+        std::set<SymbolId> seen;
+        for (auto at = context.owner; at < program_.symbols.size() && seen.insert(at).second;) {
+            if (const auto link = instantiated_by_.find(at); link != instantiated_by_.end()) {
+                if (!generics.insert(link->second.first).second) return true;
+                at = link->second.second;
+            } else {
+                at = program_.symbols[at].owner;
+            }
+        }
+        return false;
+    }
+
+    // Records that `instance` of `generic` was created while `context` was
+    // copying its owner (recurring).
+    void record_instantiation(SymbolId instance, SymbolId generic, const Context& context) {
+        instantiated_by_[instance] = {generic, context.copying ? context.owner : no_symbol};
+    }
+
+    // E0808 before an instance's name is built. Type arguments that grow at
+    // each instantiation (lane lang F2) would otherwise double the work at
+    // each level, long before the nesting limit. A finite instantiation
+    // over the limit is told only its size.
+    void check_size(SymbolId generic, const std::vector<IrType>& arguments, const Span& where,
+                    const Context& context) {
+        const auto count = parts(arguments);
+        if (count <= limits_.max_type_size) return;
+        const auto name = bounded(program_.symbols[generic].name) + "<...>";
+        const Origin origin = context.copying ? context.origin : Origin{where, name};
+        const auto start = [&](Diagnostic& error) {
+            if (!origin.span.file.empty() && origin.span.offset != where.offset)
+                error.label(origin.span, origin.name.empty() ? "the chain of instantiations starts here"
+                                                             : "in this instantiation of '" + bounded(origin.name) +
+                                                                   "'");
+        };
+        const auto limit = std::to_string(limits_.max_type_size);
+        if (!recurring(generic, context)) {
+            auto error = Diagnostic(where, "the type arguments of '" + name + "' have " + std::to_string(count) +
+                                               " parts, more than the limit of " + limit)
+                .with_code("E0808").label("instantiates '" + name + "'");
+            start(error);
+            error.note("a type counts once, with each of its type arguments, at any depth");
+            throw error.help("use a smaller type argument, or a class that holds the large value");
+        }
+        auto error = Diagnostic(where, "generic specialization does not terminate: the type arguments of '" + name +
+                                           "' grow past " + limit + " parts")
+            .with_code("E0808").label("instantiates '" + name + "' with larger type arguments");
+        start(error);
+        error.note("each instantiation here instantiates one with larger type arguments, so specialization would "
+                   "never finish");
+        throw error;
     }
 
     IrType type(const IrType& original, const Context& context, const Span& where) {
@@ -496,6 +596,7 @@ private:
         name += ") -> " + display(signature.arguments.back());
         symbol(layout_id).type = {TypeKind::Object, std::move(name), layout_id, {}};
         instance_depth_[layout_id] = 1 + depth(signature.arguments);
+        instance_parts_[layout_id] = add_parts(1, parts(signature.arguments));
         callable_types_.emplace(signature_key, layout_id);
 
         IrSymbol method{};
@@ -521,6 +622,7 @@ private:
 
     SymbolId nominal_instance(SymbolId generic, const std::vector<IrType>& arguments, const Span& where,
                               const Context& context) {
+        check_size(generic, arguments, where, context);
         const auto kind = symbol(generic).type.kind;
         const auto name = key(IrType{kind, "", generic, arguments});
         if (const auto found = instances_.find(name); found != instances_.end()) {
@@ -538,7 +640,9 @@ private:
         symbol(instance).type = {kind, display_name, instance, {}};
         instances_.emplace(name, instance);
         instance_depth_[instance] = 1 + depth(arguments);
+        instance_parts_[instance] = add_parts(1, parts(arguments));
         instance_of_[instance] = {generic, arguments};
+        record_instantiation(instance, generic, context);
         if (const auto pointer = pointer_class(program_, instance); pointer != PointerKind::None && !arguments.empty()) {
             program_.pointer_pointees.emplace_back(instance, arguments.front());
             check_pointer_target(pointer, display_name, arguments.front(), where, origin);
@@ -653,6 +757,7 @@ private:
     // the declaration's own owner.
     SymbolId function_instance(SymbolId generic, SymbolId owner, const std::vector<IrType>& arguments,
                                const Span& where, const Context& context) {
+        check_size(generic, arguments, where, context);
         const auto name = "F" + std::to_string(generic) + "@" + std::to_string(owner) +
                           key(IrType{TypeKind::Callable, "", no_symbol, arguments});
         if (const auto found = instances_.find(name); found != instances_.end()) {
@@ -677,6 +782,7 @@ private:
         inner.origin = origin;
         inner.instance = instance_of_.contains(owner) ? owner : no_symbol;
         const auto function = clone_function(generic, owner, substitution, display_name, inner);
+        record_instantiation(function, generic, context);
         instances_.emplace(name, function);
         return function;
     }
@@ -832,7 +938,7 @@ private:
             (!any_holdable(result.operands.front().type) || function_layout(result.operands.front().type))) {
             // What an `any` holds is checked on the specialized program
             // (docs/design/Matching030.md, E0492).
-            auto error = Diagnostic(node.span, "a value of type " + type_text(result.operands.front().type) +
+            auto error = Diagnostic(node.span, "a value of type " + bounded(type_text(result.operands.front().type)) +
                                                    " cannot be held in any")
                 .with_code("E0492").label("packed here in a generic body");
             if (!context.origin.span.file.empty()) error.label(context.origin.span, "instantiated here");
@@ -854,7 +960,8 @@ private:
                         auto error = Diagnostic(node.span, pointer == PointerKind::Locked
                                                                ? "a LockedPointer can read only a deeply immutable value"
                                                                : "a ConstPointer can read only a deeply immutable value")
-                            .with_code("E0580").label("the pointer would expose a mutable " + type_text(stored));
+                            .with_code("E0580")
+                            .label("the pointer would expose a mutable " + bounded(type_text(stored)));
                         if (problem->span) error.label(*problem->span, problem->text);
                         if (context.copying && !context.origin.span.file.empty() &&
                             context.origin.span.offset != node.span.offset)
@@ -883,14 +990,15 @@ private:
                     const auto problem = reflection_hold_problem(program_, item);
                     if (!problem) continue;
                     throw Diagnostic(at, *problem + " cannot be held by a Std.Reflect dynamic value")
-                        .with_code("E1301").label("reflects a value of type " + type_text(item))
+                        .with_code("E1301").label("reflects a value of type " + bounded(type_text(item)))
                         .help("reflect a value that can be copied out of its scope; copy an array into a list");
                 }
             }
             if (node.text == "proxy" && !result.type_arguments.empty()) {
                 const auto& face = result.type_arguments.front();
                 if (const auto problem = reflection_proxy_problem(program_, face))
-                    throw Diagnostic(at, "the type " + type_text(face) + " cannot be proxied").with_code("E1300")
+                    throw Diagnostic(at, "the type " + bounded(type_text(face)) + " cannot be proxied")
+                        .with_code("E1300")
                         .label(*problem).help("proxy an interface whose requirements are non-generic instance methods");
             }
         }
@@ -1096,6 +1204,12 @@ private:
     std::map<SymbolId, std::size_t> body_of_;
     std::map<std::string, SymbolId> instances_;
     std::map<SymbolId, std::size_t> instance_depth_;
+    // The parts of each instance's type: itself and its type arguments at
+    // any depth, an instance among them by its own count.
+    std::map<SymbolId, std::size_t> instance_parts_;
+    // For each instance: its generic, and the instance whose copy created
+    // it (no_symbol from non-generic code).
+    std::map<SymbolId, std::pair<SymbolId, SymbolId>> instantiated_by_;
     std::map<SymbolId, std::pair<SymbolId, std::vector<IrType>>> instance_of_;
     std::map<SymbolId, std::map<SymbolId, SymbolId>> member_map_;
     // Methods of class instances not copied yet, and where each instance's

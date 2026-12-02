@@ -676,37 +676,44 @@ constructor evaluates its fields in written order, even when named arguments
 are reordered. The payload belongs to the selected variant and is read through
 a match. An enum with payloads has no built-in equality or numeric cast.
 
-<!-- example: check -->
+A payload may hold the enum itself, directly or through tuples and other
+enums, so a tree needs no link class:
+
+<!-- example: run -->
 ```neura
-let TreeLink = class (
-    export last tree: Tree;
+let console = import:Std.Io.Console;
+let program = import:Std.Program;
 
-    export let init = func(value: Tree) {
-        tree = value;
-    };
-);
+let Tree = enum (Empty, Leaf(int), Branch { left: Tree, right: Tree });
 
-let Tree = enum (Empty, Leaf(int), Branch { left: TreeLink, right: TreeLink });
-
-let sum = func(tree: Tree) -> int {
-    return match (tree) {
-        Tree.Empty => 0,
-        Tree.Leaf(value) => value,
-        Tree.Branch { left, right } => sum(left.tree) + sum(right.tree),
-    };
+let sum = func(tree: Tree) -> int => match (tree) {
+    Tree.Empty => 0,
+    Tree.Leaf(value) => value,
+    Tree.Branch { left, right } => sum(left) + sum(right),
 };
 
-let tree = Tree.Branch { right: new TreeLink(Tree.Leaf(2)), left: new TreeLink(Tree.Leaf(1)) };
+let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let tree = Tree.Branch { right: Tree.Leaf(2), left: Tree.Branch { left: Tree.Leaf(1), right: Tree.Empty } };
+        console.print_line(sum(tree).to_string());
+        console.print_line(tree.to_string());
+        return program.ExitCode.Ok;
+    };
+);
+```
+
+```text
+3
+Branch{left: Branch{left: Leaf(1), right: Empty}, right: Leaf(2)}
 ```
 
 A payload enum is stored inline, as a tuple is: a value is a `uint32` tag
 and the words of its payloads, wherever it lives, and copying it copies those
-words. An enum therefore cannot contain itself, directly or through tuples and
-other enums; that is [E0448](../diagnostics/E0448.md), reported at the
-variant whose payload closes the cycle. Hold the link in a class, which is a
-reference, as `TreeLink` does above, or in a list. An enum's payload words
-are shared among its variants by type, and an enum of more than 64 value
-words is [E0449](../diagnostics/E0449.md). See
+words. A payload that holds its own enum, such as `left` and `right` above,
+is boxed instead ([Recursive enums](#recursive-enums)). An enum's payload
+words are shared among its variants by type, a boxed payload counting as one
+word, and an enum of more than 64 value words is
+[E0449](../diagnostics/E0449.md). See
 [Backend](../Backend.md#tuples-and-enums-are-words).
 
 `match (value)` evaluates the subject once and evaluates only the selected arm.
@@ -739,6 +746,45 @@ let pair = func(a: Light, b: Light) -> int => match ([a, b]) {
     _ => 3,
 };
 ```
+
+### Recursive enums
+
+A payload whose type holds its own enum by value, directly or through tuples
+and other enums, is *boxed*: the enum keeps one word for it, a reference to a
+heap object that holds the payload's words. In `Tree` above, `left` and
+`right` are boxed and `Leaf`'s `int` stays inline. In `A = enum (Stop, X(B))`
+with `B = enum (Y(A), Z(int))`, the payloads of `X` and `Y` are both boxed,
+and in `Expression = enum (Number(int), Sum([Expression, Expression]))` the
+tuple of `Sum` is one box. Every other payload stays inline. The compiler
+decides after generic code is specialized, so `Optional<Tree>` inside `Tree`
+is decided for that instance, and the choice depends only on the types, not
+on the order of the declarations or files. Before 0.3.1 such an enum was
+[E0448](../diagnostics/E0448.md).
+
+A box is written once, while its value is built, and never again, so a
+recursive enum keeps value semantics. Copying, passing, returning or storing a
+value copies its words and shares its boxes, and no operation can tell: an
+enum with payloads has no `==` and no identity, and `===`, `hash_code` and
+`to_string` read through the boxes, giving the results of the same value
+stored inline. A constructor evaluates its payloads in written order and then
+allocates one box for each boxed payload, which `--max-heap-cells` counts as
+it counts any allocation. Matching on a boxed payload reads its box.
+
+Building, matching and copying a value take the same steps at any depth, and
+a loop over a long chain of values adds no frames. A function that recurses
+over the value, including `===`, `hash_code` and `to_string`, adds frames for
+each level it visits, so a value deeper than the frame limit (`--max-frames`,
+10,000 by default) ends in the frame-limit trap, the same one in every tier.
+
+A box is heap storage, so a boxed payload cannot keep an array, a global one
+included: that is [E0451](../diagnostics/E0451.md) at the construction, as for
+a class field. A list is the owned alternative. A class or a list still links values by reference where sharing is
+wanted. A generic enum whose payload instantiates it with ever larger type
+arguments, such as `Node(E<[T, T]>)` inside `E<T>`, has no finite set of
+instances and is [E0808](../diagnostics/E0808.md). A recursive enum crosses
+between tasks as any payload enum does
+([Concurrency](Concurrency.md#51-transferable-types)), and `derive json`
+still rejects it ([E0590](../diagnostics/E0590.md)).
 
 ## The type any
 

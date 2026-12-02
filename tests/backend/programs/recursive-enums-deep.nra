@@ -1,0 +1,109 @@
+// Deep recursive values: a 100,000-element list and a 20,000-deep tree. Building, walking, copying and dropping
+// them adds no frames and no native recursion, because a box is filled with words that already exist and the
+// collector marks with a work list. Recursion through the program's own functions is bounded by the frame limit
+// as always; recursive-enum-depth.nra in tests/backend/traps shows that trap.
+let console = import:Std.Io.Console;
+let program = import:Std.Program;
+
+let Ints = enum (Nil, Cons(int, Ints));
+let Tree = enum (Leaf(int), Node(Tree, Tree));
+
+let build = func(count: int) -> Ints {
+    let list = Ints.Nil;
+    for (let i in 0 .. count) {
+        list = Ints.Cons(i, list);
+    }
+    return list;
+};
+
+// Sums by a loop, so the depth of the list costs no frames.
+let total = func(list: Ints) -> int64 {
+    let sum: int64 = 0;
+    let cursor = list;
+    let walking = true;
+    while (walking) {
+        match (cursor) {
+            Ints.Cons(head, rest) => {
+                sum += head as int64;
+                cursor = rest;
+            },
+            Ints.Nil => {
+                walking = false;
+            },
+        }
+    }
+    return sum;
+};
+
+let reverse = func(list: Ints) -> Ints {
+    let result = Ints.Nil;
+    let cursor = list;
+    let walking = true;
+    while (walking) {
+        match (cursor) {
+            Ints.Cons(head, rest) => {
+                result = Ints.Cons(head, result);
+                cursor = rest;
+            },
+            Ints.Nil => {
+                walking = false;
+            },
+        }
+    }
+    return result;
+};
+
+let first = func(list: Ints) -> int => match (list) {
+    Ints.Cons(head, _) => head,
+    Ints.Nil => -1,
+};
+
+// A left spine of `depth` nodes, built by a loop, and its depth measured by a loop.
+let spine = func(depth: int) -> Tree {
+    let tree = Tree.Leaf(0);
+    for (let i in 1 .. depth + 1) {
+        tree = Tree.Node(tree, Tree.Leaf(i));
+    }
+    return tree;
+};
+
+let left_depth = func(tree: Tree) -> int {
+    let depth = 0;
+    let cursor = tree;
+    let walking = true;
+    while (walking) {
+        match (cursor) {
+            Tree.Node(left, _) => {
+                depth += 1;
+                cursor = left;
+            },
+            Tree.Leaf(_) => {
+                walking = false;
+            },
+        }
+    }
+    return depth;
+};
+
+let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let list = build(100000);
+        console.print_line("total " + total(list).to_string());
+        // A copy shares the boxes; the reversed list is a new chain of 100,000 boxes.
+        let copy = list;
+        let reversed = reverse(copy);
+        console.print_line("first " + first(list).to_string() + " reversed " + first(reversed).to_string());
+        console.print_line("reversed total " + total(reversed).to_string());
+        // Drop lists while one stays live, so that collections run with a deep chain reachable.
+        for (let round in 0 .. 20) {
+            let garbage = build(10000);
+            if (first(garbage) != 9999) {
+                console.print_line("wrong garbage");
+            }
+        }
+        console.print_line("still " + total(list).to_string());
+        let tree = spine(20000);
+        console.print_line("depth " + left_depth(tree).to_string());
+        return program.ExitCode.Ok;
+    };
+);
