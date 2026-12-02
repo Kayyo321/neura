@@ -11,7 +11,8 @@
 // 3. quic.busy: with a started read pending on a stream, a blocking read and a
 //    second started read both fail with quic.busy; the first read then gets
 //    the client's data.
-// 4. cancel() of a pending started read gives Cancelled.
+// 4. cancel() of a pending started read gives Cancelled, and once wait() has
+//    returned that, the stream's read direction is free again.
 let channels = import:Std.Concurrent.Channel;
 let config = import:Std.Net.Quic.QuicConfig;
 let connections = import:Std.Net.Quic.QuicConnection;
@@ -116,6 +117,8 @@ let client = func(port: int, certificate: string, written: channels.Sender<int>,
     let _ = go.receive();
     let _ = quiet.write(strings.to_bytes("late"));
     let _ = go.receive();
+    let _ = quiet.write(strings.to_bytes("again"));
+    let _ = go.receive();
     let _ = connection.close();
 };
 
@@ -160,7 +163,7 @@ export let Main = module:program.Entry (
         let endpoint = result.expect<endpoints.QuicEndpoint>(endpoints.bind(any,
             quic_config(tls_settings(true, args[0], args[1]))), "bind");
         let written = channels.open<int>(Chunks);
-        let go = channels.open<int>(2);
+        let go = channels.open<int>(3);
         let notes = channels.open<string>(4);
         scope {
             last accepting = quic_pending.start_accept(endpoint);
@@ -180,7 +183,11 @@ export let Main = module:program.Entry (
             last cancelled = quic_pending.start_read(quiet, 64);
             cancelled.cancel();
             console.print_line("a cancelled started read: " .. text_of(cancelled.wait()));
+            // The provider frees the direction when it settles the cancel,
+            // before wait() returns Cancelled: a read right after it is not busy.
             go[0].send(2);
+            console.print_line("a read after the cancelled one was waited: " .. text_of(quiet.read(64)));
+            go[0].send(3);
         }
         notes[2].close();
         match (notes[1].receive()) {
