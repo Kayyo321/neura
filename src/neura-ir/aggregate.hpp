@@ -21,16 +21,19 @@ inline bool has_enum_payload(const IrProgram& program, SymbolId enumeration) {
 // value or behind a collection, revisits the same declaration with the same
 // argument capabilities: a declaration being decided is assumed to support
 // them, and every part must. Each declaration is decided once per question,
-// as the storage check decides a group of enums (storage.cpp): a `false` is
-// final and drops the answers that assumed the declaration it decides; a
-// `true` is final when it relied on no declaration still being decided
-// before it, and then makes final every answer given while deciding it.
+// as Tarjan's algorithm finds a strongly connected group: each declaration
+// gets the next number of a counter that never goes back, so an answer that
+// assumed a declaration names it by a number no other declaration reuses. A
+// `false` is final and drops the answers given while deciding the
+// declaration it decides; a `true` is final when it assumed no declaration
+// numbered before it (it is the root of its group), and then makes final
+// every answer given while deciding it.
 inline bool supports_value_members(const IrProgram& program, const IrType& type) {
     using Bindings = std::map<SymbolId, bool>;
     using Node = std::pair<SymbolId, std::vector<bool>>;
     constexpr auto none = static_cast<std::size_t>(-1);
-    // An answer, and the position of the earliest declaration still being
-    // decided that it assumed (none if it assumed nothing).
+    // An answer, and the number of the earliest declaration still open that
+    // it assumed (none if it assumed nothing).
     struct Answer {
         bool value;
         std::size_t low;
@@ -43,6 +46,7 @@ inline bool supports_value_members(const IrProgram& program, const IrType& type)
     std::map<Node, std::size_t> deciding;
     std::map<Node, Provisional> provisional;
     std::size_t clock = 0;
+    std::size_t next_number = 0;
     const auto supports = [&](const auto& self, const IrType& item, const Bindings& bindings) -> Answer {
         switch (item.kind) {
         case TypeKind::Void:
@@ -72,7 +76,7 @@ inline bool supports_value_members(const IrProgram& program, const IrType& type)
                 return {true, std::min(low, found->second)};
             if (const auto found = provisional.find(node); found != provisional.end())
                 return {true, std::min(low, found->second.low)};
-            const auto position = deciding.size();
+            const auto position = next_number++;
             const auto start = clock;
             deciding.emplace(node, position);
             std::size_t own = none;

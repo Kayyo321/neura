@@ -4,6 +4,7 @@
 // enums"). Each case lowers and specializes a program from
 // tests/ir-optimization/containment and checks the cycles it closes, the
 // payloads that break them, and the value layouts with those payloads boxed.
+#include "neura-ir/aggregate.hpp"
 #include "neura-ir/containment.hpp"
 #include "neura-ir/inline_limit.hpp"
 #include "neura-ir/specialize.hpp"
@@ -11,6 +12,8 @@
 #include "support.hpp"
 
 #include <algorithm>
+#include <map>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -244,6 +247,246 @@ NEURA_TEST(structure, containment_of_the_backend_programs) {
                 std::string("recursive-enum-layers.nra | recursive-enum.nra | recursive-enums-deep.nra | "
                             "recursive-enums-tasks.nra | recursive-enums.nra"),
                 "the programs that declare an enum that contains itself");
+}
+
+// supports_value_members as it was before it decided each enum once
+// (e25b7073): it follows every simple path, so it is exponential in a large
+// group of enums, but its answers are the reference the new function must
+// keep. Test-only.
+bool exhaustive_supports_value_members(const IrProgram& program, const IrType& type) {
+    using Bindings = std::map<SymbolId, bool>;
+    std::set<std::pair<SymbolId, std::vector<bool>>> seen;
+    const auto supports = [&](const auto& self, const IrType& item, const Bindings& bindings) -> bool {
+        switch (item.kind) {
+        case TypeKind::Void:
+        case TypeKind::Module:
+        case TypeKind::Callable:
+        case TypeKind::Any:
+            return false;
+        case TypeKind::TypeParameter: {
+            const auto found = bindings.find(item.symbol);
+            return found == bindings.end() || found->second;
+        }
+        case TypeKind::Enum: {
+            if (item.symbol >= program.symbols.size()) return false;
+            const auto& parameters = program.symbols[item.symbol].generics;
+            Bindings inner;
+            std::vector<bool> capabilities;
+            for (std::size_t i = 0; i < parameters.size() && i < item.arguments.size(); ++i) {
+                const bool available = self(self, item.arguments[i], bindings);
+                inner.emplace(parameters[i], available);
+                capabilities.push_back(available);
+            }
+            const auto [entry, inserted] = seen.emplace(item.symbol, capabilities);
+            if (!inserted) return true;
+            for (const auto& variant : program.symbols) {
+                if (variant.kind != SymbolKind::Variant || variant.owner != item.symbol) continue;
+                for (const auto& payload : variant.payload_types)
+                    if (!self(self, payload, inner)) {
+                        seen.erase(entry);
+                        return false;
+                    }
+            }
+            seen.erase(entry);
+            return true;
+        }
+        case TypeKind::Array:
+        case TypeKind::List:
+        case TypeKind::Tuple:
+            return std::ranges::all_of(item.arguments, [&](const IrType& part) { return self(self, part, bindings); });
+        default:
+            return true;
+        }
+    };
+    return supports(supports, type, {});
+}
+
+SymbolId enum_named(const IrProgram& program, std::string_view name) {
+    SymbolId found = no_symbol;
+    for (SymbolId id = 0; id < program.symbols.size(); ++id)
+        if (program.symbols[id].kind == SymbolKind::Enum && program.symbols[id].name == name) {
+            check(found == no_symbol, "one enum is named " + std::string(name));
+            found = id;
+        }
+    check(found != no_symbol, "an enum is named " + std::string(name));
+    return found;
+}
+
+// RULINGS-04: deciding the argument J numbers K and P; K becomes provisional
+// and leaves the stack, and M, decided next, must not take K's number and be
+// decided true for good. M holds P, which holds K, which holds J, which holds
+// a function value.
+NEURA_TEST(structure, value_members_do_not_reuse_an_open_declaration_number) {
+    const auto program = lower_files({environment.source_dir / "tests" / "ir-optimization" / "containment" /
+                                      "stale-position.nra"});
+    const auto of = [&](std::string_view name, std::vector<IrType> arguments = {}) {
+        return IrType{TypeKind::Enum, std::string(name), enum_named(program, name), std::move(arguments)};
+    };
+    const auto question = of("H", {of("J"), of("M")});
+    check(!exhaustive_supports_value_members(program, question), "the exhaustive walk rejects H<J, M>");
+    check(!supports_value_members(program, question), "H<J, M> supports no value members");
+    for (const auto* name : {"J", "K", "P", "M"})
+        check(!supports_value_members(program, of(name)), std::string(name) + " supports no value members");
+    check(supports_value_members(program, of("Plain")), "Plain, recursive without a function value, supports them");
+    check(supports_value_members(program, of("H", {of("J"), of("Plain")})), "H<J, Plain> does: X is unused");
+}
+
+// A random program of up to eight enums, some generic (a parameter may be
+// unused), whose payloads are scalars, function values, type parameters,
+// other enums with type arguments, lists, arrays and tuples.
+struct RandomPrograms {
+    std::mt19937 random;
+
+    std::size_t below(std::size_t n) { return std::uniform_int_distribution<std::size_t>(0, n - 1)(random); }
+
+    // In a dense program most payloads are other enums, so groups of enums
+    // that hold one another are common, with an occasional function value.
+    bool dense = false;
+
+    IrType make(IrProgram& program, const std::vector<SymbolId>& enums, const std::vector<SymbolId>& parameters,
+                int depth) {
+        if (dense && depth > 0) {
+            const auto roll = below(20);
+            if (roll == 0) return {TypeKind::Callable, "func", no_symbol, {}};
+            if (roll == 1) return {TypeKind::Integer, "int32", no_symbol, {}};
+            const auto target = enums[below(enums.size())];
+            IrType result{TypeKind::Enum, program.symbols[target].name, target, {}};
+            for (std::size_t i = 0; i < program.symbols[target].generics.size(); ++i)
+                result.arguments.push_back(make(program, enums, parameters, 0));
+            return result;
+        }
+        const auto choice = below(depth > 0 ? 10 : 4);
+        switch (choice) {
+        case 0: return {TypeKind::Integer, "int32", no_symbol, {}};
+        case 1: return below(4) == 0 ? IrType{TypeKind::Callable, "func", no_symbol, {}}
+                                     : IrType{TypeKind::String, "string", no_symbol, {}};
+        case 2:
+        case 3:
+            if (!parameters.empty()) {
+                const auto parameter = parameters[below(parameters.size())];
+                return {TypeKind::TypeParameter, program.symbols[parameter].name, parameter, {}};
+            }
+            return {TypeKind::Integer, "int32", no_symbol, {}};
+        case 4:
+        case 5:
+        case 6: {
+            const auto target = enums[below(enums.size())];
+            IrType result{TypeKind::Enum, program.symbols[target].name, target, {}};
+            for (std::size_t i = 0; i < program.symbols[target].generics.size(); ++i)
+                result.arguments.push_back(make(program, enums, parameters, depth - 1));
+            return result;
+        }
+        case 7: return {TypeKind::List, "list", no_symbol, {make(program, enums, parameters, depth - 1)}};
+        case 8: return {TypeKind::Array, "array", no_symbol, {make(program, enums, parameters, depth - 1)}};
+        default:
+            return {TypeKind::Tuple, "tuple", no_symbol,
+                    {make(program, enums, parameters, depth - 1), make(program, enums, parameters, depth - 1)}};
+        }
+    }
+
+    // The program, and the questions to ask about it.
+    std::pair<IrProgram, std::vector<IrType>> next() {
+        IrProgram program;
+        std::vector<SymbolId> enums;
+        dense = below(2) == 0;
+        const auto count = 1 + below(8);
+        for (std::size_t i = 0; i < count; ++i) {
+            IrSymbol item{};
+            item.kind = SymbolKind::Enum;
+            item.name = "E" + std::to_string(i);
+            program.symbols.push_back(item);
+            const auto id = program.symbols.size() - 1;
+            enums.push_back(id);
+            const auto generics = below(3) == 0 ? 1 + below(2) : 0;
+            for (std::size_t g = 0; g < generics; ++g) {
+                IrSymbol parameter{};
+                parameter.kind = SymbolKind::TypeParameter;
+                parameter.name = "T" + std::to_string(g);
+                parameter.owner = id;
+                program.symbols.push_back(parameter);
+                program.symbols[id].generics.push_back(program.symbols.size() - 1);
+            }
+        }
+        for (const auto id : enums) {
+            const auto parameters = program.symbols[id].generics;
+            const auto variants = 1 + below(3);
+            for (std::size_t v = 0; v < variants; ++v) {
+                IrSymbol variant{};
+                variant.kind = SymbolKind::Variant;
+                variant.name = "V" + std::to_string(v);
+                variant.owner = id;
+                const auto payloads = below(4);
+                for (std::size_t p = 0; p < payloads; ++p)
+                    variant.payload_types.push_back(make(program, enums, parameters, 2));
+                program.symbols.push_back(variant);
+            }
+        }
+        std::vector<IrType> questions;
+        for (std::size_t q = 0; q < 4; ++q) questions.push_back(make(program, enums, {}, 3));
+        // Q<X, Y, Z> = enum (V(Z)): one question decides several enums in
+        // turn, so an enum decided while deciding an earlier argument is met
+        // again (the shape of H<J, M> in RULINGS-04).
+        IrSymbol asker{};
+        asker.kind = SymbolKind::Enum;
+        asker.name = "Q";
+        program.symbols.push_back(asker);
+        const auto q_id = program.symbols.size() - 1;
+        for (const auto* name : {"X", "Y", "Z"}) {
+            IrSymbol parameter{};
+            parameter.kind = SymbolKind::TypeParameter;
+            parameter.name = name;
+            parameter.owner = q_id;
+            program.symbols.push_back(parameter);
+            program.symbols[q_id].generics.push_back(program.symbols.size() - 1);
+        }
+        IrSymbol carried{};
+        carried.kind = SymbolKind::Variant;
+        carried.name = "V";
+        carried.owner = q_id;
+        carried.payload_types.push_back({TypeKind::TypeParameter, "Z", program.symbols[q_id].generics.back(), {}});
+        program.symbols.push_back(carried);
+        for (std::size_t q = 0; q < 6; ++q) {
+            IrType question{TypeKind::Enum, "Q", q_id, {}};
+            for (std::size_t i = 0; i < 3; ++i) {
+                const auto target = enums[below(enums.size())];
+                question.arguments.push_back(program.symbols[target].generics.empty()
+                                                 ? IrType{TypeKind::Enum, program.symbols[target].name, target, {}}
+                                                 : make(program, enums, {}, 1));
+            }
+            questions.push_back(question);
+        }
+        for (const auto id : enums) {
+            IrType question{TypeKind::Enum, program.symbols[id].name, id, {}};
+            for (std::size_t i = 0; i < program.symbols[id].generics.size(); ++i)
+                question.arguments.push_back(make(program, enums, {}, 1));
+            questions.push_back(question);
+        }
+        return {std::move(program), std::move(questions)};
+    }
+};
+
+// The new supports_value_members against the exhaustive walk on seeded
+// random programs: every answer must agree.
+NEURA_TEST(structure, value_members_agree_with_the_exhaustive_walk) {
+    std::size_t asked = 0;
+    std::size_t supported = 0;
+    for (const unsigned seed : {1u, 2u, 3u, 4u}) {
+        RandomPrograms programs{std::mt19937(seed)};
+        for (int round = 0; round < 10000; ++round) {
+            const auto [program, questions] = programs.next();
+            for (const auto& question : questions) {
+                const auto expected = exhaustive_supports_value_members(program, question);
+                if (supports_value_members(program, question) != expected)
+                    fail("seed " + std::to_string(seed) + " round " + std::to_string(round) +
+                         ": the answers differ for a question whose exhaustive answer is " +
+                         (expected ? "true" : "false"));
+                ++asked;
+                supported += expected;
+            }
+        }
+    }
+    check(asked > 10000, "the comparison asks enough questions");
+    check(supported > asked / 10 && supported < asked - asked / 10, "both answers occur often");
 }
 
 } // namespace
