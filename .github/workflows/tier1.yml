@@ -477,11 +477,13 @@ jobs:
             ForEach-Object { "Server components: $($_.Line)" } | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
       - name: Configure
         run: cmake --preset windows-msvc-tls -DNEURA_TEST_TIMEOUT_SCALE=12
+      # FindOpenSSL on MSVC caches the libraries as SSL_EAY_RELEASE and
+      # LIB_EAY_RELEASE; OPENSSL_SSL_LIBRARY is an ordinary variable there.
       - name: Require the pinned server components
         shell: pwsh
         run: |
           $status = 0
-          foreach ($entry in 'OPENSSL_SSL_LIBRARY', 'OPENSSL_CRYPTO_LIBRARY', 'OPENSSL_INCLUDE_DIR', 'NEURA_NGHTTP2_LIBRARY') {
+          foreach ($entry in 'SSL_EAY_RELEASE', 'LIB_EAY_RELEASE', 'OPENSSL_INCLUDE_DIR', 'NEURA_NGHTTP2_LIBRARY') {
             $line = Select-String -LiteralPath build-windows-msvc-tls/CMakeCache.txt -Pattern "^${entry}:[A-Z]*=(.*)$"
             $value = if ($line) { $line.Matches[0].Groups[1].Value } else { '' }
             "${entry}: $value"
