@@ -1,4 +1,4 @@
-error[E0452]: reference to a local stored in a boxed payload
+error[E0452]: reference to a local stored in a boxed payload (held in a value of type 'Chain')
   --> $DIR/reference-in-boxed-payload.nra:13:21
    |
 12 |         let local: int = 41;

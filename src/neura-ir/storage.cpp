@@ -6,11 +6,14 @@
 #include "pointer_safety.hpp"
 
 #include "reference_storage.hpp"
+#include "host_binding.hpp"
 #include "kernel_signature.hpp"
 #include "scheduler_ops.hpp"
 #include "util/source_map.hpp"
 
 #include <algorithm>
+#include <functional>
+#include <optional>
 #include <stdexcept>
 #include <cstdlib>
 #include <map>
@@ -782,6 +785,7 @@ private:
             escape.storage = origin.span;
         }
         escape.target = target;
+        escape.value_type = value.type;
         out_.escapes.push_back(std::move(escape));
     }
 
@@ -1470,10 +1474,154 @@ std::set<const IrNode*> retained_view_arrays(const IrProgram& program) {
     return result;
 }
 
+namespace {
+
+std::string type_display(const IrProgram& program, const IrType& type) {
+    if ((type.kind == TypeKind::Array || type.kind == TypeKind::List) && type.arguments.size() == 1)
+        return type_display(program, type.arguments.front()) + (type.kind == TypeKind::Array ? "[]" : "[list]");
+    if (type.kind == TypeKind::Tuple) {
+        std::string text = "[";
+        for (std::size_t i = 0; i < type.arguments.size(); ++i)
+            text += (i ? ", " : "") + type_display(program, type.arguments[i]);
+        return text + "]";
+    }
+    std::string text = valid(program, type.symbol) && (type.kind == TypeKind::Enum || type.kind == TypeKind::Object)
+                           ? program.symbols[type.symbol].name
+                           : type.name;
+    if (!type.arguments.empty()) {
+        text += "<";
+        for (std::size_t i = 0; i < type.arguments.size(); ++i)
+            text += (i ? ", " : "") + type_display(program, type.arguments[i]);
+        text += ">";
+    }
+    return text.size() > 120 ? text.substr(0, 117) + "..." : text;
+}
+
+bool library_code(const IrProgram& program, SymbolId owner) {
+    const auto file = source_file(program, owner);
+    return file != no_symbol && !program.symbols[file].library_path.empty();
+}
+
+bool mentions(const IrType& type, SymbolId symbol) {
+    if (type.symbol == symbol) return true;
+    return std::ranges::any_of(type.arguments, [&](const IrType& item) { return mentions(item, symbol); });
+}
+
+// Where the program's own code reaches the standard-library function
+// `owner`: the nearest call of it outside the library, or else the first
+// node of the program whose type is the library instance that owns it (a
+// method copied for dispatch may never be called). Nothing when neither
+// exists.
+std::optional<Span> user_site(const IrProgram& program, SymbolId owner) {
+    std::map<SymbolId, std::vector<std::pair<SymbolId, Span>>> callers;
+    const std::function<void(SymbolId, const std::vector<IrNode>&)> walk = [&](SymbolId body,
+                                                                              const std::vector<IrNode>& nodes) {
+        for (const auto& node : nodes) {
+            if ((node.op == IrOp::Call || node.op == IrOp::VirtualCall || node.op == IrOp::Allocate) &&
+                valid(program, node.symbol))
+                callers[node.symbol].emplace_back(body, node.span);
+            for (const auto* region : {&node.operands, &node.body, &node.alternative}) walk(body, *region);
+        }
+    };
+    for (const auto& body : program.bodies) walk(body.owner, body.instructions);
+    std::vector<SymbolId> pending{owner};
+    std::set<SymbolId> seen{owner};
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        const auto found = callers.find(pending[i]);
+        if (found == callers.end()) continue;
+        for (const auto& [caller, span] : found->second) {
+            if (!library_code(program, caller) && !span.file.empty()) return span;
+            if (seen.insert(caller).second) pending.push_back(caller);
+        }
+    }
+    const auto instance = valid(program, owner) ? program.symbols[owner].owner : no_symbol;
+    if (!valid(program, instance)) return std::nullopt;
+    std::optional<Span> first;
+    const std::function<void(const std::vector<IrNode>&)> find = [&](const std::vector<IrNode>& nodes) {
+        for (const auto& node : nodes) {
+            if (first) return;
+            if (mentions(node.type, instance) && !node.span.file.empty()) {
+                first = node.span;
+                return;
+            }
+            for (const auto* region : {&node.operands, &node.body, &node.alternative}) find(*region);
+        }
+    };
+    for (const auto& body : program.bodies) {
+        if (first) break;
+        if (!library_code(program, body.owner)) find(body.instructions);
+    }
+    return first;
+}
+
+bool reference_escape(EscapeKind kind) {
+    switch (kind) {
+    case EscapeKind::ReferenceReturned:
+    case EscapeKind::ReferenceInField:
+    case EscapeKind::ReferenceCapturedByClosure:
+    case EscapeKind::ReferenceRetainedByCall:
+    case EscapeKind::ReferenceInListElement:
+    case EscapeKind::ReferenceInBoxedPayload:
+    case EscapeKind::ReferenceAssignedToOuterBinding:
+    case EscapeKind::ReferenceInLongerLivedElement:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool array_escape(EscapeKind kind) {
+    switch (kind) {
+    case EscapeKind::ArrayReturnedBorrowed:
+    case EscapeKind::ArrayInField:
+    case EscapeKind::ArrayInGlobal:
+    case EscapeKind::ArrayInListElement:
+    case EscapeKind::ArrayRetainedByCall:
+    case EscapeKind::ArrayCapturedByClosure:
+    case EscapeKind::ArrayInBoxedPayload:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// An escape inside the standard library, reached from the program with a
+// type argument that is, or holds, an array or a borrow: reported where the
+// program uses it, with the library's operation as a secondary label.
+std::optional<Diagnostic> library_escape(const IrProgram& program, const StorageEscape& escape) {
+    if (!library_code(program, escape.function)) return std::nullopt;
+    const bool reference = reference_escape(escape.kind);
+    if (!reference && !array_escape(escape.kind)) return std::nullopt;
+    const auto site = user_site(program, escape.function);
+    if (!site) return std::nullopt;
+    const auto type = type_display(program, escape.value_type);
+    const bool itself = reference ? is_primitive_reference(escape.value_type) : escape.value_type.kind == TypeKind::Array;
+    const auto what = reference ? (itself ? "is a borrow" : "holds a borrow") : (itself ? "is an array" : "holds an array");
+    auto diagnostic = Diagnostic(*site, "the standard library would keep or return a value of type '" + type + "', which " +
+                                            what + ", beyond its owner's lifetime")
+                          .with_code(reference ? "E0452" : "E0451")
+                          .label("this use instantiates library code with '" + type + "'");
+    const bool returned = escape.kind == EscapeKind::ReferenceReturned || escape.kind == EscapeKind::ArrayReturnedBorrowed;
+    diagnostic.label(escape.operation, returned ? "the library returns the value here, without creating it"
+                                                : "the library keeps the value here");
+    diagnostic.note("a value that " + std::string(reference ? "holds a borrow" : "holds an array") +
+                    " obeys the same rules as the " + (reference ? "borrow" : "array") + " itself, in library code too");
+    return diagnostic.help(reference ? "hold the value itself rather than a borrow of it, or keep the borrow in a type "
+                                       "that this generic does not store or return"
+                                     : "use a list, which library containers may keep");
+}
+
+} // namespace
+
 void check_storage(const IrProgram& program, StorageStage stage) {
     const auto escapes = find_storage_escapes(program, stage);
     for (const auto& escape : escapes) {
-        const auto message = std::string(describe_escape_kind(escape.kind));
+        if (auto diagnostic = library_escape(program, escape)) throw *diagnostic;
+        auto message = std::string(describe_escape_kind(escape.kind));
+        // A value that holds a borrow, rather than one, is named.
+        if (reference_escape(escape.kind) && escape.value_type.kind != TypeKind::Void &&
+            !is_primitive_reference(escape.value_type))
+            message += " (held in a value of type '" + type_display(program, escape.value_type) + "')";
         const auto with_rebuild_hint = [&](Diagnostic result) {
             if (!escape.operation.file.empty() && !escape.operation.file.starts_with('<') &&
                 !SourceMap::global().find(escape.operation.file))

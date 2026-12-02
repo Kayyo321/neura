@@ -1,4 +1,4 @@
-error[E0452]: reference to a local stored in a field or global
+error[E0452]: reference to a local stored in a field or global (held in a value of type 'Slot')
   --> $DIR/reference-in-payload-field.nra:13:9
    |
 12 |         let local: int = 41;

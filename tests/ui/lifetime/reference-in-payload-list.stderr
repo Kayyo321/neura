@@ -1,4 +1,4 @@
-error[E0452]: reference to a local stored in a list element
+error[E0452]: reference to a local stored in a list element (held in a value of type 'Slot')
  --> $DIR/reference-in-payload-list.nra:9:5
   |
 7 |     let local: int = 41;

@@ -226,6 +226,9 @@ struct StorageEscape {
     SymbolId symbol = no_symbol;
     // Where the value goes: the field, global or outer binding.
     SymbolId target = no_symbol;
+    // The type of the value that escapes, which may hold the array or the
+    // borrow rather than be one.
+    IrType value_type{};
 };
 
 // Every escape in the bodies of `program`, in body order. `stage` says whether
