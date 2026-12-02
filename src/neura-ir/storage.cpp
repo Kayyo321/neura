@@ -1,5 +1,8 @@
 #include "storage.hpp"
 
+#include "aggregate.hpp"
+#include "containment.hpp"
+
 #include "pointer_safety.hpp"
 
 #include "reference_storage.hpp"
@@ -104,6 +107,13 @@ public:
     // What the analysis follows: an array, or a primitive reference.
     bool tracked(const IrType& type) const { return holds_array(type) || is_primitive_reference(type); }
 
+    // True when payload `payload` of `variant` is stored in a heap box: its
+    // type holds its own enum by value (containment.hpp, recursive_payloads).
+    bool boxed(SymbolId variant, std::size_t payload) const {
+        if (!boxed_) boxed_ = recursive_payloads(program_);
+        return boxed_->contains(RecursivePayload{variant, payload});
+    }
+
 private:
     // An enum's own facts: whether a payload is or holds an array outside
     // any enum, and the enums its payloads hold by value.
@@ -179,6 +189,7 @@ private:
     std::set<SymbolId> on_stack_;
     std::size_t next_ = 0;
     std::map<SymbolId, bool> memo_;
+    mutable std::optional<std::set<RecursivePayload>> boxed_;
 };
 
 // -- Origins -----------------------------------------------------------------
@@ -926,6 +937,18 @@ private:
         case IrOp::Spawn:
             if (!node.operands.empty()) task_closure(node.operands.front());
             break;
+        case IrOp::EnumConstruct:
+            // A boxed payload is kept in a heap object, as a class field is,
+            // so it may not keep an activation array (docs/lang/Types.md,
+            // "Recursive enums").
+            if (known(node.symbol)) {
+                const auto order = enum_field_order(node.text, node.operands.size());
+                for (std::size_t i = 0; order && i < node.operands.size(); ++i) {
+                    if (facts_.boxed(node.symbol, (*order)[i]))
+                        arrays_into(EscapeKind::ArrayInBoxedPayload, node, node.operands[i], scope);
+                }
+            }
+            break;
         case IrOp::SchedulerCall: scheduler(node, scope); break;
         case IrOp::Return: returned(node, scope); break;
         default: break;
@@ -1294,6 +1317,7 @@ std::string_view describe_escape_kind(EscapeKind kind) {
     case EscapeKind::ClosureNeedsOwnership: return "escaping closure requires new func";
     case EscapeKind::BoundNeedsOwnership: return "escaping bound method requires new bound";
     case EscapeKind::GeneratorNeedsOwnership: return "escaping capturing generator requires new iterator";
+    case EscapeKind::ArrayInBoxedPayload: return "array stored in a boxed payload";
     }
     return "";
 }
@@ -1411,6 +1435,12 @@ void check_storage(const IrProgram& program, StorageStage stage) {
             diagnostic.label("its state keeps the captures after the call that creates it");
             diagnostic.suggest("construct an owned generator", start, "new ", Applicability::MachineApplicable);
             throw diagnostic.help("write 'new iterator(...) -> T { ... }', or capture nothing");
+        }
+        case EscapeKind::ArrayInBoxedPayload: {
+            auto diagnostic = with_rebuild_hint(Diagnostic(escape.operation, message).with_code("E0451"));
+            diagnostic.label("this payload holds its own enum, so it is kept on the heap");
+            if (!escape.storage.file.empty()) diagnostic.label(escape.storage, "array storage originates here");
+            throw diagnostic.help("keep the array within its owner's lifetime, or use an explicitly constructed list");
         }
         default: {
             auto diagnostic = with_rebuild_hint(Diagnostic(escape.operation, message).with_code("E0451"));
