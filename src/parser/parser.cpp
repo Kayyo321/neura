@@ -27,6 +27,7 @@ public:
             return value;
         } catch (const nesting::NestingExceeded& error) {
             if (!parsing_.outermost()) throw;
+            deep_stack::finish_unwind();
             throw error.diagnostic;
         }
     }
@@ -62,6 +63,7 @@ public:
                 // The nesting limit ends the parse: what follows is still
                 // inside the construct that passed it (E0809).
                 if (!parsing_.outermost()) throw;
+                deep_stack::finish_unwind();
                 errors_.push_back(error.diagnostic);
                 break;
             }
@@ -3375,12 +3377,16 @@ void exceeded(const Span& at) {
 }
 
 Level::Level(const Span& at) : outer_(state.peak) {
-    if (state.depth >= limits::syntax_nesting) exceeded(at);
+    if (state.depth >= limits::syntax_nesting) {
+        deep_stack::prepare_unwind();
+        exceeded(at);
+    }
     ++state.depth;
     state.peak = state.depth;
 }
 
 Level::~Level() {
+    deep_stack::during_unwind();
     --state.depth;
     if (outer_ > state.peak) state.peak = outer_;
 }
@@ -3388,11 +3394,15 @@ Level::~Level() {
 Window::Window() : outer_(state.peak) { state.peak = state.depth; }
 
 Window::~Window() {
+    deep_stack::during_unwind();
     if (outer_ > state.peak) state.peak = outer_;
 }
 
 void wrap(const Span& at) {
-    if (state.peak >= limits::syntax_nesting) exceeded(at);
+    if (state.peak >= limits::syntax_nesting) {
+        deep_stack::prepare_unwind();
+        exceeded(at);
+    }
     ++state.peak;
 }
 
@@ -3429,6 +3439,7 @@ TemplateForHead parse_template_for_head(const std::vector<Token>& tokens, std::v
         return parser.template_for_head();
     } catch (const nesting::NestingExceeded& error) {
         if (!parser.outermost()) throw;
+        deep_stack::finish_unwind();
         throw error.diagnostic;
     }
 }

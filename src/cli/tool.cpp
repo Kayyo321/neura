@@ -1,7 +1,6 @@
 #include "tool.hpp"
 
 #include "platform/host_memory.hpp"
-#include "util/deep_stack.hpp"
 
 #include <cerrno>
 #include <cstdlib>
@@ -42,8 +41,6 @@ struct CompilerWork {
 };
 
 void run_compiler_work(CompilerWork& work) {
-    char top = 0;
-    deep_stack::set_top(&top);
     try {
         work.status = (*work.body)();
     } catch (...) {
