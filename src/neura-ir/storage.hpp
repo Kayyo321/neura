@@ -55,6 +55,16 @@ std::string_view describe_storage_class(StorageClass storage);
 // other kind of symbol.
 std::optional<StorageClass> storage_class(const IrProgram& program, SymbolId symbol);
 
+// What the storage check follows in a value of `type`: whether it is or holds
+// an array, and whether it is or holds a primitive reference (&T), through
+// tuples, array elements, enum payloads (decided per group of enums that hold
+// one another) and type arguments. For tests of that walk.
+struct HeldStorage {
+    bool array = false;
+    bool reference = false;
+};
+HeldStorage held_storage(const IrProgram& program, const IrType& type);
+
 // -- Owners of fresh arrays --------------------------------------------------
 
 // Where a node sits: Function is the instruction list of the body, and the
@@ -192,6 +202,8 @@ enum class EscapeKind : std::uint8_t {
     BoundNeedsOwnership,        // a bound receiver escapes its activation
     GeneratorNeedsOwnership,    // a capturing generator escapes its activation (E0479)
     ArrayInBoxedPayload,        // kept in the heap box of a recursive enum's payload
+    ReferenceInListElement,     // a borrow of frame storage stored in a list element (E0452)
+    ReferenceInBoxedPayload,    // a borrow of frame storage kept in a recursive enum's payload box (E0452)
 };
 
 std::string_view describe_escape_kind(EscapeKind kind);
