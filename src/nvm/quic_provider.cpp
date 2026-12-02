@@ -51,6 +51,11 @@
 #ifdef NEURA_NVM_TLS
 #ifdef _WIN32
 #include "platform/windows.hpp"
+
+#include <mstcpip.h>
+#ifndef SIO_UDP_NETRESET
+#define SIO_UDP_NETRESET _WSAIOW(IOC_VENDOR, 15)
+#endif
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -67,6 +72,22 @@ namespace neura::nvm::provider {
 
 #if defined(NEURA_NVM_TLS) && !defined(OPENSSL_NO_QUIC)
 namespace {
+
+#ifdef _WIN32
+// A datagram to a port that nothing serves makes Windows fail the socket's
+// next receive with WSAECONNRESET (WSAENETRESET when its time to live ran
+// out), which OpenSSL's datagram BIO would take as a failure of the network
+// path; POSIX reports neither on an unconnected socket. Turn both reports
+// off, as socket_provider.cpp does for Std.Net UDP sockets.
+void ignore_udp_resets(platform::native_socket socket) {
+    for (const DWORD code : {static_cast<DWORD>(SIO_UDP_CONNRESET), static_cast<DWORD>(SIO_UDP_NETRESET)}) {
+        BOOL report = FALSE;
+        DWORD bytes = 0;
+        ::WSAIoctl(socket, code, &report, sizeof report, nullptr, 0, &bytes, nullptr, nullptr);
+    }
+}
+#endif
+
 
 using SteadyClock = std::chrono::steady_clock;
 constexpr std::int64_t none = PendingOperation::no_deadline;
@@ -582,6 +603,9 @@ public:
         if (descriptor < 0) return fail(socket_error());
         shared.socket = static_cast<platform::native_socket>(descriptor);
         platform::set_no_inherit(shared.socket);
+#ifdef _WIN32
+        ignore_udp_resets(shared.socket);
+#endif
         if (BIO_bind(descriptor, address.get(), BIO_SOCK_REUSEADDR) != 1) return fail(socket_error());
         shared.context = SSL_CTX_new(OSSL_QUIC_server_method());
         if (!shared.context || !tls_material::identity(shared.context, certificate, key)) {
@@ -749,6 +773,9 @@ public:
         if (descriptor < 0) return fail(socket_error());
         owned.socket = static_cast<platform::native_socket>(descriptor);
         platform::set_no_inherit(owned.socket);
+#ifdef _WIN32
+        ignore_udp_resets(owned.socket);
+#endif
         BIO* datagram = BIO_new_dgram(descriptor, BIO_NOCLOSE);
         if (!datagram) return fail(host_error::other);
         SSL_set_bio(ssl, datagram, datagram);

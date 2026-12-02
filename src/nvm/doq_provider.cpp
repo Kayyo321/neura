@@ -12,6 +12,11 @@
 #ifdef NEURA_NVM_TLS
 #ifdef _WIN32
 #include "platform/windows.hpp"
+
+#include <mstcpip.h>
+#ifndef SIO_UDP_NETRESET
+#define SIO_UDP_NETRESET _WSAIOW(IOC_VENDOR, 15)
+#endif
 #else
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -27,6 +32,21 @@ namespace neura::nvm::provider {
 namespace {
 
 #if defined(NEURA_NVM_TLS) && !defined(OPENSSL_NO_QUIC)
+#ifdef _WIN32
+// A datagram to a port that nothing serves makes Windows fail the socket's
+// next receive with WSAECONNRESET (WSAENETRESET when its time to live ran
+// out), which OpenSSL's datagram BIO would take as a failure of the network
+// path; POSIX reports neither on an unconnected socket. Turn both reports
+// off, as socket_provider.cpp does for Std.Net UDP sockets.
+void ignore_udp_resets(platform::native_socket socket) {
+    for (const DWORD code : {static_cast<DWORD>(SIO_UDP_CONNRESET), static_cast<DWORD>(SIO_UDP_NETRESET)}) {
+        BOOL report = FALSE;
+        DWORD bytes = 0;
+        ::WSAIoctl(socket, code, &report, sizeof report, nullptr, 0, &bytes, nullptr, nullptr);
+    }
+}
+#endif
+
 using Clock = std::chrono::steady_clock;
 using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
 using Ssl = std::unique_ptr<SSL, decltype(&SSL_free)>;
@@ -181,6 +201,9 @@ HostCompletion exchange(const std::string& host, std::int32_t port, const std::s
     const int descriptor = BIO_socket(BIO_ADDR_family(peer.get()), SOCK_DGRAM, IPPROTO_UDP, BIO_SOCK_NONBLOCK);
     if (descriptor < 0) return fail(socket_error());
     platform::set_no_inherit(static_cast<platform::native_socket>(descriptor));
+#ifdef _WIN32
+    ignore_udp_resets(static_cast<platform::native_socket>(descriptor));
+#endif
     BIO* datagram = BIO_new_dgram(descriptor, BIO_CLOSE);
     if (datagram == nullptr) {
         BIO_closesocket(descriptor);
