@@ -83,6 +83,16 @@ std::string type_text(const IrType& type) {
     return text + ">";
 }
 
+// A type name for a diagnostic: an instance's name holds the names of its
+// arguments, so a long one keeps its start and ends in "...".
+std::string bounded(const std::string& name) {
+    constexpr std::size_t budget = 120;
+    if (name.size() <= budget) return name;
+    auto end = budget - 3;
+    while (end > 0 && (static_cast<unsigned char>(name[end]) & 0xC0) == 0x80) --end;
+    return name.substr(0, end) + "...";
+}
+
 bool concrete(const IrType& type) {
     if (type.kind == TypeKind::TypeParameter) {
         return false;
@@ -312,7 +322,7 @@ private:
         for (const auto& argument : arguments) {
             if (!holds_owner(argument)) continue;
             auto error = Diagnostic(where, "a UniquePointer cannot be a type argument")
-                .with_code("E0466").label("'" + name + "' would hold an owner the compiler cannot follow");
+                .with_code("E0466").label("'" + bounded(name) + "' would hold an owner the compiler cannot follow");
             if (!origin.span.file.empty() && origin.span.offset != where.offset)
                 error.label(origin.span, "instantiated here");
             error.note("a generic type or function can copy what its type parameter stands for; a UniquePointer "
@@ -356,8 +366,8 @@ private:
         };
         if (!needs.empty()) {
             auto error = Diagnostic(where, std::string(pointer_kind_name(pointer)) + " needs " + needs + ", not " +
-                                               type_text(target))
-                .with_code("E0418").label("in '" + name + "'");
+                                               bounded(type_text(target)))
+                .with_code("E0418").label("in '" + bounded(name) + "'");
             label(error);
             if (pointer != PointerKind::Atomic) error.help("hold a value in a LockedPointer, or in a Pointer to a Cell");
             throw error;
@@ -367,7 +377,8 @@ private:
         // and can keep it, which no ownership check sees.
         if (pointer == PointerKind::Unique && has_class_hooks(program_) && HookIndex(program_, true).carrying(target)) {
             auto error = Diagnostic(where, "a UniquePointer cannot own an instance of a class with a get or set clause")
-                .with_code("E0466").label("'" + type_text(target) + "' or a class assignable to it has a class hook");
+                .with_code("E0466")
+                .label("'" + bounded(type_text(target)) + "' or a class assignable to it has a class hook");
             label(error);
             error.note("a get or set clause runs with the instance whenever it is read or stored, and can keep it, "
                        "so the owner would not be the only reference to its target");
@@ -377,7 +388,8 @@ private:
         if (pointer == PointerKind::Atomic) {
             if (const auto problem = mutable_part(program_, target)) {
                 auto error = Diagnostic(where, "an AtomicPointer can hold only a deeply immutable value")
-                    .with_code("E0580").label("'" + name + "' would publish a mutable " + type_text(target));
+                    .with_code("E0580")
+                    .label("'" + bounded(name) + "' would publish a mutable " + bounded(type_text(target)));
                 if (problem->span) error.label(*problem->span, problem->text);
                 label(error);
                 error.help("mark the class #Immutable, or guard mutable state with a LockedPointer");
@@ -435,15 +447,6 @@ private:
         return count;
     }
 
-    // A type name for a diagnostic: an instance's name holds the names of
-    // its arguments, so a long one keeps its start and ends in "...".
-    static std::string bounded(const std::string& name) {
-        constexpr std::size_t budget = 120;
-        if (name.size() <= budget) return name;
-        auto end = budget - 3;
-        while (end > 0 && (static_cast<unsigned char>(name[end]) & 0xC0) == 0x80) --end;
-        return name.substr(0, end) + "...";
-    }
 
     // True when the chain of instantiations that leads to this one, with
     // `generic` itself, names some generic twice: the chain of instances
@@ -935,7 +938,7 @@ private:
             (!any_holdable(result.operands.front().type) || function_layout(result.operands.front().type))) {
             // What an `any` holds is checked on the specialized program
             // (docs/design/Matching030.md, E0492).
-            auto error = Diagnostic(node.span, "a value of type " + type_text(result.operands.front().type) +
+            auto error = Diagnostic(node.span, "a value of type " + bounded(type_text(result.operands.front().type)) +
                                                    " cannot be held in any")
                 .with_code("E0492").label("packed here in a generic body");
             if (!context.origin.span.file.empty()) error.label(context.origin.span, "instantiated here");
@@ -957,7 +960,8 @@ private:
                         auto error = Diagnostic(node.span, pointer == PointerKind::Locked
                                                                ? "a LockedPointer can read only a deeply immutable value"
                                                                : "a ConstPointer can read only a deeply immutable value")
-                            .with_code("E0580").label("the pointer would expose a mutable " + type_text(stored));
+                            .with_code("E0580")
+                            .label("the pointer would expose a mutable " + bounded(type_text(stored)));
                         if (problem->span) error.label(*problem->span, problem->text);
                         if (context.copying && !context.origin.span.file.empty() &&
                             context.origin.span.offset != node.span.offset)
@@ -986,14 +990,15 @@ private:
                     const auto problem = reflection_hold_problem(program_, item);
                     if (!problem) continue;
                     throw Diagnostic(at, *problem + " cannot be held by a Std.Reflect dynamic value")
-                        .with_code("E1301").label("reflects a value of type " + type_text(item))
+                        .with_code("E1301").label("reflects a value of type " + bounded(type_text(item)))
                         .help("reflect a value that can be copied out of its scope; copy an array into a list");
                 }
             }
             if (node.text == "proxy" && !result.type_arguments.empty()) {
                 const auto& face = result.type_arguments.front();
                 if (const auto problem = reflection_proxy_problem(program_, face))
-                    throw Diagnostic(at, "the type " + type_text(face) + " cannot be proxied").with_code("E1300")
+                    throw Diagnostic(at, "the type " + bounded(type_text(face)) + " cannot be proxied")
+                        .with_code("E1300")
                         .label(*problem).help("proxy an interface whose requirements are non-generic instance methods");
             }
         }
