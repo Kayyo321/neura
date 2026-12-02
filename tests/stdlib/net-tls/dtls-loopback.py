@@ -85,6 +85,7 @@ class Peer:
 
     def __init__(self, command):
         self.command = command
+        self.started = time.monotonic()
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True, bufsize=1)
         self.output = {"stdout": [], "stderr": []}
@@ -123,6 +124,7 @@ class Peer:
         if hasattr(self, "related"):
             diagnostic["other-peer"] = self.related.diagnostic()
         diagnostic["commands"] = self.commands[-8:]
+        diagnostic["seconds-since-start"] = round(time.monotonic() - self.started, 2)
         if hasattr(self, "relay"):
             diagnostic["relay"] = self.relay.snapshot()
         return diagnostic
@@ -301,7 +303,11 @@ class Relay:
 
     def snapshot(self):
         with self.lock:
-            return {"events": dict(self.events), "packets": list(self.packets), "held": self.held is not None}
+            # events holds the datagram counts per direction (packets-0 enter at the
+            # client's endpoint, packets-1 at the server's) and the endpoints and
+            # destinations show whether the relay and the peers agree on addresses.
+            return {"events": dict(self.events), "packets": list(self.packets), "held": self.held is not None,
+                    "endpoints": [self.endpoint(0), self.endpoint(1)], "destinations": list(self.destinations)}
 
     def close(self):
         self.stopped.set()
@@ -480,6 +486,11 @@ def openssl_server(runner, openssl, certificates):
         accepted = server.expect("ACCEPT 127.0.0.1:", exact=False)
         relay.connect(1, accepted.removeprefix("ACCEPT "))
         client = neura_peer(stack, runner, relay, False, client_cert, client_key, cert)
+        # A failure shows both peers, the relay's datagram counts and addresses, and the time since
+        # the peer started (what separates a slow s_server, a reset socket and an address mismatch).
+        client.related = server
+        client.relay = relay
+        server.relay = relay
         client.expect("READY")
         client.send()
         server.expect(wire_text("ping-one").rstrip("\n"))
