@@ -2,8 +2,9 @@
 // runtime traps (Concurrency.md section 6.1), chosen by the first argument:
 // `join`: a task returns a Pending and its parent waits on it after the task
 // has finished, which released the request (132, not a started host request);
-// `guarded`: a Guarded<T> built by create holds a Pending and another task
-// waits on it inside `with` (132, belongs to the task that started it);
+// `guarded`, `guarded-cancel`, `guarded-abandon`: a Guarded<T> built by create
+// holds a Pending and another task waits on, cancels or abandons it inside
+// `with` (132, belongs to the task that started it);
 // `abandon`: a wait after abandon() (134, a program failure).
 let console = import:Std.Io.Console;
 let program = import:Std.Program;
@@ -20,7 +21,21 @@ let ok = func(request: pending.Pending<result.Result<Unit>>) -> bool => match (r
     result.Result.Err(_) => false,
 };
 
+let cancel_it = func(request: pending.Pending<result.Result<Unit>>) -> bool {
+    request.cancel();
+    return true;
+};
+
+let abandon_it = func(request: pending.Pending<result.Result<Unit>>) -> bool {
+    request.abandon();
+    return true;
+};
+
 let wait_inside = func(guard: guarded.Guarded<pending.Pending<result.Result<Unit>>>) -> bool => guard.with<bool>(ok);
+let cancel_inside = func(guard: guarded.Guarded<pending.Pending<result.Result<Unit>>>) -> bool =>
+    guard.with<bool>(cancel_it);
+let abandon_inside = func(guard: guarded.Guarded<pending.Pending<result.Result<Unit>>>) -> bool =>
+    guard.with<bool>(abandon_it);
 
 export let Main = module:program.Entry (
     export let.override main = func(args: string[]) -> program.ExitCode {
@@ -33,6 +48,18 @@ export let Main = module:program.Entry (
             last guard = guarded.create<pending.Pending<result.Result<Unit>>>(start);
             scope {
                 last task = spawn wait_inside(guard);
+                console.print_line(task.join().to_string());
+            }
+        } else if (args.length > 0 && args[0] == "guarded-cancel") {
+            last guard = guarded.create<pending.Pending<result.Result<Unit>>>(start);
+            scope {
+                last task = spawn cancel_inside(guard);
+                console.print_line(task.join().to_string());
+            }
+        } else if (args.length > 0 && args[0] == "guarded-abandon") {
+            last guard = guarded.create<pending.Pending<result.Result<Unit>>>(start);
+            scope {
+                last task = spawn abandon_inside(guard);
                 console.print_line(task.join().to_string());
             }
         } else {
