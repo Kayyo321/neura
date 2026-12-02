@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise managed pointer lifetimes, bounds, and isolation through the SDK."""
 
+import functools
 import json
 import os
 import pathlib
@@ -55,7 +56,21 @@ let App = module:program.Entry (
 """
 
 
+def both_builds(test):
+    """Runs a test with the optimizer on, then off: the same output and counts are expected from both."""
+    @functools.wraps(test)
+    def run(self):
+        for flags in ((), ("--no-optimize",)):
+            with self.subTest(build=flags or "optimized"):
+                self.build_flags = flags
+                test(self)
+        self.build_flags = ()
+    return run
+
+
 class PointerTests(unittest.TestCase):
+    build_flags = ()
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="neura-pointer-")
         self.addCleanup(temporary.cleanup)
@@ -69,7 +84,7 @@ class PointerTests(unittest.TestCase):
 
     def build(self, source, *flags, warnings=()):
         self.source.write_text(source, encoding="utf-8")
-        built = self.command("build", "--error-format=json", *flags, self.source, "-o", self.image)
+        built = self.command("build", "--error-format=json", *flags, *self.build_flags, self.source, "-o", self.image)
         self.assertEqual(built.returncode, 0, built.stderr)
         observed = []
         for line in built.stderr.splitlines():
@@ -442,6 +457,7 @@ let scoped = func(owner: SharedPointer<Node>) -> Result<Unit> {
 };
 """
 
+    @both_builds
     def test_shared_and_weak_pointers(self):
         self.build(program("""
         let root: SharedPointer<Node> = new(new Node(1));
@@ -487,6 +503,7 @@ let scoped = func(owner: SharedPointer<Node>) -> Result<Unit> {
         self.run_modes(134, expected, "invalid state: SharedPointer is borrowed by with_mut", ("borrowed",))
         self.run_modes(139, expected, "pointer-owned storage is released by collection", ("destroy",))
 
+    @both_builds
     def test_shared_pointers_cross_tasks_with_immutable_targets(self):
         self.build(program("""
         let root: SharedPointer<Config> = new(new Config(7));
@@ -610,6 +627,7 @@ let keep = func(item: Registered) {
         self.build(source)
         self.run_modes(0, "1 1\n3\n1\n10\n")
 
+    @both_builds
     def test_atomic_and_locked_pointers(self):
         self.build(pathlib.Path(__file__).with_name("spec-atomic-locked.nra").read_text(encoding="utf-8"))
         self.assert_counts_agree(self.run_modes(0, "false false true false\n2\ntrue false\n"))
@@ -648,6 +666,7 @@ let Box = class (
         self.run_modes(134, "4 LockedPointer\n", "invalid state: released SharedPointer", ("released",))
         self.run_modes(134, "4 LockedPointer\n", "invalid state: guard already held", ("reentry",))
 
+    @both_builds
     def test_atomic_and_locked_pointers_cross_tasks(self):
         self.build(program("""
         let counter: LockedPointer<int64> = new(0);
