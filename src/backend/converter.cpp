@@ -979,11 +979,18 @@ std::optional<std::uint32_t> Converter::external_import(SymbolId function, const
     // with a uint32 code (docs/runtime/NVM.md, Host calls).
     const auto& item = symbol(function);
     if (!host_import(item)) return std::nullopt;
+    // A starting binding's service answers with the T of its Started<T>
+    // (NeuraIR 1.20); any other binding's with its Ok payload.
+    const bool started = started_binding(item);
+    const auto started_value = started ? std::optional(started_success(program_, item)) : std::nullopt;
+    const auto success_payloads = started
+        ? (started_value->kind == TypeKind::Void ? std::vector<IrType>{} : std::vector<IrType>{*started_value})
+        : symbol(host_variants(program_, item.type).value().success).payload_types;
     // The runtime builds and reads a host collection element by element, as
     // objects; a collection of tuples would need its elements converted.
     if (std::ranges::any_of(item.parameters, [&](SymbolId parameter) {
             return holds_collection_of_inline(symbol(parameter).type, where);
-        }) || std::ranges::any_of(symbol(host_variants(program_, item.type).value().success).payload_types,
+        }) || std::ranges::any_of(success_payloads,
                                   [&](const IrType& type) { return holds_collection_of_inline(type, where); }))
         throw Diagnostic(where, "a collection of tuples cannot cross the host call '" + item.host_binding->name +
                                     "': IRtoNeuronConversion does not convert its elements")
@@ -994,8 +1001,7 @@ std::optional<std::uint32_t> Converter::external_import(SymbolId function, const
     for (const auto parameter : item.parameters) {
         import.parameter_types.push_back(wire_type(symbol(parameter).type, where));
     }
-    const auto variants = host_variants(program_, item.type).value();
-    const auto& payload = symbol(variants.success).payload_types;
+    const auto& payload = success_payloads;
     // The host sees one word for each parameter and for the result: a tuple is boxed.
     import.success_type = payload.empty() ? scalar(nvr::TypeKind::Void) : wire_type(payload.front(), where);
     import.error_type = scalar(nvr::TypeKind::Unsigned, 32);
@@ -4348,6 +4354,12 @@ Values FunctionCompiler::bound_host_call(const IrNode& node) {
     auto arguments = boxed_operands(node);
     for (auto& argument : arguments) argument = resolve(argument);
     const auto import_index = c_.external_import(node.symbol, node.span).value();
+    if (started_binding(c_.symbol(node.symbol))) {
+        // NVR 1.14 request-start: the request is issued without waiting and
+        // the call yields its uint64 handle (lowering made the Started<T>).
+        return {scheduler(nvr::SchedulerOp::RequestStart, import_index, std::move(arguments),
+                          c_.type_of(node.type, node.span), node.span)};
+    }
     const auto& import = c_.import_at(import_index);
     const auto variants = host_variants(c_.program(), node.type).value();
     const auto success_type = import.success_type;
