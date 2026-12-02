@@ -187,6 +187,10 @@ export let Main = module:program.Entry (
             // before wait() returns Cancelled: a read right after it is not busy.
             go[0].send(2);
             console.print_line("a read after the cancelled one was waited: " .. text_of(quiet.read(64)));
+            // A dropped Pending leaves its read pending until the task ends,
+            // holding the stream's read direction.
+            let _ = quic_pending.start_read(quiet, 64);
+            console.print_line("a read after a dropped started read: " .. text_of(quiet.read(64)));
             go[0].send(3);
         }
         notes[2].close();

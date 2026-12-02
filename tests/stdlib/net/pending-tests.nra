@@ -131,6 +131,24 @@ let PendingTests = module (
         test.assert_ok<unit.Unit>(listener.close());
     };
 
+    // A dropped Pending leaves its read pending until the task ends: no
+    // finalizer ends it. The dropped read takes the next data, so a later
+    // read on the stream waits until its own timeout.
+    export let test_a_dropped_started_read_takes_the_next_data = func() -> void {
+        let listener = test.assert_ok<tcp_listener.TcpListener>(tcp_listener.bind("127.0.0.1", 0));
+        let client = test.assert_ok<tcp_stream.TcpStream>(tcp_stream.connect("127.0.0.1", listener.local_port,
+            duration.of_seconds(5)));
+        let server = test.assert_ok<tcp_stream.TcpStream>(listener.accept());
+        let _ = tcp_pending.start_read(server, 64);
+        test.assert_ok<unit.Unit>(client.write(bytes_of("lost")));
+        server.read_timeout = duration.of_millis(200);
+        test.assert_with(kind_of(test.assert_err<uint8[list]>(server.read(64))) == error.IoErrorKind.TimedOut,
+            "the dropped read took the data");
+        test.assert_ok<unit.Unit>(client.close());
+        test.assert_ok<unit.Unit>(server.close());
+        test.assert_ok<unit.Unit>(listener.close());
+    };
+
     // On a closed stream or listener nothing is started and wait() is Closed.
     export let test_closed_handles = func() -> void {
         let listener = test.assert_ok<tcp_listener.TcpListener>(tcp_listener.bind("127.0.0.1", 0));
