@@ -3617,10 +3617,14 @@ private:
                 }
                 case nvr::SelectArm::Join: break;
                 case nvr::SelectArm::Request: {
-                    // Not ready, so the handle names a pending request.
+                    // Not ready, so the handle names a pending request. With
+                    // several arms on one request, the first commits, as the
+                    // first of several timer or receive arms on one object does.
                     auto& record = scheduler_->started.at(arm.handle - 1);
-                    record.waited = true;
-                    record.arm = static_cast<std::uint32_t>(index);
+                    if (!record.waited) {
+                        record.waited = true;
+                        record.arm = static_cast<std::uint32_t>(index);
+                    }
                     break;
                 }
                 }

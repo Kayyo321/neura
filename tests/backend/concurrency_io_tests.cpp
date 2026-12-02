@@ -2186,4 +2186,13 @@ NEURA_TEST(concurrency, an_answer_a_started_request_cannot_take_traps_where_it_i
     }
 }
 
+NEURA_TEST(concurrency, the_first_of_several_request_arms_on_one_request_commits) {
+    for (const std::uint64_t quantum : {1ULL, 1024ULL}) {
+        nvm::RunLimits limits;
+        limits.task_quantum = quantum;
+        check_equal(started_scenario(environment, "dup-arms", limits).output, std::string("0\n"),
+                    "dup-arms at quantum " + std::to_string(quantum));
+    }
+}
+
 } // namespace neura::testing
