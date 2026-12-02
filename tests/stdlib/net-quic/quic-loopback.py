@@ -31,10 +31,14 @@ replays it with every capability denied, and checks the trace:
    (loopback/held.nra): the run that takes it peaks at least the answer's
    cells above the run that never does, and with --max-held-answer-cells
    below the answer the taking run traps HeapLimit at its wait while the
-   other ends normally.
+   other ends normally;
+10. checks 8 and 9 hold in tiers 0, 1, 2, 2 with the JIT and NEURA_TIER3=off
+   with the JIT, each recorded and replayed in the same setting, and check 8
+   under the shadow oracle (NEURA_TIER_CHECK=2).
 """
 
 import argparse
+import os
 import pathlib
 import re
 import subprocess
@@ -218,6 +222,55 @@ def held_answer(neura, root, program):
     return peaks
 
 
+# The tier settings of RULINGS-33: each runs check 8's program and check 9's
+# pair live, records, and replays with the same setting.
+TIERS = (
+    ("tier 0", ["--tier=0"], {}),
+    ("tier 1", ["--tier=1"], {}),
+    ("tier 2", ["--tier=2", "--jit=off"], {}),
+    ("tier 2 with the JIT", ["--tier=2", "--jit=on"], {}),
+    ("NEURA_TIER3=off, tier 2 with the JIT", ["--tier=2", "--jit=on"], {"NEURA_TIER3": "off"}),
+)
+
+
+def run_env(command, environment, expect=0):
+    result = subprocess.run(command, text=True, capture_output=True, timeout=180,
+                            env={**os.environ, **environment})
+    assert result.returncode == expect, (command, environment, result.returncode, result.stdout, result.stderr)
+    return result
+
+
+def tiers(neura, root, program):
+    """Check 10: checks 8 and 9 in every tier setting, each recorded and
+    replayed with the same setting, and check 8 once under the shadow oracle."""
+    here = pathlib.Path(__file__).parent / "loopback"
+    expected = (here / "started.expected").read_text()
+    started, held = root / "started.nvr", root / "held.nvr"
+    for label, options, environment in TIERS:
+        trace = root / "tier-started.trace"
+        live = run_env([str(neura), "run", "--allow-net", "--allow-fs", *options, "--record", str(trace),
+                        str(started)] + program, environment)
+        assert live.stdout == expected, (label, live.stdout)
+        replayed = run_env([str(neura), "run", "--deny-all", *options, "--replay", str(trace), str(started)]
+                           + program, environment)
+        assert replayed.stdout == expected, (label, "replay", replayed.stdout)
+        peaks = {}
+        for mode in ("take", "leave"):
+            trace = root / f"tier-held-{mode}.trace"
+            live = run_env([str(neura), "run", "--allow-net", "--allow-fs", "--stats", *options, "--record",
+                            str(trace), str(held)] + program + [mode], environment)
+            peaks[mode] = int(re.search(r"peak heap cells (\d+)", live.stderr).group(1))
+            replayed = run_env([str(neura), "run", "--deny-all", *options, "--replay", str(trace), str(held)]
+                               + program + [mode], environment)
+            assert replayed.stdout == live.stdout, (label, mode, live.stdout, replayed.stdout)
+        assert peaks["take"] - peaks["leave"] >= 65537 and peaks["leave"] < 65536, (label, peaks)
+        print(f"  {label}: started output and replay identical; held peaks {peaks['take']} taken, "
+              f"{peaks['leave']} left", flush=True)
+    shadow = run_env([str(neura), "run", "--allow-net", "--allow-fs", str(started)] + program,
+                     {"NEURA_TIER_CHECK": "2"})
+    assert shadow.stdout == expected, ("shadow", shadow.stdout, shadow.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--neura", type=pathlib.Path, required=True)
@@ -283,6 +336,8 @@ def main():
         peaks = held_answer(args.neura, root, program)
         print(f"PASS a held 64 KiB answer costs no heap cells until taken (peak {peaks['take']} taken, "
               f"{peaks['leave']} left), and over --max-held-answer-cells it traps only where it is taken", flush=True)
+        tiers(args.neura, root, program)
+        print("PASS checks 8 and 9 in every tier setting with replay, and check 8 under the shadow oracle", flush=True)
 
 
 if __name__ == "__main__":
