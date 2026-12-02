@@ -403,14 +403,18 @@ jobs:
       - name: Allow ThreadSanitizer's memory layout
         run: sudo sysctl -w vm.mmap_rnd_bits=28
 
-      # As for the address sanitizer: no static launcher or dispatcher, and
-      # time limits multiplied by 6.
+      # As for the address sanitizer: no static launcher or dispatcher, time
+      # limits multiplied by 6, and the shards' limit for program-fuzz, the one
+      # suite here with a limit of its own (NEURA_PROGRAM_FUZZ_TEST_TIMEOUT).
+      # The server components are not configured, so the TLS entries are not
+      # registered and are not selected below.
       - name: Configure
         run: >
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
           -DNEURA_STATIC_LAUNCHER=OFF
           -DNEURA_STATIC_DISPATCHER=OFF
           -DNEURA_TEST_TIMEOUT_SCALE=6
+          -DNEURA_PROGRAM_FUZZ_TEST_TIMEOUT=1200
           "-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer"
           "-DCMAKE_C_FLAGS=-fsanitize=thread -fno-omit-frame-pointer"
           "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread"
@@ -422,14 +426,22 @@ jobs:
       # Parallel maps on worker threads (concurrency-parallel*,
       # backend-concurrency, backend-fleet, backend-placement), the image
       # fuzzer's corpus with two workers, program-fuzz, and the suites whose
-      # providers start threads: TLS connection workers, the HTTP fetch pool
-      # and the server's worker channel.
+      # providers start threads: the HTTP fetch pool and the server's worker
+      # channel. Eighteen entries: 2 concurrency-parallel*, 7 concurrency-tiers-*
+      # (io, monitors, nonvacuity, parallel, programs, schedules, special),
+      # backend-concurrency, backend-fleet, backend-placement, image-fuzz-corpus,
+      # program-fuzz, stdlib-concurrent, stdlib-net-http-native-fetch,
+      # stdlib-http-fetch and server-worker-channel.
       - name: Test
         run: |
           ulimit -s 1048576
           ctest --test-dir build --parallel "$(nproc)" --no-tests=error \
             --output-on-failure --output-junit ctest-junit.xml \
-            -R "^(concurrency-parallel|concurrency-parallel-globals|concurrency-tiers-.*|backend-concurrency|backend-fleet|backend-placement|image-fuzz-corpus|program-fuzz|stdlib-concurrent|stdlib-net-tls|stdlib-net-http-native-fetch|stdlib-http-fetch|server-worker-channel|server-http-tls)$"
+            -R "^(concurrency-parallel|concurrency-parallel-globals|concurrency-tiers-.*|backend-concurrency|backend-fleet|backend-placement|image-fuzz-corpus|program-fuzz|stdlib-concurrent|stdlib-net-http-native-fetch|stdlib-http-fetch|server-worker-channel)$"
+
+      - name: Require every selected test to have run
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-test-report.py build/ctest-junit.xml --minimum 18
 
       - name: Upload the build log and the test report
         if: ${{ !cancelled() }}
