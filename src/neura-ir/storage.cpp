@@ -1597,10 +1597,10 @@ std::optional<Diagnostic> library_escape(const IrProgram& program, const Storage
     const auto type = type_display(program, escape.value_type);
     const bool itself = reference ? is_primitive_reference(escape.value_type) : escape.value_type.kind == TypeKind::Array;
     const auto what = reference ? (itself ? "is a borrow" : "holds a borrow") : (itself ? "is an array" : "holds an array");
-    auto diagnostic = Diagnostic(*site, "the standard library would keep or return a value of type '" + type + "', which " +
-                                            what + ", beyond its owner's lifetime")
-                          .with_code(reference ? "E0452" : "E0451")
-                          .label("this use instantiates library code with '" + type + "'");
+    const auto message = "the standard library would keep or return a value of type '" + type + "', which " +
+                         std::string(what) + ", beyond its owner's lifetime";
+    auto diagnostic = reference ? Diagnostic(*site, message).with_code("E0452") : Diagnostic(*site, message).with_code("E0451");
+    diagnostic.label("this use instantiates library code with '" + type + "'");
     const bool returned = escape.kind == EscapeKind::ReferenceReturned || escape.kind == EscapeKind::ArrayReturnedBorrowed;
     diagnostic.label(escape.operation, returned ? "the library returns the value here, without creating it"
                                                 : "the library keeps the value here");
