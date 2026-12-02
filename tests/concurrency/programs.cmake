@@ -808,6 +808,16 @@ foreach(tier IN LISTS timer_tiers)
     endforeach()
 endforeach()
 
+# Reflection cannot build a Pending (RULINGS-33 item 1): the class is
+# ReflectPolicy.Strip and its seal is outside the reflection universe.
+must("pending-reflect" build "${SOURCE_DIR}/tests/concurrency/pending-reflect.nra" -o pending-reflect.nvr)
+neura(reflected run --allow-clock --virtual-time pending-reflect.nvr)
+if(NOT reflected_status STREQUAL "134" OR NOT reflected_stdout STREQUAL
+   "seal types in the universe: 0\ndescriptor Pending.Pending<Result<Unit>>\n" OR
+   NOT reflected_stderr MATCHES "reflection: the type cannot be constructed with these arguments")
+    message(FATAL_ERROR "pending-reflect: status ${reflected_status}\n${reflected_stdout}\n${reflected_stderr}")
+endif()
+
 # Native code beside a start, a select arm and a wait: the same output, steps
 # and trace in every tier, and under --jit=on the loop's region runs as
 # machine code (--tier-stats).

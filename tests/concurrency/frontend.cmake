@@ -1208,4 +1208,29 @@ let start_mine = func(nanos: int64) -> started.Started<int64> host("neura.clock.
         last request = start_mine(1);
 ]=] "3:15" "error\\[E0702\\]: cannot import internal standard library module 'Std.Concurrent.Internal.Started'")
 
+# A program cannot build a Pending (RULINGS-33 item 1): its constructor and
+# `of` take Std.Concurrent.Internal.Started.Seal, which no program can import
+# (E0702 above), so `of` and `new` without it are refused; a subclass is
+# refused as generic inheritance; re-wrapping a real Pending's
+# select_handle() needs the seal as well.
+check_rejection(pending_of_without_seal "let pending = import:Std.Concurrent.Pending;\n" [=[
+        last forged = pending.of<int>(2u64, func -> int => 1);
+]=] "6:23" "error\\[E0407\\]: expected 3 argument\\(s\\)")
+
+check_rejection(pending_new_without_seal "let pending = import:Std.Concurrent.Pending;\n" [=[
+        last forged = new pending.Pending<int>(2u64, func -> int => 1);
+]=] "6:23" "error\\[E0407\\]: expected 3 argument\\(s\\)")
+
+check_rejection(pending_subclass [=[
+let pending = import:Std.Concurrent.Pending;
+let Mine = class : pending.Pending<int> ( export let init = func { }; );
+]=] [=[
+        console.print_line("x");
+]=] "4:20" "error\\[E0503\\]: generic inheritance is not supported")
+
+check_rejection(pending_rewrapped_handle "${pending_import}" [=[
+        last real = pending.start_sleep(durations.of_millis(1));
+        last copy = pending.of<result.Result<Unit>>(real.select_handle(), func -> result.Result<Unit> => real.wait());
+]=] "10:21" "error\\[E0407\\]: expected 3 argument\\(s\\)")
+
 message(STATUS "concurrency frontend conformance passed")

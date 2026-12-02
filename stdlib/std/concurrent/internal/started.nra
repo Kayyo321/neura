@@ -6,6 +6,11 @@
 /// (Concurrency.md section 10.4); `Std.Concurrent.Pending` is its public face.
 .Since("0.3.1")
 export let Started = module (
+    /// @brief The proof that a `Pending` is built by the library: its constructor and `Pending.of` take it, and
+    /// only library source can import this module, so a program cannot make a `Pending` around a handle it chose
+    /// (as the QUIC handles' seal, Concurrency.md section 8.3).
+    export let Seal = enum (Library);
+
     /// @brief What a started request answered: the success value, or the host's error code.
     export let HostOutcome = enum<T> (Ok(T), Error(uint32));
 
