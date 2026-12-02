@@ -1666,6 +1666,13 @@ struct StartedRun {
     nvm::TierStatistics statistics;
 };
 
+// Answers a recorded trace's first request of `import` with `completion`
+// instead, then replays the scenario: the replay must stop, the run trapping
+// InvalidCompletion with `detail` in task 0 at `block` of function 0.
+void diverges_with_answer(const nvr::Image& image, const std::string& text, const std::string& import,
+                          const nvm::HostCompletion& completion, nvm::RunLimits limits, const std::string& detail,
+                          std::uint32_t block, const std::string& label);
+
 // One recorded run with the fakes, or nothing where this platform has no JIT.
 // Tiers 1 and 2 lift, form regions and compile at the first arrival, so that
 // whatever these short programs can run there does.
@@ -2055,6 +2062,33 @@ NEURA_TEST(concurrency, request_operations_assemble_losslessly_and_need_nvr_1_14
 // S2b (RULINGS-30): what releases a started record, the answers that cannot
 // be observed, duplicate request arms, collection while a task is parked on
 // a request, and a cancel that meets an answer not yet delivered.
+namespace {
+
+void diverges_with_answer(const nvr::Image& image, const std::string& text, const std::string& import,
+                          const nvm::HostCompletion& completion, nvm::RunLimits limits, const std::string& detail,
+                          std::uint32_t block, const std::string& label) {
+    auto trace = nvm::read_trace(text);
+    const auto entry = std::ranges::find_if(trace.entries, [&](const nvm::TraceEntry& item) { return item.import == import; });
+    if (entry == trace.entries.end()) {
+        fail(label + ": no " + import + " request in the trace");
+        return;
+    }
+    entry->completion = completion;
+    nvm::RunLimits replay_limits;
+    replay_limits.max_heap_cells = limits.max_heap_cells;
+    const auto replayed = nvm::replay(image, trace, std::vector<std::string>{}, replay_limits);
+    check(!replayed.matches, label + ": the edited trace does not replay");
+    std::cout << label << ": " << replayed.difference << "\n";
+    const auto& trap = replayed.trace.trap;
+    check(trap.kind == nvm::TrapKind::InvalidCompletion && trap.detail.find(detail) != std::string::npos,
+          label + ": the trap '" + trap.detail + "' mentions '" + detail + "'");
+    check(trap.detail.find("(task 0") != std::string::npos, label + ": the trap is task 0's");
+    check(trap.function == 0 && trap.block == block,
+          label + ": the trap names block " + std::to_string(block) + ", got " + std::to_string(trap.block));
+}
+
+} // namespace
+
 NEURA_TEST(concurrency, a_failed_wait_or_a_drop_releases_a_started_request_and_kills_its_handle) {
     const auto error = [](std::uint64_t code) { return std::to_string(1 | (code << 32)) + "\n"; };
     {
@@ -2121,6 +2155,35 @@ NEURA_TEST(concurrency, loops_of_released_started_requests_run_in_bounded_heap_a
     limits.max_steps = 45'000;
     check_trap(started_scenario(environment, "loop-drop", limits, false), nvm::TrapKind::RequestLimit,
                "starting another host request", "loop-drop, not cancellable, quantum 1024");
+}
+
+NEURA_TEST(concurrency, an_answer_a_started_request_cannot_take_traps_where_it_is_observed) {
+    // An exit where neura.process.exit answers ends the run as the plain path does.
+    const auto exit = started_scenario(environment, "exit-started");
+    check(exit.trace.outcome.completed && exit.trace.outcome.status == 3, "exit-started: the run ends with status 3");
+    check(exit.output.empty() && exit.text.find("\nexit 3\n") != std::string::npos, "exit-started: " + exit.text);
+    // An exit or a too-wide error answering a read is not valid: the edited
+    // trace stops where the run observes it, in the owning task.
+    struct Case {
+        std::string name;
+        std::uint64_t quantum;
+        std::uint32_t block;
+    };
+    for (const auto& item : {Case{"cancel", 1024, 3}, Case{"select-parked", 1024, 4}, Case{"delivered-first", 1, 2},
+                             Case{"take-delivered", 1, 2}}) {
+        nvm::RunLimits limits;
+        limits.task_quantum = item.quantum;
+        const auto run = started_scenario(environment, item.name, limits);
+        const auto& image = started_image(environment, item.name);
+        diverges_with_answer(image, run.text, "neura.net.read", nvm::HostCompletion::terminate(3), limits,
+                             "invalid process exit completion", item.block, item.name + " answered by an exit");
+        if (item.name != "take-delivered") {
+            diverges_with_answer(image, run.text, "neura.net.read",
+                                 nvm::HostCompletion::failed(HostValue{99'999'999'999ULL, {}, {}}), limits,
+                                 "numeric completion exceeds its width", item.block,
+                                 item.name + " answered by a wide error");
+        }
+    }
 }
 
 } // namespace neura::testing

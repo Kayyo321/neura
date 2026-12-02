@@ -1075,6 +1075,13 @@ private:
         // `waiting_for` is its sequence number, `join_slot` the outcome's
         // slot, and the cancel flags are the request's own, in its record.
         bool started_wait = false;
+        // Parked in request-wait or a select, the task was woken by a started
+        // request's answer that is not valid: when it next runs, it traps
+        // InvalidCompletion with this detail at the block of the operation
+        // that waited (`fault_block`), its own trap and not the delivery's.
+        bool deferred_fault = false;
+        std::string deferred_detail;
+        std::uint32_t fault_block = nvr::absent;
         // For --profile: the steps the task executed, and the scheduling
         // decisions that passed while it was in its current state.
         bool started = false;
@@ -1207,6 +1214,12 @@ private:
         bool waited = false;
         std::uint32_t arm = nvr::absent;
         HostCompletion completion;
+        // Why the delivered answer is not a valid answer of the import (a
+        // process exit where the plain path would trap, or an error value
+        // wider than uint32), or empty. Set at delivery without faulting; the
+        // first request-wait, select commit or request-take that observes it
+        // traps InvalidCompletion with this detail.
+        std::string problem;
     };
 
     // An armed deadline: a scope's, or a timer some task waits for.
@@ -1258,24 +1271,34 @@ private:
         std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t> site_index;
     };
 
+    // Whether `completion`, a process exit, is a valid answer of `import`: the
+    // rule under which the plain path ends the run with its status.
+    bool valid_process_exit(const nvr::Import& import, const HostCompletion& completion) const {
+        using Kind = nvr::TypeKind;
+        const auto status = *completion.exit_status;
+        return completion.success && import.name == "neura.process.exit" && import.interface_version == 1 &&
+               import.parameter_types.size() == 1 && type(import.parameter_types.front()) == nvr::Type{Kind::Signed, 32} &&
+               type(import.success_type).kind == Kind::Void && type(import.error_type) == nvr::Type{Kind::Unsigned, 32} &&
+               status >= 0 && status <= 255;
+    }
+
+    void finish_with_exit(std::int32_t status) {
+        Event event;
+        event.kind = Event::Kind::Completed;
+        event.status = status;
+        event.result = static_cast<std::uint64_t>(status);
+        set_finished(std::move(event));
+    }
+
     // Writes a host response into the frame that waits for it and moves that
     // frame to the continuation the response selects.
     void apply_completion(FrameStack& frames, const Pending& pending, const HostCompletion& completion) {
         const auto& import = image_.imports[pending.import];
         if (completion.exit_status) {
-            const auto status = *completion.exit_status;
-            using Kind = nvr::TypeKind;
-            if (!completion.success || import.name != "neura.process.exit" || import.interface_version != 1 ||
-                import.parameter_types.size() != 1 || type(import.parameter_types.front()) != nvr::Type{Kind::Signed, 32} ||
-                type(import.success_type).kind != Kind::Void || type(import.error_type) != nvr::Type{Kind::Unsigned, 32} ||
-                status < 0 || status > 255) {
+            if (!valid_process_exit(import, completion)) {
                 fault(TrapKind::InvalidCompletion, "invalid process exit completion");
             }
-            Event event;
-            event.kind = Event::Kind::Completed;
-            event.status = status;
-            event.result = static_cast<std::uint64_t>(status);
-            set_finished(std::move(event));
+            finish_with_exit(*completion.exit_status);
             return;
         }
         const auto type = completion.success ? import.success_type : import.error_type;
@@ -1326,37 +1349,62 @@ private:
     void deliver_started(std::map<std::uint64_t, Started>::iterator found, const HostCompletion& completion) {
         const auto sequence = found->first;
         auto& record = found->second;
-        emit(TaskEvent::Kind::HostCompletion, record.task, sequence,
-             [&] { return image_.imports[record.import].name; });
+        const auto& import = image_.imports[record.import];
+        emit(TaskEvent::Kind::HostCompletion, record.task, sequence, [&] { return import.name; });
+        // A process exit is the service's effect, not a value: where the plain
+        // path would end the run with its status, so does this delivery,
+        // whatever became of the record.
+        if (completion.exit_status && valid_process_exit(import, completion)) {
+            finish_with_exit(*completion.exit_status);
+            return;
+        }
         if (record.orphaned) {
             drop_started(found);
             return;
         }
         record.delivered = true;
         record.completion = completion;
+        record.problem = completion_problem(completion);
         ++scheduler_->held;
         scheduler_->peak_requests = std::max(scheduler_->peak_requests, pending_request_count());
         if (!record.waited) return;
         record.waited = false;
         const auto owner = record.task;
         auto& task = scheduler_->tasks.at(owner);
+        if (!record.problem.empty()) {
+            // The task that waits traps when it runs, at its operation.
+            task.deferred_fault = true;
+            task.deferred_detail = record.problem;
+        }
         if (record.arm == nvr::absent) {
             task.started_wait = false;
-            const auto outcome = request_outcome(record);
-            write_result(task.frames.back(), task.join_slot, outcome);
-            // The outcome of an error carries the whole answer: the record goes.
-            if (!record.completion.success) drop_started(found);
+            if (record.problem.empty()) {
+                const auto outcome = request_outcome(record);
+                write_result(task.frames.back(), task.join_slot, outcome);
+                // The outcome of an error carries the whole answer: the record goes.
+                if (!record.completion.success) drop_started(found);
+            }
             make_runnable(owner, task);
         } else {
             commit_select(owner, task, record.arm, nvr::SchedulerOutcome::Done);
         }
     }
 
-    // What request-wait reports for a delivered request: 0 for success, or
-    // 1 | code << 32 for the uint32 error code.
+    // Why a started request's delivered answer cannot be observed, or empty
+    // (see Started::problem). A success value is checked when it is taken.
+    std::string completion_problem(const HostCompletion& completion) const {
+        if (completion.exit_status) return "invalid process exit completion";
+        if (!completion.success && (completion.value.bits & ~std::uint64_t{0xffffffffU}) != 0) {
+            return "numeric completion exceeds its width";
+        }
+        return {};
+    }
+
+    // What request-wait reports for a delivered request with a valid answer:
+    // 0 for success, or 1 | code << 32 for the uint32 error code.
     static std::uint64_t request_outcome(const Started& record) {
         if (record.completion.success) return 0;
-        return 1 | ((record.completion.value.bits & 0xffffffffU) << 32);
+        return 1 | (record.completion.value.bits << 32);
     }
 
     // Releases a started request's record: it is taken, or dropped.
@@ -2392,6 +2440,14 @@ private:
             close_scope(task);
         }
         scheduler.deciding = false;
+        if (task.deferred_fault) {
+            // A started request's answer woke the task and is not valid: the
+            // trap is the task's, at the operation that waited for it.
+            task.deferred_fault = false;
+            auto frame = frames_.back();
+            frame.block = task.fault_block;
+            fault(TrapKind::InvalidCompletion, std::exchange(task.deferred_detail, std::string()));
+        }
         return std::nullopt;
     }
 
@@ -3487,10 +3543,22 @@ private:
                 case nvr::SelectArm::Timer:
                     if (timer(arm.handle).fired) attempt = Attempt::Done;
                     break;
-                case nvr::SelectArm::Request:
-                    // Handle 0 is a request already taken: always ready.
-                    if (arm.handle == 0 || scheduler_->started.at(arm.handle - 1).delivered) attempt = Attempt::Done;
+                case nvr::SelectArm::Request: {
+                    // Handle 0 is a request already taken: always ready. A
+                    // delivered answer that is not valid traps here, at the select.
+                    if (arm.handle == 0) {
+                        attempt = Attempt::Done;
+                        break;
+                    }
+                    const auto& record = scheduler_->started.at(arm.handle - 1);
+                    if (!record.delivered) break;
+                    if (!record.problem.empty()) {
+                        frame.block = block;
+                        fault(TrapKind::InvalidCompletion, record.problem);
+                    }
+                    attempt = Attempt::Done;
                     break;
+                }
                 }
                 if (attempt != Attempt::Blocked) {
                     committed = {index, attempt == Attempt::Done ? Outcome::Done : Outcome::Closed};
@@ -3558,6 +3626,7 @@ private:
                 }
             }
             task.select = std::move(arms);
+            task.fault_block = block;
             park(TaskState::Selecting);
             break;
         }
@@ -3601,6 +3670,7 @@ private:
             const auto found = owned_request(handle);
             auto& record = found->second;
             if (record.delivered) {
+                if (!record.problem.empty()) fault(TrapKind::InvalidCompletion, record.problem);
                 write_result(frame, exit.result_slot, request_outcome(record));
                 // An error's outcome carries the whole answer: the record goes,
                 // and the handle names no request any more.
@@ -3617,6 +3687,7 @@ private:
             task.cancel_sent = false;
             record.waited = true;
             record.arm = nvr::absent;
+            task.fault_block = frame.block;
             frame.block = exit.resume;
             park(TaskState::HostWait);
             return;
@@ -3629,9 +3700,7 @@ private:
                 fault(TrapKind::InvalidTaskOperation, "started host request taken as another type");
             }
             if (!record.delivered) fault(TrapKind::InvalidTaskOperation, "started host request taken before it completed");
-            if (record.completion.exit_status) {
-                fault(TrapKind::InvalidCompletion, "a process exit cannot complete a started host request");
-            }
+            if (!record.problem.empty()) fault(TrapKind::InvalidCompletion, record.problem);
             if (!record.completion.success) {
                 fault(TrapKind::InvalidTaskOperation, "started host request taken after it failed");
             }
