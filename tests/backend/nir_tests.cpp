@@ -537,7 +537,7 @@ NEURA_TEST(nir, started_request_rules_hold_for_nir_input) {
     check(verify_started_requests(honest).empty(), "an honest started-request program passes");
     const auto reread = read_nir(write_nir(honest), "honest.nir");
     check(verify_started_requests(reread).empty(), "and so does its .nir");
-    require_valid_ir(reread, "before specialization");
+    require_valid_lowered_ir(reread, "before specialization");
 
     // A join arm's kind 2 edited to 4, so the request arm waits on a Task's id.
     auto joined = lower_files({concurrency / "started-join-arm.nra"});
@@ -565,11 +565,33 @@ NEURA_TEST(nir, started_request_rules_hold_for_nir_input) {
           "a kind 4 arm on a Task's handle is refused");
     bool thrown = false;
     try {
-        require_valid_ir(edited_file, "before specialization");
+        require_valid_lowered_ir(edited_file, "before specialization");
     } catch (const Diagnostic& error) {
         thrown = std::string(error.what()).find("a request select arm waits on") != std::string::npos;
     }
     check(thrown, "the build's verification refuses it");
+    // The rule is chosen by the function the caller calls, not by its label:
+    // require_valid_ir never applies it, require_valid_lowered_ir always does.
+    require_valid_ir(edited_file, "before specialization");
+    bool any_label = false;
+    try {
+        require_valid_lowered_ir(edited_file, "at a renamed boundary");
+    } catch (const Diagnostic&) {
+        any_label = true;
+    }
+    check(any_label, "a different label does not switch the rule off");
+    // `neura build` of source and of a .nir both convert through backend::build.
+    bool built = false;
+    try {
+        backend::build(edited_file);
+        built = true;
+    } catch (const Diagnostic& error) {
+        check(std::string(error.what()).find("a request select arm waits on") != std::string::npos, error.what());
+    }
+    check(!built, "backend::build refuses the edited .nir");
+    check(!backend::build(read_nir(write_nir(lower_files({concurrency / "started-join-arm.nra"})), "honest.nir"))
+               .image.functions.empty(),
+          "and builds the honest one");
 
     // A select whose first arm's kind is not an integer literal, followed by a
     // kind 4 arm on a forged handle: refused, not skipped.
@@ -606,7 +628,7 @@ NEURA_TEST(nir, started_request_rules_hold_for_nir_input) {
               "a non-integer kind is reported, not the end of the check");
         bool refused = false;
         try {
-            require_valid_ir(forged, "before specialization");
+            require_valid_lowered_ir(forged, "before specialization");
         } catch (const Diagnostic&) {
             refused = true;
         }
