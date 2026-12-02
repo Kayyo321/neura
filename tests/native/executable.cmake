@@ -439,6 +439,7 @@ elseif(SUITE STREQUAL "container")
     # characters allocates 4243. The preload reaches only a launcher linked to
     # the shared libstdc++ (FAULT_LAUNCHER), and is not built on other hosts or
     # in sanitizer builds (CMakeLists.txt).
+    # Windows has no LD_PRELOAD: its launcher's clauses are not exercised (a known gap).
     if(FAULT_LAUNCHER AND FAULT_PRELOAD)
         success("${NEURA}" build --native --launcher "${FAULT_LAUNCHER}" hello.nvr -o fault-hello)
         string(REPEAT "x" 4242 long_argument)
