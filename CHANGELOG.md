@@ -58,7 +58,6 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Fixed
 
-- Ordinary serial executions trace the live heap before rejecting an allocation at the hard heap limit.
 - Specialization preserves constructor overloads declared with `or` in generic classes.
 - A primitive reference can bind to a specialized generic field of the matching primitive type, such as `let r: &int64 = box.value` on `Box<int64>`.
 - `neura.process.generation` no longer fails on an unknown VMClock version or an unexpected read error; it falls back to the PID and vmgenid detectors and retries a transient VMClock open failure or a read shorter than the VMClock header, giving VMClock up only after three short reads in a row.

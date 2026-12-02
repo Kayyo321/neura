@@ -1769,7 +1769,7 @@ private:
     void ensure_heap_cells(std::uint64_t cells, std::string_view action,
                            std::span<const std::uint64_t> temporary_roots = {},
                            const Heap::Builder* allocation = nullptr) {
-        if (cells > limits_.max_heap_cells && !uses_serial_collection_policy()) {
+        if (cells > limits_.max_heap_cells) {
             fault(TrapKind::HeapLimit, std::string(action) + std::to_string(cells) + " cells");
         }
         if (cells > next_collection_ - std::min(live_cells_, next_collection_)) {

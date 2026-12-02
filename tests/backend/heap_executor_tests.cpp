@@ -390,7 +390,12 @@ NEURA_TEST(heap, hard_limit_traces_before_admitting_a_serial_allocation) {
                 check(rejected.event.kind == nvm::Event::Kind::Trapped && trap.kind == nvm::TrapKind::HeapLimit &&
                           trap.function == 0 && trap.block == 1,
                       mode + ": the list fails at the hard bound");
-                check_equal(rejected.live, std::uint64_t{1}, mode + ": the full trace ran before the trap");
+                check_equal(trap.detail, std::string("allocation of 261 cells"), mode + ": the trap names the request");
+                if (limit == 261) {
+                    check_equal(rejected.live, std::uint64_t{1}, mode + ": the full trace ran before the trap");
+                } else {
+                    check(rejected.live > 1, mode + ": a request larger than the whole heap skips the trace");
+                }
             }
 
             limits.max_heap_cells = 262;
