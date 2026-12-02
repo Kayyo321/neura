@@ -7,11 +7,13 @@
 
 #include "nvm/tier1.hpp"
 #include "nvm/tier2.hpp"
+#include "nvm/heap.hpp"
 #include "nvm/tier3.hpp"
 #include "nvm/tier3_passes.hpp"
 #include "nvr/names.hpp"
 
 #include <algorithm>
+#include <map>
 #include <cfenv>
 #include <cstdint>
 #include <cstdlib>
@@ -733,13 +735,47 @@ NEURA_TEST(tier3, value_numbering_keeps_a_component_load_across_a_store_to_anoth
         lookup.flags = t3::Checked;
         lookup.state = s.state;
         const auto entry = ir.add(s.body, lookup);
-        t3::Inst bounds;
-        bounds.op = t3::Op::CheckIndex;
-        bounds.operands[0] = s.entry.slot[1];
-        bounds.operands[1] = ir.konst(s.body, 1024);
-        bounds.flags = t3::Checked;
-        bounds.state = s.state;
-        const auto check_id = ir.add(s.body, bounds);
+        // The entry's kind check and bounds checks, as the builder writes
+        // them (V10, V12): an element of a collection of two-word aggregates
+        // is checked against the length in elements and accessed at word
+        // index * 2 + component; a plain element against the length.
+        t3::TypeTest list;
+        list.kind = static_cast<std::uint8_t>(nvm::EntryKind::List);
+        ir.f.type_tests.push_back(list);
+        t3::Inst kind;
+        kind.op = t3::Op::CheckKind;
+        kind.operands[0] = entry;
+        kind.imm = static_cast<std::uint64_t>(ir.f.type_tests.size() - 1);
+        kind.flags = t3::Checked;
+        kind.state = s.state;
+        ir.add(s.body, kind);
+        t3::Inst count;
+        count.op = t3::Op::LoadLength;
+        count.type = {t3::Type::Int, 64};
+        count.operands[0] = entry;
+        const auto words = ir.add(s.body, count);
+        const auto two = ir.konst(s.body, 2);
+        const auto elements = ir.lift(s.body, Opcode::Divide, false, words, two, true, s.state);
+        const auto bounds_of = [&](std::uint32_t length) {
+            t3::Inst bounds;
+            bounds.op = t3::Op::CheckIndex;
+            bounds.operands[0] = s.entry.slot[1];
+            bounds.operands[1] = length;
+            bounds.flags = t3::Checked;
+            bounds.state = s.state;
+            return ir.add(s.body, bounds);
+        };
+        const auto element_check = bounds_of(elements);
+        const auto word_check = bounds_of(words);
+        const auto first_word = ir.lift(s.body, Opcode::Multiply, false, s.entry.slot[1], two, true, s.state);
+        std::map<std::uint32_t, std::uint32_t> word_of;
+        const auto index_of = [&](std::uint32_t component) {
+            if (component == t3::none) return s.entry.slot[1];
+            if (const auto found = word_of.find(component); found != word_of.end()) return found->second;
+            const auto word = ir.lift(s.body, Opcode::Add, false, first_word, ir.konst(s.body, component), true, s.state);
+            word_of.emplace(component, word);
+            return word;
+        };
         const auto heap = [&](t3::Op op, t3::ValueType type, std::uint32_t a, std::uint32_t b = t3::none,
                               std::uint32_t c2 = t3::none, std::uint32_t d = t3::none, std::uint64_t imm = 0,
                               std::uint32_t aux = t3::none) {
@@ -752,15 +788,18 @@ NEURA_TEST(tier3, value_numbering_keeps_a_component_load_across_a_store_to_anoth
             in.operands[3] = d;
             in.imm = imm;
             in.aux = aux;
-            if (op == t3::Op::LoadElement || op == t3::Op::StoreElement) in.guard = check_id;
+            if (op == t3::Op::LoadElement || op == t3::Op::StoreElement) in.guard = aux == t3::none ? word_check : element_check;
             if (op == t3::Op::StoreElement) in.flags = t3::Effect;
             return ir.add(s.body, in);
         };
         const auto data = heap(t3::Op::LoadData, {t3::Type::Ptr, 0}, entry);
         const auto storage = heap(t3::Op::LoadStorage, {t3::Type::Int, 8}, entry);
-        const auto first = heap(t3::Op::LoadElement, {t3::Type::Int, 64}, data, s.entry.slot[1], storage, t3::none, 8, c.first);
-        heap(t3::Op::StoreElement, {}, data, s.entry.slot[1], storage, s.entry.slot[1], 8, c.written);
-        const auto second = heap(t3::Op::LoadElement, {t3::Type::Int, 64}, data, s.entry.slot[1], storage, t3::none, 8, c.second);
+        const auto first_index = index_of(c.first);
+        const auto written_index = index_of(c.written);
+        const auto second_index = index_of(c.second);
+        const auto first = heap(t3::Op::LoadElement, {t3::Type::Int, 64}, data, first_index, storage, t3::none, 8, c.first);
+        heap(t3::Op::StoreElement, {}, data, written_index, storage, s.entry.slot[1], 8, c.written);
+        const auto second = heap(t3::Op::LoadElement, {t3::Type::Int, 64}, data, second_index, storage, t3::none, 8, c.second);
         end_straight(s);
         ir.expect_valid(std::string("before: ") + c.label);
         d3::number_values(ir.f, ir.counts);
@@ -1506,6 +1545,17 @@ void check_heap_bound(bool affine, bool bounded, bool checked_loop) {
         lookup.flags = t3::Checked;
         lookup.state = ir.f.insts[preheader.front()].state;
         const auto entry = ir.add(loop.pre, lookup);
+        // The kind check the builder writes after every lookup (V12).
+        t3::TypeTest list;
+        list.kind = static_cast<std::uint8_t>(nvm::EntryKind::List);
+        ir.f.type_tests.push_back(list);
+        t3::Inst kind;
+        kind.op = t3::Op::CheckKind;
+        kind.operands[0] = entry;
+        kind.imm = static_cast<std::uint64_t>(ir.f.type_tests.size() - 1);
+        kind.flags = t3::Checked;
+        kind.state = lookup.state;
+        ir.add(loop.pre, kind);
         t3::Inst size;
         size.op = t3::Op::LoadLength;
         size.type = {t3::Type::Int, 64};
@@ -1579,6 +1629,242 @@ void check_heap_bound(bool affine, bool bounded, bool checked_loop) {
         const auto& square = ir.f.insts[comparison.operands[0]];
         const auto& width_test = ir.f.insts[ir.f.insts[square.guard].operands[0]];
         check_equal(ir.f.insts[width_test.operands[1]].imm, std::uint64_t{181}, "the square is guarded at the int16 limit");
+    }
+}
+
+// The range pass removes a bounds check only when every access that names it
+// is the access the check is about (docs/design/MemorySafety031.md, gap 2):
+// a proof of `i < length` says nothing about an access of another index that
+// names the same check. In a release build no verifier runs, so the pass
+// itself keeps such a check.
+NEURA_TEST(tier3, the_range_pass_keeps_a_bounds_check_that_another_index_names) {
+    for (const bool other_index : {false, true}) {
+        const std::string label = other_index ? "an access of another index names the check" : "only its own access";
+        Ir ir(2, 64);
+        const auto head = ir.block(1);
+        const auto inside = ir.block(2);
+        const auto outside = ir.block(3);
+        const auto entry = ir.entry(1, head);
+        const auto state = ir.state(1, entry.counter);
+        t3::TypeTest list;
+        list.kind = static_cast<std::uint8_t>(nvm::EntryKind::List);
+        ir.f.type_tests.push_back(list);
+        t3::Inst lookup;
+        lookup.op = t3::Op::Lookup;
+        lookup.type = {t3::Type::Ptr, 0};
+        lookup.operands[0] = entry.slot[0];
+        lookup.flags = t3::Checked;
+        lookup.state = state;
+        const auto found = ir.add(head, lookup);
+        t3::Inst kind;
+        kind.op = t3::Op::CheckKind;
+        kind.operands[0] = found;
+        kind.imm = 0;
+        kind.flags = t3::Checked;
+        kind.state = state;
+        ir.add(head, kind);
+        const auto read = [&](std::uint32_t b, t3::Op op, t3::ValueType type) {
+            t3::Inst in;
+            in.op = op;
+            in.type = type;
+            in.operands[0] = found;
+            return ir.add(b, in);
+        };
+        const auto length = read(head, t3::Op::LoadLength, {t3::Type::Int, 64});
+        const auto below = ir.lift(head, Opcode::Less, false, entry.slot[1], length);
+        ir.branch(head, below, inside, outside);
+        const auto data = read(inside, t3::Op::LoadData, {t3::Type::Ptr, 0});
+        const auto storage = read(inside, t3::Op::LoadStorage, {t3::Type::Int, 8});
+        t3::Inst bounds;
+        bounds.op = t3::Op::CheckIndex;
+        bounds.operands[0] = entry.slot[1];
+        bounds.operands[1] = length;
+        bounds.flags = t3::Checked;
+        bounds.state = ir.state(2, entry.counter);
+        const auto check_id = ir.add(inside, bounds);
+        const auto access = [&](std::uint32_t index) {
+            t3::Inst in;
+            in.op = t3::Op::LoadElement;
+            in.type = {t3::Type::Int, 64};
+            in.operands[0] = data;
+            in.operands[1] = index;
+            in.operands[2] = storage;
+            in.imm = 8;
+            in.guard = check_id;
+            return ir.add(inside, in);
+        };
+        const auto own = access(entry.slot[1]);
+        std::uint32_t stray = t3::none;
+        if (other_index) stray = access(ir.lift(inside, Opcode::AddWrapping, false, entry.slot[1], ir.konst(inside, 1)));
+        ir.deopt(inside, entry.counter, bounds.state);
+        ir.deopt(outside, entry.counter, state);
+        ir.finish();
+        const auto before = ir.violations();
+        check_equal(std::ranges::any_of(before, [](const auto& v) { return v.starts_with("V10:"); }), other_index,
+                    label + ": V10 reports an access of another index before the pass");
+        check(std::ranges::none_of(before, [](const auto& v) { return !v.starts_with("V10:"); }),
+              label + ": nothing else is wrong before the pass" + (before.empty() ? "" : ": " + before.front()));
+        d3::eliminate_checks(ir.image, ir.f, ir.counts);
+        check_equal(ir.present(check_id), other_index, label + ": whether the proven check stays");
+        check_equal((ir.f.insts[own].flags & t3::BoundsProven) != 0, !other_index, label + ": whether the access is marked proven");
+        if (other_index) {
+            check_equal(ir.f.insts[stray].guard, check_id, label + ": the other access still names the check");
+        } else {
+            ir.expect_valid(label + ": after the pass");
+        }
+    }
+}
+
+// An aggregate component whose element index is single-valued only as a phi
+// of equal constants, while the range pass folded the word it reads into a
+// constant: the check still covers the access when the word is
+// index * k + component, and does not when it is another word.
+NEURA_TEST(tier3, a_folded_component_word_is_covered_by_the_check_of_a_single_valued_index) {
+    for (const std::uint64_t word : {std::uint64_t{3}, std::uint64_t{4}}) {
+        const bool covered = word == 3;
+        const std::string label = covered ? "word 1 * 2 + 1" : "word 4, not 1 * 2 + 1";
+        Ir ir(2, 64);
+        const auto head = ir.block(1);
+        const auto left = ir.block(2);
+        const auto right = ir.block(3);
+        const auto join = ir.block(4);
+        const auto entry = ir.entry(1, head);
+        const auto state = ir.state(1, entry.counter);
+        const auto cond = ir.lift(head, Opcode::Less, false, entry.slot[1], entry.slot[0]);
+        ir.branch(head, cond, left, right);
+        const auto one_left = ir.konst(left, 1);
+        ir.jump(left, join);
+        const auto one_right = ir.konst(right, 1);
+        ir.jump(right, join);
+        const auto index = ir.phi(join, 64, 2);
+        ir.set_phi(index, 0, one_left);
+        ir.set_phi(index, 1, one_right);
+        const auto join_state = ir.state(4, entry.counter);
+        t3::TypeTest list;
+        list.kind = static_cast<std::uint8_t>(nvm::EntryKind::List);
+        ir.f.type_tests.push_back(list);
+        t3::Inst lookup;
+        lookup.op = t3::Op::Lookup;
+        lookup.type = {t3::Type::Ptr, 0};
+        lookup.operands[0] = entry.slot[0];
+        lookup.flags = t3::Checked;
+        lookup.state = join_state;
+        const auto found = ir.add(join, lookup);
+        t3::Inst kind;
+        kind.op = t3::Op::CheckKind;
+        kind.operands[0] = found;
+        kind.flags = t3::Checked;
+        kind.state = join_state;
+        ir.add(join, kind);
+        const auto read = [&](t3::Op op, t3::ValueType type) {
+            t3::Inst in;
+            in.op = op;
+            in.type = type;
+            in.operands[0] = found;
+            return ir.add(join, in);
+        };
+        const auto words = read(t3::Op::LoadLength, {t3::Type::Int, 64});
+        const auto elements = ir.lift(join, Opcode::Divide, false, words, ir.konst(join, 2), true, join_state);
+        t3::Inst bounds;
+        bounds.op = t3::Op::CheckIndex;
+        bounds.operands[0] = index;
+        bounds.operands[1] = elements;
+        bounds.flags = t3::Checked;
+        bounds.state = join_state;
+        const auto check_id = ir.add(join, bounds);
+        const auto data = read(t3::Op::LoadData, {t3::Type::Ptr, 0});
+        const auto storage = read(t3::Op::LoadStorage, {t3::Type::Int, 8});
+        t3::Inst access;
+        access.op = t3::Op::LoadElement;
+        access.type = {t3::Type::Int, 64};
+        access.operands[0] = data;
+        access.operands[1] = ir.konst(join, word);
+        access.operands[2] = storage;
+        access.imm = 8;
+        access.aux = 1;
+        access.guard = check_id;
+        ir.add(join, access);
+        ir.deopt(join, entry.counter, join_state);
+        (void)state;
+        ir.finish();
+        const auto violations = ir.violations();
+        const bool v10 = std::ranges::any_of(violations, [](const auto& v) { return v.starts_with("V10:"); });
+        check_equal(v10, !covered, label + ": whether V10 rejects the access");
+        check(std::ranges::none_of(violations, [](const auto& v) { return !v.starts_with("V10:"); }),
+              label + ": nothing else is wrong" + (violations.empty() ? "" : ": " + violations.front()));
+    }
+}
+
+// V10 (docs/design/MemorySafety031.md, gap 31): an op that may change an
+// entry's length (a helper here) between a bounds check and the element
+// access it covers separates them, in the block and across blocks.
+NEURA_TEST(tier3, an_op_that_may_change_a_length_separates_a_bounds_check_from_its_access) {
+    for (const int where : {0, 1, 2}) {
+        const std::string label = where == 0 ? "nothing between" : where == 1 ? "a helper in the block" : "a helper in a block between";
+        Ir ir(2, 64);
+        const auto head = ir.block(1);
+        const auto middle = ir.block(2);
+        const auto entry = ir.entry(1, head);
+        const auto state = ir.state(1, entry.counter);
+        t3::TypeTest list;
+        list.kind = static_cast<std::uint8_t>(nvm::EntryKind::List);
+        ir.f.type_tests.push_back(list);
+        t3::Inst lookup;
+        lookup.op = t3::Op::Lookup;
+        lookup.type = {t3::Type::Ptr, 0};
+        lookup.operands[0] = entry.slot[0];
+        lookup.flags = t3::Checked;
+        lookup.state = state;
+        const auto found = ir.add(head, lookup);
+        t3::Inst kind;
+        kind.op = t3::Op::CheckKind;
+        kind.operands[0] = found;
+        kind.flags = t3::Checked;
+        kind.state = state;
+        ir.add(head, kind);
+        t3::Inst count;
+        count.op = t3::Op::LoadLength;
+        count.type = {t3::Type::Int, 64};
+        count.operands[0] = found;
+        const auto length = ir.add(head, count);
+        t3::Inst bounds;
+        bounds.op = t3::Op::CheckIndex;
+        bounds.operands[0] = entry.slot[1];
+        bounds.operands[1] = length;
+        bounds.flags = t3::Checked;
+        bounds.state = state;
+        const auto check_id = ir.add(head, bounds);
+        if (where == 1) ir.effect(head, t3::Op::Helper, state, entry.counter);
+        ir.jump(head, middle);
+        if (where == 2) ir.effect(middle, t3::Op::Helper, ir.state(2, entry.counter), entry.counter);
+        const auto access_block = ir.block(3);
+        ir.jump(middle, access_block);
+        const auto read = [&](t3::Op op, t3::ValueType type) {
+            t3::Inst in;
+            in.op = op;
+            in.type = type;
+            in.operands[0] = found;
+            return ir.add(access_block, in);
+        };
+        const auto data = read(t3::Op::LoadData, {t3::Type::Ptr, 0});
+        const auto storage = read(t3::Op::LoadStorage, {t3::Type::Int, 8});
+        t3::Inst access;
+        access.op = t3::Op::LoadElement;
+        access.type = {t3::Type::Int, 64};
+        access.operands[0] = data;
+        access.operands[1] = entry.slot[1];
+        access.operands[2] = storage;
+        access.imm = 8;
+        access.guard = check_id;
+        ir.add(access_block, access);
+        ir.deopt(access_block, entry.counter, ir.state(3, entry.counter));
+        ir.finish();
+        const auto violations = ir.violations();
+        const bool separated = std::ranges::any_of(violations, [](const auto& v) {
+            return v.starts_with("V10:") && v.find("may change the entry's length") != std::string::npos;
+        });
+        check_equal(separated, where != 0, label + ": whether V10 reports the access as separated from its check");
+        if (where == 0) ir.expect_valid(label);
     }
 }
 

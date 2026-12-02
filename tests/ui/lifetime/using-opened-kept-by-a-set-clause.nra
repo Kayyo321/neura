@@ -1,0 +1,30 @@
+// E0475 (RULINGS-12): the same set clause, with the resource made by a
+// function.
+let closeable = import:Std.Io.Closeable;
+let.promote _ = import:Std.Core.Result;
+let.promote _ = import:Std.Core.Unit;
+
+let kept_any: Resource = nil;
+let stored: bool = false;
+
+let Resource = class implements closeable.Closeable (
+    | set: {
+        if (!stored) {
+            stored = true;
+            kept_any = value;
+        }
+        return value;
+    };
+
+    export let flush = func() -> void {};
+    export let close = func -> Result<Unit> => Result<Unit>.Ok(Unit.Value);
+);
+
+let open = func() -> Resource => new Resource();
+
+let work = func() -> Result<int> {
+    using (source = open()) {
+        source.flush();
+    }
+    return Result<int>.Ok(0);
+};

@@ -113,8 +113,20 @@ endfunction()
 # that holds only the image.
 set(hello "${SOURCE_DIR}/examples/hello-world/hello-world.nra")
 if(CMAKE_HOST_WIN32)
-    expect_build_failure("Windows native launcher" "Windows has no native launcher in 0[.]3[.]0"
-        "${TEST_DIR}/native.exe" --native "${hello}")
+    # The PE launcher (the native-pe-* entries test it in depth): build
+    # --native from the build tree gives an executable that runs.
+    neura(native "${TEST_DIR}" build --error-format=short --native "${hello}" -o "${TEST_DIR}/native.exe")
+    if(NOT native_status STREQUAL "0" OR NOT EXISTS "${TEST_DIR}/native.exe")
+        message(FATAL_ERROR "Windows native launcher: build --native failed with status ${native_status}\n"
+                            "${native_stderr}")
+    endif()
+    execute_process(COMMAND "${TEST_DIR}/native.exe" WORKING_DIRECTORY "${TEST_DIR}"
+        RESULT_VARIABLE native_run_status OUTPUT_VARIABLE native_run_stdout ERROR_VARIABLE native_run_stderr)
+    if(NOT native_run_status STREQUAL "0" OR NOT native_run_stdout STREQUAL "Hello, World!\n"
+       OR NOT native_run_stderr STREQUAL "")
+        message(FATAL_ERROR "Windows native launcher: native.exe exited ${native_run_status}\n"
+                            "${native_run_stdout}${native_run_stderr}")
+    endif()
     if(NOT TLS_ENABLED)
         set(tls_refusal "${TEST_DIR}/windows-tls-refusal.nvr")
         build_image("${tls_refusal}" "${tests}/windows-tls-refusal.nra")
@@ -738,6 +750,23 @@ foreach(trap IN LISTS traps)
     build_image("${TEST_DIR}/${name}.nvr" "${trap}")
     expect_run("trap ${name}" "${TEST_DIR}/${name}.nvr" "${expected}" "${status}" "${pattern}" ${options})
 endforeach()
+
+# Host memory (docs/runtime/NVM.md, "Host memory"): a list past the address
+# space, under a heap limit that admits it, fails to allocate, and neura ends
+# with status 71 and its one line last on stderr (the C library may write its
+# own lines first). A sanitized build's allocator reports the request and ends
+# the process itself, which is accepted there.
+neura(host_memory_assemble "${TEST_DIR}" assemble "${tests}/host-memory.nvra" -o "${TEST_DIR}/host-memory.nvr")
+if(NOT host_memory_assemble_status STREQUAL "0")
+    message(FATAL_ERROR "assembling the host memory image failed\n${host_memory_assemble_stderr}")
+endif()
+neura(host_memory "${TEST_DIR}" run --max-heap-cells 4611686018427387904 "${TEST_DIR}/host-memory.nvr")
+if(host_memory_stderr MATCHES "AddressSanitizer: (requested allocation size|allocation-size-too-big|out of memory)")
+    message(STATUS "host memory: the sanitizer's allocator ended the run")
+elseif(NOT host_memory_status STREQUAL "71" OR NOT host_memory_stdout STREQUAL "" OR
+       NOT host_memory_stderr MATCHES "(^|\n)neura: fatal: out of host memory\n$")
+    message(FATAL_ERROR "running out of host memory: status ${host_memory_status}\n${host_memory_stderr}")
+endif()
 
 # Storage regions (NVR 1.7): --stats reports the peak stack cells of an image that uses regions and
 # of no other, --max-stack-cells limits them, and a trap of the region operations is the status of

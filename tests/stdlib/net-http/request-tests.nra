@@ -202,6 +202,12 @@ let RequestTests = module (
         test.assert_equal_string("Created", reply.reason());
         test.assert_equal<int>(201, http.response_from_message(reply).status);
         test.assert_equal_string("HttpResponse(201 HTTP/2)", reply.to_string());
+        test.assert_equal<int>(0, reply.trailers.size());
+        reply.trailers.add("grpc-status", "0");
+        test.assert_equal_string("0", test.assert_some<string>(reply.trailers.get("grpc-status")));
+        test.assert_equal<int>(0, reply.headers.size());
+        last other = new messages.HttpResponse<uint8[list]>(200, new http.Headers(), bytes_of(""), messages.Version.Http2);
+        test.assert_equal<int>(0, other.trailers.size());
         test.assert_equal_string("h2", test.assert_some<messages.Version>(messages.of_alpn("h2")) == messages.Version.Http2 ? "h2" : "?");
         test.assert_none<messages.Version>(messages.of_alpn("spdy/3"));
     };

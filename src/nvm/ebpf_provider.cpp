@@ -1,0 +1,287 @@
+// The eBPF provider: neura.net.ebpf.* over bpf(2) on Linux (B5-DESIGN.md,
+// RULINGS-24). Every call needs the ebpf and net groups. Programs and maps
+// are IDs of their own table, never descriptors; a program remembers its
+// attachments, and neura.net.ebpf.close detaches them before closing it.
+// Elsewhere each service answers Unsupported after the capability check.
+
+#include "provider_internal.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <string>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <linux/bpf.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+namespace neura::nvm::provider {
+
+namespace {
+
+// The longest verifier log a rejection carries, with its truncation note.
+constexpr std::size_t max_log_bytes = 64U << 10;
+constexpr std::string_view truncated_note = "\n(verifier log truncated at 64 KiB)";
+
+HostSignature ebpf_signature(std::string name, std::vector<HostType> parameters, HostType success) {
+    return signature("neura.net.ebpf." + std::move(name), std::move(parameters), std::move(success));
+}
+
+#ifdef __linux__
+
+using Object = StandardServices::Tables::EbpfObject;
+
+long bpf(int command, bpf_attr& attr) {
+    long result;
+    do {
+        result = ::syscall(__NR_bpf, command, &attr, sizeof attr);
+    } while (result < 0 && errno == EINTR);
+    return result;
+}
+
+HostCompletion errno_failure() { return fail(host_error::from_errno(errno)); }
+
+// The program type and expected attach type of attach point 0 SockOps, 1
+// SkMsg, 2 SkLookup.
+struct ProgramKind {
+    bpf_prog_type type;
+    bpf_attach_type attach;
+};
+constexpr ProgramKind program_kinds[] = {
+    {BPF_PROG_TYPE_SOCK_OPS, BPF_CGROUP_SOCK_OPS},
+    {BPF_PROG_TYPE_SK_MSG, BPF_SK_MSG_VERDICT},
+    {BPF_PROG_TYPE_SK_LOOKUP, BPF_SK_LOOKUP},
+};
+
+void copy_name(char (&field)[BPF_OBJ_NAME_LEN], const std::string& name) {
+    std::memset(field, 0, sizeof field);
+    std::memcpy(field, name.data(), std::min(name.size(), sizeof field - 1));
+}
+
+bool valid_name(const std::string& name) {
+    return !name.empty() && name.size() < BPF_OBJ_NAME_LEN && name.find('\0') == std::string::npos;
+}
+
+// Detaches what a program attached, ignoring failures: the target may already
+// be gone.
+void release(Object& object) {
+    for (const auto& attachment : object.attachments) {
+        if (attachment.link) {
+            ::close(attachment.descriptor);
+            continue;
+        }
+        bpf_attr attr{};
+        attr.target_fd = static_cast<std::uint32_t>(attachment.descriptor);
+        attr.attach_bpf_fd = static_cast<std::uint32_t>(object.descriptor);
+        attr.attach_type = static_cast<std::uint32_t>(attachment.attach_type);
+        bpf(BPF_PROG_DETACH, attr);
+        if (attachment.owned) ::close(attachment.descriptor);
+    }
+    object.attachments.clear();
+    ::close(object.descriptor);
+}
+
+#endif
+
+} // namespace
+
+void add_ebpf_services(const Adder& add, StandardServices::Tables& tables, const Capabilities& capabilities) {
+    auto* table = &tables;
+    const auto* granted = &capabilities;
+    // The group also needs the network group, as raw sockets do.
+    const auto allowed = [granted] { return granted->ebpf && granted->net; };
+
+    const auto load_signature = ebpf_signature("prog_load", {int32(), text(), text(), byte_list()},
+                                               tuple({int32(), int64(), text()}));
+    const auto map_signature = ebpf_signature("map_create", {int32(), text(), int32(), int32()}, int64());
+    const auto attach_signature = ebpf_signature("prog_attach", {int64(), int32(), text(), int64()}, void_type());
+    const auto update_signature = ebpf_signature("map_update", {int64(), byte_list(), int64()}, void_type());
+    const auto close_signature = ebpf_signature("close", {int64()}, void_type());
+
+#ifndef __linux__
+    (void)table;
+    const FunctionService::Handler unsupported = [=](const HostRequest&) {
+        return allowed() ? fail(host_error::unsupported) : denied();
+    };
+    for (const auto* signature : {&load_signature, &map_signature, &attach_signature, &update_signature,
+                                  &close_signature}) {
+        add(*signature, unsupported);
+    }
+#else
+    const auto remember = [table](Object object) {
+        const auto id = table->next_ebpf++;
+        table->ebpf.emplace(id, std::move(object));
+        return id;
+    };
+    const auto find = [table](const HostValue& id, bool program) -> Object* {
+        const auto found = table->ebpf.find(as_int64(id));
+        return found == table->ebpf.end() || found->second.program != program ? nullptr : &found->second;
+    };
+
+    // [0, ID, ""] for a loaded program; [1, 0, log] for one the verifier
+    // rejected, with the log capped at 64 KiB. Errors: 2 without CAP_BPF, 4
+    // for other refusals.
+    add(load_signature, [=](const HostRequest& request) {
+        if (!allowed()) return denied();
+        const auto point = as_int32(request.arguments.at(0));
+        const auto& name = request.arguments.at(1).bytes;
+        const auto& license = request.arguments.at(2).bytes;
+        const auto& code = request.arguments.at(3).bytes;
+        if (point < 0 || point > 2 || !valid_name(name) || license.empty() ||
+            license.find('\0') != std::string::npos || code.empty() || code.size() % sizeof(bpf_insn) != 0 ||
+            code.size() / sizeof(bpf_insn) > 1'000'000) {
+            return fail(host_error::invalid_input);
+        }
+        if (table->ebpf.size() >= max_open_ids) return fail(host_error::other);
+        std::string log(max_log_bytes, '\0');
+        bpf_attr attr{};
+        attr.prog_type = program_kinds[point].type;
+        attr.expected_attach_type = program_kinds[point].attach;
+        attr.insn_cnt = static_cast<std::uint32_t>(code.size() / sizeof(bpf_insn));
+        attr.insns = reinterpret_cast<std::uint64_t>(code.data());
+        attr.license = reinterpret_cast<std::uint64_t>(license.c_str());
+        attr.log_level = 1;
+        attr.log_size = static_cast<std::uint32_t>(log.size());
+        attr.log_buf = reinterpret_cast<std::uint64_t>(log.data());
+        copy_name(attr.prog_name, name);
+        const auto descriptor = bpf(BPF_PROG_LOAD, attr);
+        const int error = errno;
+        if (descriptor >= 0) {
+            ::fcntl(static_cast<int>(descriptor), F_SETFD, FD_CLOEXEC);
+            const auto id = remember({static_cast<int>(descriptor), true, point, 0, {}});
+            return HostCompletion::ok(tuple_value({int32_value(0), int64_value(id), bytes_value({})}));
+        }
+        log.resize(::strnlen(log.data(), log.size()));
+        if (error == EPERM) return fail(host_error::permission_denied);
+        if ((error == EACCES || error == EINVAL || error == ENOSPC) && !log.empty()) {
+            if (error == ENOSPC || log.size() + 1 >= max_log_bytes) {
+                log.resize(max_log_bytes - truncated_note.size());
+                log += truncated_note;
+            }
+            return HostCompletion::ok(tuple_value({int32_value(1), int64_value(0), bytes_value(std::move(log))}));
+        }
+        return fail(error == EACCES ? host_error::invalid_input : host_error::from_errno(error));
+    });
+
+    // Kind 0 sockmap, 1 sockhash; the value is a socket descriptor (4 bytes).
+    add(map_signature, [=](const HostRequest& request) {
+        if (!allowed()) return denied();
+        const auto kind = as_int32(request.arguments.at(0));
+        const auto& name = request.arguments.at(1).bytes;
+        const auto key_size = as_int32(request.arguments.at(2));
+        const auto entries = as_int32(request.arguments.at(3));
+        if (kind < 0 || kind > 1 || !valid_name(name) || entries < 1 || (kind == 0 && key_size != 4) ||
+            key_size < 1 || key_size > 512) {
+            return fail(host_error::invalid_input);
+        }
+        if (table->ebpf.size() >= max_open_ids) return fail(host_error::other);
+        bpf_attr attr{};
+        attr.map_type = kind == 0 ? BPF_MAP_TYPE_SOCKMAP : BPF_MAP_TYPE_SOCKHASH;
+        attr.key_size = static_cast<std::uint32_t>(key_size);
+        attr.value_size = 4;
+        attr.max_entries = static_cast<std::uint32_t>(entries);
+        copy_name(attr.map_name, name);
+        const auto descriptor = bpf(BPF_MAP_CREATE, attr);
+        if (descriptor < 0) return errno_failure();
+        ::fcntl(static_cast<int>(descriptor), F_SETFD, FD_CLOEXEC);
+        return HostCompletion::ok(int64_value(remember({static_cast<int>(descriptor), false, kind, key_size, {}})));
+    });
+
+    // Target 0 a cgroup v2 directory (SockOps), 1 a map (SkMsg), 2 a network
+    // namespace file (SkLookup, through a link).
+    add(attach_signature, [=](const HostRequest& request) {
+        if (!allowed()) return denied();
+        auto* program = find(request.arguments.at(0), true);
+        const auto target = as_int32(request.arguments.at(1));
+        const auto& path = request.arguments.at(2).bytes;
+        if (program == nullptr || target != program->kind) return fail(host_error::invalid_input);
+        Object::Attachment attachment;
+        attachment.attach_type = program_kinds[target].attach;
+        if (target == 1) {
+            const auto* map = find(request.arguments.at(3), false);
+            if (map == nullptr) return fail(host_error::invalid_input);
+            attachment.descriptor = map->descriptor;
+            attachment.owned = false;
+        } else {
+            if (path.empty() || path.find('\0') != std::string::npos) return fail(host_error::invalid_input);
+            const int opened = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (target == 0 ? O_DIRECTORY : 0));
+            if (opened < 0) return errno_failure();
+            attachment.descriptor = opened;
+        }
+        bpf_attr attr{};
+        long result;
+        if (target == 2) {
+            attr.link_create.prog_fd = static_cast<std::uint32_t>(program->descriptor);
+            attr.link_create.target_fd = static_cast<std::uint32_t>(attachment.descriptor);
+            attr.link_create.attach_type = BPF_SK_LOOKUP;
+            result = bpf(BPF_LINK_CREATE, attr);
+            const int error = errno;
+            ::close(attachment.descriptor);
+            if (result < 0) return fail(host_error::from_errno(error));
+            attachment.descriptor = static_cast<int>(result);
+            attachment.link = true;
+        } else {
+            attr.target_fd = static_cast<std::uint32_t>(attachment.descriptor);
+            attr.attach_bpf_fd = static_cast<std::uint32_t>(program->descriptor);
+            attr.attach_type = static_cast<std::uint32_t>(attachment.attach_type);
+            result = bpf(BPF_PROG_ATTACH, attr);
+            if (result < 0) {
+                const int error = errno;
+                if (attachment.owned) ::close(attachment.descriptor);
+                return fail(host_error::from_errno(error));
+            }
+        }
+        program->attachments.push_back(attachment);
+        return HostCompletion::ok();
+    });
+
+    // The socket ID names a connected TCP stream of the socket table.
+    add(update_signature, [=](const HostRequest& request) {
+        if (!allowed()) return denied();
+        const auto* map = find(request.arguments.at(0), false);
+        const auto& key = request.arguments.at(1).bytes;
+        const auto socket = table->sockets.find(as_int64(request.arguments.at(2)));
+        if (map == nullptr || key.size() != static_cast<std::size_t>(map->key_size) || socket == table->sockets.end() ||
+            socket->second.raw || socket->second.listener || socket->second.datagram || socket->second.pipe) {
+            return fail(host_error::invalid_input);
+        }
+        const auto value = static_cast<std::uint32_t>(socket->second.descriptor);
+        bpf_attr attr{};
+        attr.map_fd = static_cast<std::uint32_t>(map->descriptor);
+        attr.key = reinterpret_cast<std::uint64_t>(key.data());
+        attr.value = reinterpret_cast<std::uint64_t>(&value);
+        attr.flags = BPF_ANY;
+        if (bpf(BPF_MAP_UPDATE_ELEM, attr) < 0) return errno_failure();
+        return HostCompletion::ok();
+    });
+
+    add(close_signature, [=](const HostRequest& request) {
+        if (!allowed()) return denied();
+        const auto found = table->ebpf.find(as_int64(request.arguments.at(0)));
+        if (found == table->ebpf.end()) return fail(host_error::invalid_input);
+        release(found->second);
+        table->ebpf.erase(found);
+        return HostCompletion::ok();
+    });
+#endif
+}
+
+void close_ebpf(StandardServices::Tables& tables) {
+#ifdef __linux__
+    // Programs first, so a detach still finds the map it was attached to.
+    for (auto& [id, object] : tables.ebpf) {
+        if (object.program) release(object);
+    }
+    for (auto& [id, object] : tables.ebpf) {
+        if (!object.program) ::close(object.descriptor);
+    }
+#endif
+    tables.ebpf.clear();
+    tables.next_ebpf = 1;
+}
+
+} // namespace neura::nvm::provider
