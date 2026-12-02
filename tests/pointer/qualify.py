@@ -1043,6 +1043,53 @@ let pressure = func(rounds: int, size: int64) -> int {
                 self.assertGreater(int(changed), 100)
                 self.assertEqual((length, available), ("400", "false"))
 
+    def test_soft_reads_around_an_evicting_object_allocation(self):
+        # As the test above, but the allocation between the two reads is an object (`new Pad()`), chained by a field store, with no list append (which would
+        # summarize as an allocation itself): the
+        # optimizer's effect summary of an object allocation must still say that it may evict (effects.cpp, the
+        # soft cell fields), so the second read is not replaced by the first.
+        source = program("""
+        let strong = make(1000);
+        let cache: SoftPointer<Blob> = new(strong);
+        strong.release();
+        let head: Pad = nil;
+        let count = 0;
+        let changed = -1;
+        for (let round: int = 0; round < 400; round++) {
+            let before = cache.is_available();
+            let pad = new Pad();
+            pad.next = head;
+            head = pad;
+            count += 1;
+            let after = cache.is_available();
+            if (before != after) {
+                changed = round;
+            }
+        }
+        console.println("{} {} {}", changed, count, cache.is_available());
+""", self.SOFT_DECLARATIONS + """
+let Pad = class (
+    export let a: int64 = 0;
+    export let b: int64 = 0;
+    export let c: int64 = 0;
+    export let next: Pad = nil;
+);
+""")
+        for flags in ((), ("--no-optimize",)):
+            with self.subTest(flags=flags):
+                self.build(source, *flags)
+
+                def evicts(cells):
+                    result = self.run_tier0(cells)
+                    return result.returncode != 0 or result.stdout.split()[-1] == "false"
+                limit = self.soft_limit(500, 100000, lambda cells: not evicts(cells)) - 1
+                runs = self.run_modes(0, None, limits=("--max-heap-cells", str(limit)))
+                seen = {result.stdout for result in runs.values()}
+                self.assertEqual(len(seen), 1, seen)
+                changed, length, available = seen.pop().split()
+                self.assertGreater(int(changed), 100)
+                self.assertEqual((length, available), ("400", "false"))
+
     def test_soft_pointer_results_may_differ_between_builds(self):
         # Neura0.3.1.md 2.7 and IrOptimization.md "Resources": an optimized
         # build reuses the second call of the pure `measure`, so it allocates
