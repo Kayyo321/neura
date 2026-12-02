@@ -221,6 +221,24 @@ export let QuicConnection = module (
         let handle = func(stream: int64) -> QuicStream =>
             new QuicStream(host.Seal.Library, id, stream, stream_ids.is_client_initiated(stream) == client, timeout_nanos,
                 label);
+
+        /// @brief The provider's connection ID, for `Std.Net.Quic.QuicPending`.
+        .Hidden
+        export let provider_id = func -> int64 => id;
+
+        /// @brief The default timeout in nanoseconds, for `Std.Net.Quic.QuicPending`.
+        .Hidden
+        export let default_nanos = func -> int64 => timeout_nanos;
+
+        /// @brief The stream an accept answered, as `accept` returns it; for `Std.Net.Quic.QuicPending`.
+        .Hidden
+        export let stream_accepted = func(answer: [int64, bool]) -> Result<QuicStream> =>
+            Result<QuicStream>.Ok(accepted_stream(answer));
+
+        /// @brief The error of a failed stream accept, as `accept` returns it; for `Std.Net.Quic.QuicPending`.
+        .Hidden
+        export let stream_accept_failed = func(code: uint32) -> Result<QuicStream> =>
+            Result<QuicStream>.Err(host.error_of(code, "QUIC stream accept failed", label));
     );
 
     /// @brief Opens a QUIC connection to `address`, or to `host_name` and `port`, with a client configuration: its

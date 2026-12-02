@@ -135,5 +135,33 @@ export let QuicStream = module (
             return errors.custom("quic.connection_closed", (ending == 2 ? "the peer closed the connection with "
                 .. "application error " : "the connection closed with transport error ") .. code.to_string());
         };
+
+        /// @brief The provider's connection ID, for `Std.Net.Quic.QuicPending`.
+        .Hidden
+        export let connection_id = func -> int64 => connection;
+
+        /// @brief The default timeout in nanoseconds, for `Std.Net.Quic.QuicPending`.
+        .Hidden
+        export let default_nanos = func -> int64 => timeout_nanos;
+
+        /// @brief What a read answered, as `read` returns it; for `Std.Net.Quic.QuicPending`.
+        .Hidden
+        export let read_answered = func(answer: [uint8[list], int, int64]) -> Result<Optional<uint8[list]>> =>
+            read_result(answer);
+
+        /// @brief The error of a failed read, as `read` returns it; for `Std.Net.Quic.QuicPending`.
+        .Hidden
+        export let read_failed = func(code: uint32) -> Result<Optional<uint8[list]>> =>
+            Result<Optional<uint8[list]>>.Err(host.error_of(code, "QUIC stream read failed", label));
+
+        /// @brief What a write of `expected` bytes answered, as `write` returns it; for `Std.Net.Quic.QuicPending`.
+        .Hidden
+        export let write_answered = func(answer: [int, int, int64, bool], expected: int) -> Result<Unit> =>
+            write_result(answer, expected);
+
+        /// @brief The error of a failed write, as `write` returns it; for `Std.Net.Quic.QuicPending`.
+        .Hidden
+        export let write_failed = func(code: uint32) -> Result<Unit> =>
+            Result<Unit>.Err(host.error_of(code, "QUIC stream write failed", label));
     );
 );
