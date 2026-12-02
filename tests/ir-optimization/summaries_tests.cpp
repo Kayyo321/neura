@@ -498,6 +498,10 @@ NEURA_TEST(structure, summaries_of_host_bindings_need_a_contract) {
                     "without a contract the allocation is unknown");
         check(item.traps && item.host && item.scheduler && item.class_init, "and so is every other fact");
         check_equal(static_cast<int>(retention(item, 2)), static_cast<int>(Retention::Unknown), "and every argument");
+        // Default-deny: code outside the program writes what every slot
+        // reaches, the receiver's included (RULINGS-11 item 5).
+        for (std::size_t slot = 0; slot <= program.symbols[binding].parameters.size(); ++slot)
+            check(item.writes.contains(slot) && item.deep.contains(slot), "it writes slot " + std::to_string(slot));
         check_equal(static_cast<int>(item.ownership), static_cast<int>(Ownership::Unknown), "and the result");
         check_equal(static_cast<int>(purity.summary(caller)->allocation()), static_cast<int>(Allocation::Unknown),
                     "a caller inherits the unknown");
@@ -513,6 +517,10 @@ NEURA_TEST(structure, summaries_of_host_bindings_need_a_contract) {
         check(!item.scheduler && !item.class_init, "it does not use the scheduler");
         const auto expected = static_cast<int>(retains ? Retention::Elsewhere : Retention::NotRetained);
         check_equal(static_cast<int>(retention(item, 2)), expected, "retention follows the contract");
+        // The contract has no writes flag (RULINGS-11 answer 1), so every
+        // slot is written, the receiver's included.
+        for (std::size_t slot = 0; slot <= program.symbols[binding].parameters.size(); ++slot)
+            check(item.writes.contains(slot) && item.deep.contains(slot), "it still writes slot " + std::to_string(slot));
         check(purity.summary(caller)->host.has_value(), "the caller makes a host request");
         // The optimizer still takes a host call as unknown, whatever the contract.
         check(flags_of(*purity.summary(caller)) == everything, "the optimizer's flags ignore the contract");
@@ -655,6 +663,71 @@ NEURA_TEST(verifier, rejects_a_host_contract_that_breaks_its_schema) {
     check(verify_ir(program).empty(), "a well-formed contract verifies");
     const auto reread = read_nir(write_nir(program), "contract.nir");
     check(host_effects(reread.symbols[binding]).has_value(), "the contract survives the .nir file");
+}
+
+
+// The write facts per slot that E0467 reads (ownership.cpp): a write of the
+// slot's own object, through an alias or not, is in `writes`; a write of an
+// object reached from it is in `deep` too, also through a call; a slot handed
+// to a function value is written, deep, and leaked, since the function value's
+// body is not known (default-deny).
+NEURA_TEST(structure, summaries_record_writes_through_reached_objects) {
+    const auto program = prepared({summaries(environment) / "writes.nra"});
+    const PurityAnalysis purity(program);
+    for (const auto* name : {"Writes.own", "Writes.alias"}) {
+        const auto& item = summary_of(program, purity, name);
+        check(item.writes.contains(1), std::string(name) + " writes its parameter");
+        check(!item.deep.contains(1), std::string(name) + " writes only the parameter's own object");
+    }
+    for (const auto* name : {"Writes.reached", "Writes.through_call"}) {
+        const auto& item = summary_of(program, purity, name);
+        check(item.writes.contains(1), std::string(name) + " writes through its parameter");
+        check(item.deep.contains(1), std::string(name) + " writes an object reached from it");
+    }
+    const auto& reads = summary_of(program, purity, "Writes.reads");
+    check(reads.writes.empty() && reads.deep.empty(), "a function that only reads writes nothing");
+    const auto& value = summary_of(program, purity, "Writes.through_value");
+    check(value.writes.contains(1) && value.deep.contains(1),
+          "a call of a function value writes what its argument reaches (default-deny)");
+    check(value.leaks.slots.contains(1) || value.leaks.inside.contains(1), "and leaks it");
+    check_equal(static_cast<int>(retention(value, 1)), static_cast<int>(Retention::Unknown),
+                "so its retention is unknown");
+}
+
+// Every allocation counts as writing the fields of the soft-pointer cell, which
+// the runtime clears at the heap limit, so no pass moves a read of them across
+// an allocation; a body that allocates nothing writes none of them.
+NEURA_TEST(structure, allocation_writes_the_soft_cell_fields) {
+    const auto program = prepared({summaries(environment) / "soft.nra"});
+    std::set<SymbolId> soft_fields;
+    for (SymbolId id = 0; id < program.symbols.size(); ++id) {
+        const auto& field = program.symbols[id];
+        if (field.kind == SymbolKind::Field && field.owner < program.symbols.size() &&
+            program.symbols[field.owner].name.starts_with("SoftCell<"))
+            soft_fields.insert(id);
+    }
+    check_equal(soft_fields.size(), std::size_t{3}, "the soft cell of SoftPointer<int64[list]> has three fields");
+    const optimization::EffectAnalysis effects(program);
+    const auto& allocating = effects.function(find_symbol(program, "Soft.allocating"));
+    check(allocating.allocates, "the allocating function allocates");
+    for (const auto field : soft_fields)
+        check(allocating.field_writes.contains(field), "an allocation writes " + program.symbols[field].name);
+    const auto& arithmetic = effects.function(find_symbol(program, "Soft.arithmetic"));
+    check(!arithmetic.allocates && arithmetic.field_writes.empty(), "arithmetic writes no field");
+    // The method of the instance the program uses.
+    SymbolId method = no_symbol;
+    for (SymbolId id = 0; id < program.symbols.size(); ++id) {
+        const auto& item = program.symbols[id];
+        if (item.kind == SymbolKind::Function && item.name == "is_available" && item.owner < program.symbols.size() &&
+            program.symbols[item.owner].name == "SoftPointer<int64[list]>")
+            method = id;
+    }
+    check(method != no_symbol, "SoftPointer<int64[list]>.is_available is in the program");
+    const auto& available = effects.function(method);
+    check(std::ranges::any_of(soft_fields, [&](SymbolId field) { return available.field_reads.contains(field); }),
+          "is_available reads the soft cell");
+    check(!allocating.preserves(available), "an allocation does not preserve a read of the soft cell");
+    check(arithmetic.preserves(available), "arithmetic preserves it");
 }
 
 // The standard library declares the contract with #HostEffects; lowering turns

@@ -10,6 +10,9 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
+#include <string>
+#include <utility>
 
 #ifdef _WIN32
 #include "platform/file.hpp"
@@ -72,6 +75,29 @@ struct StandardServices::Tables {
     // TLS streams of neura.net.tls.*, numbered on their own.
     std::map<std::int64_t, std::unique_ptr<provider::TlsStream, provider::TlsDeleter>> tls;
     std::int64_t next_tls = 1;
+    // Accepted connections handed off to another task and not adopted yet
+    // (handoff_provider.cpp): (kind, ID) to the ID of the listener that
+    // accepted them. The only kind is 0, a socket of `sockets`.
+    std::map<std::pair<std::int32_t, std::int64_t>, std::int64_t> unadopted;
+    // eBPF programs and maps of neura.net.ebpf.* (ebpf_provider.cpp, Linux).
+    struct EbpfObject {
+        struct Attachment {
+            // The target (a cgroup directory or a map) or, for a link, the link.
+            int descriptor = -1;
+            int attach_type = 0;
+            // Whether the provider opened the target and closes it.
+            bool owned = true;
+            bool link = false;
+        };
+        int descriptor = -1;
+        bool program = false;
+        // A program's attach point (0 SockOps, 1 SkMsg, 2 SkLookup) or a map's kind.
+        std::int32_t kind = 0;
+        std::int32_t key_size = 0;
+        std::vector<Attachment> attachments;
+    };
+    std::map<std::int64_t, EbpfObject> ebpf;
+    std::int64_t next_ebpf = 1;
     // Native memory and libraries of Std.DynamicForeign. Arena 0 is the
     // global arena, released at the end of the run.
     using Upcall = provider::Upcall;
@@ -209,6 +235,17 @@ struct SocketReference {
     std::shared_ptr<void> owner;
 };
 std::optional<SocketReference> hold_socket(NativeSocket descriptor);
+// The text of a socket address of `length` bytes (a sockaddr_storage): the
+// numeric address and port, or a Unix-domain path (`@` and the name for a
+// Linux abstract one, empty when unnamed) and port 0. Nothing when the
+// address cannot be formatted. neura.net.local_address and neura.net.accept
+// version 3 answer with it.
+std::optional<std::pair<std::string, std::int32_t>> socket_address_text(const void* address, std::size_t length);
+// neura.net.unix.seqpacket.*: Unix-domain SOCK_SEQPACKET sockets, on Linux;
+// Unsupported elsewhere. `cancellable` adds a service as it is given, at its
+// own version, overlapping and cancellable.
+void add_seqpacket_services(const Adder& add, const OverlapAdder& cancellable, StandardServices::Tables& tables,
+                            const Capabilities& capabilities);
 void add_socket_services(const Adder& add, const OverlapAdder& overlap, StandardServices::Tables& tables,
                          const Capabilities& capabilities);
 // TLS client and server streams (OpenSSL when built with NEURA_NVM_TLS).
@@ -216,6 +253,11 @@ void add_tls_services(const Adder& add, const OverlapAdder& cancellable, Standar
                       const Capabilities& capabilities,
                       const std::vector<ResolvedPath>& prefixes);
 void close_tls(StandardServices::Tables& tables);
+// neura.net.ebpf.* (ebpf and net groups; Linux, Unsupported elsewhere).
+void add_ebpf_services(const Adder& add, StandardServices::Tables& tables, const Capabilities& capabilities);
+void close_ebpf(StandardServices::Tables& tables);
+// The hand-off of accepted connections between tasks (neura.net.handoff.*).
+void add_handoff_services(const Adder& add, StandardServices::Tables& tables, const Capabilities& capabilities);
 void add_doq_services(const Adder& add, const Capabilities& capabilities,
                       const std::vector<ResolvedPath>& prefixes);
 

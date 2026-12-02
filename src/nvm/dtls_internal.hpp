@@ -3,7 +3,18 @@
 #include <algorithm>
 #include <cstdint>
 
+// OpenSSL's BIO_ADDR (openssl/bio.h), declared here so that this header needs
+// no OpenSSL include.
+union bio_addr_st;
+
 namespace neura::nvm::dtls_internal {
+
+// Whether two datagram addresses are the same IPv4 or IPv6 address and port
+// (tls_provider.cpp, in builds with NEURA_NVM_TLS). Any other family, AF_UNIX
+// included, is never the same: BIO_ADDR_rawaddress does not bound its output
+// by the buffer size it is given, and only the IP families fit the 16-byte
+// buffers the comparison uses.
+bool same_datagram_address(const bio_addr_st* left, const bio_addr_st* right);
 
 // The wait reported by neura.net.dtls.engine.exchange after OpenSSL asks to
 // retry a write (tls_provider.cpp). `retries` counts the consecutive retry

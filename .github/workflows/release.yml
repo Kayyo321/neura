@@ -120,22 +120,23 @@ jobs:
           # The Intel runner runs the crypto suites five to six times slower than the arm one
           # (release trial 21), and its suite reaches the 360-minute job limit: the pure-Neura
           # suites stdlib-crypto-advanced, stdlib-crypto-asymmetric and stdlib-crypto-pqc with
-          # its parts (hours each without the JIT) run on the other three targets, including arm macOS with
+          # their parts (hours each without the JIT) run on the other three targets, including arm macOS with
           # the same compiler, library and interpreter without the JIT
           # (docs/ContinuousIntegration.md, "Tests that run on fewer targets").
           - triple: x86_64-apple-darwin
             runner: macos-15-intel
             minimum: 174
-            exclude: "^(server-sql-postgres|stdlib-crypto-advanced|stdlib-crypto-asymmetric|stdlib-crypto-pqc(-.*)?)$"
+            exclude: "^(server-sql-postgres|stdlib-crypto-(advanced|asymmetric|pqc)(-.*)?)$"
             timeout-scale: 12
           # Windows runs the interpreter. Tests for the deferred server
-          # transports, PostgreSQL and native launcher are not registered,
-          # and the crypto suites are left out as on x86-64 macOS: 321 of the
-          # 327 tests CMake registers on Windows.
+          # transports and PostgreSQL are not registered; the PE launcher's
+          # native-pe-* tests are. The crypto suites are left out here and
+          # run in the crypto-windows jobs. The historical floor is 321, the
+          # original 327 Windows tests less six.
           - triple: x86_64-windows-msvc
             runner: windows-2022
             minimum: 321
-            exclude: "^(stdlib-crypto-advanced|stdlib-crypto-asymmetric|stdlib-crypto-pqc(-.*)?)$"
+            exclude: "^(stdlib-crypto-(advanced|asymmetric|pqc)(-.*)?)$"
             timeout-scale: 12
     env:
       NEURA_LIBCLANG_REQUIRED: "1"
@@ -296,6 +297,16 @@ jobs:
             -verify_return_error > trust.log 2>&1 || true
           grep -E "Verify return code" trust.log
           grep -q "Verify return code: 0 (ok)" trust.log
+
+      # The configured CTest inventory (docs/ContinuousIntegration.md, "Test
+      # inventories"), for the release configurations' expected lists.
+      - name: Save the test inventory
+        continue-on-error: true
+        run: |
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          ctest --test-dir build --show-only=json-v1 > build/ctest-inventory.json
+          "$python" -c "import json, sys; print(len(json.load(open(sys.argv[1], encoding='utf-8'))['tests']), 'tests registered')" build/ctest-inventory.json
 
       - name: Build
         id: build
@@ -594,9 +605,81 @@ jobs:
           path: |
             sizes.txt
             build/build.log
+            build/ctest-inventory.json
             build/ctest-junit.xml
             build/Testing/Temporary/LastTest.log
             server-components.log
+          if-no-files-found: warn
+          retention-days: 90
+
+  # The crypto suites the Windows build job leaves out (its exclude pattern)
+  # run here, in two jobs that build the same windows-release configuration
+  # and share the entries by their estimated Windows times
+  # (docs/ContinuousIntegration.md, "Test inventories"). Without an
+  # inventory file for this configuration, its own listing is the set the
+  # shards are taken from; shard 1 of the split is the build job's part.
+  crypto-windows:
+    name: Test the crypto suites (x86_64-windows-msvc, part ${{ matrix.part }} of 2)
+    needs: plan
+    runs-on: windows-2022
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    env:
+      NEURA_LIBCLANG_REQUIRED: "1"
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+      WEIGHTS: tests/inventory/windows-weights.txt
+      DEDICATED: "^stdlib-crypto-(asymmetric|advanced|pqc)"
+      SHARDING: --shards 3 --dedicated-shards 2
+      SHARD: ${{ matrix.part == 1 && '2' || '3' }}
+    steps:
+      - name: Record when the job started
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - name: Keep LF line endings before checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - name: Check out the repository and its submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Select the Windows build environment
+        uses: ./.github/actions/windows
+      - name: Configure
+        shell: pwsh
+        run: >
+          cmake --preset windows-release -B build
+          "-DNEURA_VERSION_PRERELEASE=$env:PRERELEASE"
+          "-DNEURA_BUILD_COMMIT=$env:GITHUB_SHA"
+          -DNEURA_TEST_TIMEOUT_SCALE=12
+      - name: Save the test inventory
+        run: ctest --test-dir build --show-only=json-v1 > build/ctest-inventory.json
+      - name: Build
+        run: cmake --build build --parallel "$JOBS" 2>&1 | tee build/build.log
+      - name: Test
+        run: |
+          # SHARDING holds no shell pattern characters, so it splits into words.
+          selection=$(python scripts/check-test-inventory.py select build/ctest-inventory.json $SHARDING --shard "$SHARD" --weights "$WEIGHTS" --dedicated "$DEDICATED")
+          stop=$(date -d "@$((JOB_START + 340 * 60))" +%H:%M:%S)
+          ctest --test-dir build --parallel "$JOBS" --no-tests=error \
+            --output-on-failure --output-junit ctest-junit.xml -R "$selection" --stop-time "$stop"
+      - name: Require every test of this part to have run
+        if: ${{ !cancelled() }}
+        run: >
+          python scripts/check-test-inventory.py ran build/ctest-inventory.json build/ctest-inventory.json
+          build/ctest-junit.xml $SHARDING --shard "$SHARD" --weights "$WEIGHTS" --dedicated "$DEDICATED"
+      - name: Upload the build log and the test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-crypto-windows-${{ matrix.part }}
+          path: |
+            build/build.log
+            build/ctest-inventory.json
+            build/ctest-junit.xml
+            build/Testing/Temporary/LastTest.log
           if-no-files-found: warn
           retention-days: 90
 
@@ -767,7 +850,7 @@ jobs:
   publish:
     name: Publish
     if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-    needs: [plan, build, qualify, image-identity]
+    needs: [plan, build, crypto-windows, qualify, image-identity]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release

@@ -8,7 +8,9 @@ directory holding a file is refused with nothing written, and that examples/apps
 named `stock`.
 
 On Windows the fullstack server runs only where this build has neura-server-host.exe, and the desktop targets
-are built only where it has the native launcher; otherwise those cases say that they are not run.
+are built only where it has the native launcher; otherwise those cases say that they are not run. Under the
+sanitizers (NEURA_TEST_SANITIZERS=1) the desktop targets are not built either: a sanitized native child is larger
+than W-1, the 64 MiB limit of one bundle file, which a desktop target cannot raise.
 
 usage: new.py <neura> <source directory> <scratch directory>
 """
@@ -34,6 +36,7 @@ EXE = '.exe' if WINDOWS else ''
 SERVER_HOST = not WINDOWS or (NEURA.parent / f'neura-server-host{EXE}').exists()
 # A desktop target's child is a native executable, which needs this system's native launcher.
 NATIVE = any((NEURA.parent / 'lib/neura/launchers').glob(f'*/neura-launcher{EXE}'))
+SANITIZED = os.environ.get('NEURA_TEST_SANITIZERS') == '1'
 failures = []
 
 
@@ -96,6 +99,10 @@ def main():
             if target == 'desktop' and not NATIVE:
                 print(f'note: no native launcher in {NEURA.parent / "lib/neura/launchers"}; '
                       f'{template}: build --target desktop is not run')
+                continue
+            if target == 'desktop' and SANITIZED:
+                print('note: under the sanitizers a desktop child exceeds W-1 (64 MiB), which only the unsanitized '
+                      f'jobs check; {template}: build --target desktop is not run')
                 continue
             result = run('build', '--target', target, cwd=project, env=env)
             check(result.returncode == 0, f'{template}: build --target {target}')

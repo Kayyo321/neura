@@ -1,4 +1,5 @@
 #include "tier3.hpp"
+#include "compile_observer.hpp"
 #include "tier3_frame_liveness.hpp"
 #include "environment.hpp"
 
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <string_view>
 #include <utility>
@@ -23,6 +25,66 @@
 #include <charconv>
 #include "../../tests/bench-wall/frame-liveness-oracle.hpp"
 #endif
+
+namespace neura::nvm {
+namespace {
+
+std::int64_t thread_cpu_time() noexcept {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    std::timespec time{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0)
+        return static_cast<std::int64_t>(time.tv_sec) * 1'000'000'000 + time.tv_nsec;
+#endif
+    return -1;
+}
+
+class CompileScope {
+public:
+    CompileScope(CompileObserver* observer, const tier2::Region& program, tier3::Variant variant,
+                 std::string_view kind, std::uint32_t entry = nvr::absent)
+        : observer_(observer), event_{kind, "rejected", program.function, program.program_id,
+                                      static_cast<std::uint32_t>(variant), entry, {}, {}, {}, -1} {
+        if (!observer_) return;
+        cpu_start_ = thread_cpu_time();
+        event_.start = std::chrono::steady_clock::now();
+    }
+
+    ~CompileScope() { finish(event_.outcome); }
+
+    void finish(std::string_view outcome) noexcept {
+        if (!observer_) return;
+        event_.end = std::chrono::steady_clock::now();
+        const auto cpu_end = thread_cpu_time();
+        if (cpu_start_ >= 0 && cpu_end >= cpu_start_) event_.cpu_nanoseconds = cpu_end - cpu_start_;
+        event_.outcome = outcome;
+        event_.thread = std::this_thread::get_id();
+        observer_->compilation(event_);
+        observer_ = nullptr;
+    }
+
+private:
+    CompileObserver* observer_;
+    CompileEvent event_;
+    std::int64_t cpu_start_ = -1;
+};
+
+// Only diagnostic runs probe contention. Cache hits and wait intervals do
+// not count as code generation. Acquire the lock before timing publication.
+std::unique_lock<std::mutex> compile_lock(std::mutex& mutex, CompileObserver* observer,
+                                         const tier2::Region& program, tier3::Variant variant,
+                                         std::uint32_t entry = nvr::absent) {
+    if (!observer) return std::unique_lock(mutex);
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        CompileScope wait(observer, program, variant, "lock_wait", entry);
+        lock.lock();
+        wait.finish("acquired");
+    }
+    return lock;
+}
+
+} // namespace
+} // namespace neura::nvm
 
 namespace neura::nvm::tier3 {
 
@@ -233,10 +295,11 @@ public:
     Builder(const nvr::Image& image, const tier2::Region& region, Variant variant, bool inline_callee = false)
         : image_(image), region_(region), variant_(variant), inline_callee_(inline_callee) {}
 
-    BuildResult run(bool check) {
+    BuildResult run(bool check, bool carry_kernel_steps) {
         BuildResult result;
         auto program = std::make_unique<Program>();
         f_ = &program->ir;
+        f_->inline_kernels = carry_kernel_steps;
         if (!region_.program) return refuse("not a function program");
         prepare();
         if (!error_.empty()) return refuse(error_);
@@ -978,11 +1041,12 @@ private:
         return static_cast<unsigned>(element_width(image_.types[t.reference]));
     }
 
-    // Whether every value of `v`'s type fits `bytes` bytes.
+    // Whether the producer of `v` guarantees a word that fits `bytes` bytes.
     bool fits(std::uint32_t v, unsigned bytes) const {
-        const auto& type = f_->insts[v].type;
-        const unsigned bits = type.type == Type::Int ? type.width : 64U;
-        return bytes >= 8 || bits <= 8 * bytes;
+        const auto& in = f_->insts[v];
+        if (bytes >= 8 || (in.type.type == Type::Int && in.type.width <= 8 * bytes)) return true;
+        // An opaque binary32 word may require eight-byte storage.
+        return bytes == 4 && detail::rounded_binary32(in);
     }
 
     // The inline form of a state operation (docs/runtime/NVM.md,
@@ -1099,8 +1163,9 @@ private:
             const auto declared = declared_bytes(types[0].type);
             if (exit.operation == StateOp::WriteElement && !fits(args[2], declared)) {
                 // A value that may not fit the declared width: the reference
-                // store, which widens the storage when it does not.
-                heap_op(Op::Widen, {}, args[0], args[1], args[2]);
+                // store, which widens the storage when it does not. It names
+                // its bounds check, as an element access does (V10).
+                heap_op(Op::Widen, {}, args[0], args[1], args[2], none, 0, none, bounds);
                 break;
             }
             const auto data = heap_op(Op::LoadData, {Type::Ptr, 0}, entry);
@@ -1909,12 +1974,12 @@ private:
 
 } // namespace
 
-BuildResult build(const nvr::Image& image, const tier2::Region& program, bool check, Variant variant) {
-    return Builder(image, program, variant).run(check);
+BuildResult build(const nvr::Image& image, const tier2::Region& program, bool check, Variant variant, bool carry_kernel_steps) {
+    return Builder(image, program, variant).run(check, carry_kernel_steps);
 }
 
-BuildResult build_inline_callee(const nvr::Image& image, const tier2::Region& program) {
-    return Builder(image, program, Variant::Standard, true).run(false);
+BuildResult build_inline_callee(const nvr::Image& image, const tier2::Region& program, bool carry_kernel_steps) {
+    return Builder(image, program, Variant::Standard, true).run(false, carry_kernel_steps);
 }
 
 namespace {
@@ -1924,13 +1989,47 @@ const std::uint8_t* const lazy_failed = reinterpret_cast<const std::uint8_t*>(st
 
 } // namespace
 
-static std::unique_ptr<Program> specialize_entry(const nvr::Image& image, const Function& original,
+// Both passes that tag a heap preflight need a CheckIndex in the reachable
+// graph. A length operand can become a LoadLength after a phi simplifies,
+// so leave that test and loop membership to the specialized graph.
+static std::vector<std::uint32_t> osr_candidate_entries(const Function& f) {
+    std::vector<std::uint32_t> entries;
+    for (std::uint32_t i = 1; i < f.entries.size(); ++i) {
+        if (f.region->entries[i].loop_header) entries.push_back(i);
+    }
+    if (entries.empty()) return entries;
+
+    std::vector<std::uint32_t> work;
+    for (std::uint32_t b = 0; b < f.blocks.size(); ++b) {
+        if (std::ranges::any_of(f.blocks[b].insts, [&](auto id) { return f.insts[id].op == Op::CheckIndex; })) {
+            work.push_back(b);
+        }
+    }
+    if (work.empty()) return {};
+    std::vector<std::uint8_t> reaches_check(f.blocks.size(), 0);
+    for (const auto b : work) reaches_check[b] = 1;
+    while (!work.empty()) {
+        const auto block = work.back();
+        work.pop_back();
+        for (const auto p : f.blocks[block].preds) {
+            if (!reaches_check[p]) {
+                reaches_check[p] = 1;
+                work.push_back(p);
+            }
+        }
+    }
+    std::erase_if(entries, [&](auto i) { return !reaches_check[f.entries[i].ir_block]; });
+    return entries;
+}
+
+static std::unique_ptr<Program> specialize_entry(const nvr::Image& image, Function original,
                                                  std::uint32_t index, bool verify,
                                                  std::span<const LoopSite> checked_loops) {
     auto entry = std::make_unique<Program>();
     auto& ir = entry->ir;
-    ir = original;
-    ir.entries.assign(1, original.entries[index]);
+    const auto selected = original.entries[index];
+    ir = std::move(original);
+    ir.entries.assign(1, selected);
     ir.blocks[ir.entries.front().ir_block].entry = 0;
     detail::remove_unreachable(ir);
     detail::compact(ir);
@@ -1963,14 +2062,24 @@ Program::EntryCode Program::entry(const nvr::Image& image, std::uint32_t index, 
         return {slot.program, address, slot.program == this ? index : 0};
     };
     if (const auto* found = slot.address.load(std::memory_order_acquire)) return cached(found);
-    const std::lock_guard lock(lazy_mutex);
+    const auto lock = compile_lock(lazy_mutex, compile_observer, *ir.region, ir.variant, index);
     if (const auto* found = slot.address.load(std::memory_order_acquire)) return cached(found);
 
-    if (index != 0 && osr_template && ir.region->entries[index].loop_header && osr_attempts < max_osr_attempts) {
+    bool tried_osr = false;
+    if (osr_template && std::ranges::binary_search(osr_entries, index)) {
+        CompileScope attempt(compile_observer, *ir.region, ir.variant, "osr", index);
+        tried_osr = true;
         ++osr_attempts;
         std::unique_ptr<Program> osr;
         try {
-            osr = specialize_entry(image, *osr_template, index, verify, osr_checked_loops);
+            // Every requested entry is cached, including generic fallbacks.
+            // The last possible attempt takes ownership of the template's IR.
+            if (osr_attempts == max_osr_attempts || osr_attempts == osr_entries.size()) {
+                auto last = std::move(osr_template);
+                osr = specialize_entry(image, std::move(*last), index, verify, osr_checked_loops);
+            } else {
+                osr = specialize_entry(image, *osr_template, index, verify, osr_checked_loops);
+            }
         } catch (const std::logic_error& error) {
             if (std::getenv("NEURA_TIER_DUMP")) {
                 std::fprintf(stderr, "tier 3 OSR program %u entry %u: %s\n", ir.region->program_id, index, error.what());
@@ -1998,11 +2107,14 @@ Program::EntryCode Program::entry(const nvr::Image& image, std::uint32_t index, 
                 bytes = generated.code.bytes.size();
                 slot.program = program;
                 slot.address.store(address, std::memory_order_release);
+                attempt.finish("published");
                 return {program, address, 0};
             }
         }
+        attempt.finish("rejected");
     }
 
+    CompileScope lazy(compile_observer, *ir.region, ir.variant, tried_osr ? "osr_fallback" : "lazy_entry", index);
     auto generated = jit::native::generate_entry(ir, index, verify);
     std::unique_ptr<jit::Program> code;
     if (generated.failure.empty()) {
@@ -2019,6 +2131,7 @@ Program::EntryCode Program::entry(const nvr::Image& image, std::uint32_t index, 
     bytes = generated.code.bytes.size();
     slot.program = this;
     slot.address.store(address, std::memory_order_release);
+    lazy.finish("published");
     return {this, address, index};
 }
 
@@ -2119,7 +2232,7 @@ const tier3::Program* TierCache::compile_native(const tier2::Region& program, ti
     if (!replacement && !slot.compare_exchange_strong(expected, native_forming, std::memory_order_acq_rel)) {
         previous = native_code(program, variant);
         if (!previous || !tier3::standard_variant(variant)) return previous;
-        const std::lock_guard lock(mutex_);
+        const auto lock = compile_lock(mutex_, compile_observer_, program, variant);
         const auto& pending = previous->pending_callees;
         if (previous->rebuild_attempted || pending.empty() ||
             !std::all_of(pending.begin(), pending.end(), [&](std::uint32_t callee) {
@@ -2130,6 +2243,8 @@ const tier3::Program* TierCache::compile_native(const tier2::Region& program, ti
                 return programs_[callee].region != nullptr;
             })) return previous;
     }
+    CompileScope work(compile_observer_, program, variant,
+                      replacement ? "backoff_rebuild" : previous ? "settlement_rebuild" : "initial");
     tier3::BuildResult built;
     std::vector<std::uint32_t> pending;
     std::map<std::string, std::uint64_t> inline_refusals;
@@ -2141,8 +2256,9 @@ const tier3::Program* TierCache::compile_native(const tier2::Region& program, ti
         // variants keep every call and return the reference's.
         if (built.program && tier3::standard_variant(variant) && options_.native_inlining) {
             const tier3::InlineSource source{
-                [this, previous, replacement, &pending](std::uint32_t function) -> tier3::InlineSource::CalleeProgram {
-                    const std::lock_guard lock(mutex_);
+                [this, previous, replacement, &pending, &program, variant](std::uint32_t function)
+                    -> tier3::InlineSource::CalleeProgram {
+                    const auto lock = compile_lock(mutex_, compile_observer_, program, variant);
                     const auto& found = programs_[function];
                     if (found.state == RegionEntry::State::Settled) return {found.region.get(), true};
                     if (!previous && !replacement) pending.push_back(function);
@@ -2162,8 +2278,10 @@ const tier3::Program* TierCache::compile_native(const tier2::Region& program, ti
                 // A rejected rebuild already has published code to keep.
                 if (!previous) {
                     ++inline_refusals["verification"];
+                    CompileScope fallback(compile_observer_, program, variant, "inline_fallback");
                     built = tier3::build(image_, program, tier3::verify_enabled(), variant);
                     if (built.program) built.program->ir.variant = variant;
+                    fallback.finish(built.program ? "built" : "rejected");
                 }
             }
         }
@@ -2174,8 +2292,8 @@ const tier3::Program* TierCache::compile_native(const tier2::Region& program, ti
             if (options_.native_passes && tier3::passes_enabled()) {
                 if (machine_code_ && tier3::standard_variant(variant) && original.entries.size() > 1) {
                     built.program->function_entry = tier3::specialize_entry(image_, original, 0, verify, checked_loops);
-                    const auto& entries = original.region->entries;
-                    if (std::any_of(entries.begin() + 1, entries.end(), [](const auto& entry) { return entry.loop_header; })) {
+                    built.program->osr_entries = tier3::osr_candidate_entries(original);
+                    if (!built.program->osr_entries.empty()) {
                         built.program->osr_template = std::make_unique<tier3::Function>(original);
                         built.program->osr_checked_loops.assign(checked_loops.begin(), checked_loops.end());
                     }
@@ -2186,12 +2304,15 @@ const tier3::Program* TierCache::compile_native(const tier2::Region& program, ti
         }
         if (built.program && machine_code_) {
             auto& native = *built.program;
+            native.compile_observer = compile_observer_;
             auto* entry = native.function_entry.get();
             auto generated = jit::native::generate(entry ? entry->ir : native.ir, tier3::verify_enabled());
             if (entry && !generated.failure.empty()) {
+                CompileScope fallback(compile_observer_, program, variant, "entry_zero_fallback", 0);
                 native.function_entry.reset();
                 entry = nullptr;
                 generated = jit::native::generate(native.ir, tier3::verify_enabled());
+                fallback.finish(generated.failure.empty() ? "generated" : "rejected");
             }
             if (generated.failure.empty()) {
                 built.program->machine = jit::Program::load(generated.code.bytes, generated.failure);
@@ -2242,7 +2363,7 @@ const tier3::Program* TierCache::compile_native(const tier2::Region& program, ti
     }
     bool settled_during_build = false;
     {
-        const std::lock_guard lock(mutex_);
+        const auto lock = compile_lock(mutex_, compile_observer_, program, variant);
         for (const auto& [reason, count] : inline_refusals) statistics_.native_inline_refusals[reason] += count;
         if (built.program) {
             std::sort(pending.begin(), pending.end());
@@ -2284,6 +2405,7 @@ const tier3::Program* TierCache::compile_native(const tier2::Region& program, ti
         // Settlement observes the wait record and this slot under one lock.
         if (!replacement) slot.store(published ? published : previous ? previous : native_failed, std::memory_order_release);
     }
+    work.finish(published ? (replacement ? "built" : "published") : "rejected");
     if (settled_during_build) return compile_native(program, variant);
     return published ? published : previous;
 }
@@ -2311,6 +2433,7 @@ void TierCache::note_native(bool machine, const std::string& off) {
 void TierCache::note_native_entry(std::uint64_t bytes, const std::string& failure, bool osr) {
     const std::lock_guard lock(mutex_);
     statistics_.native_bytes += bytes;
+    ++native_lazy_entries_;
     if (osr) ++statistics_.native_osr_programs;
     if (!failure.empty()) ++statistics_.native_rejections["an entry: " + failure];
 }

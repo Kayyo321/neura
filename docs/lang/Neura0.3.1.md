@@ -153,7 +153,7 @@ Neura 0.3.1 completes the first networking slice in `Std.Net.Core`, `Dns`, `Sock
 
 The software keystore and offline verification of attestation evidence are supported and are not exceptions.
 
-`Std.Net.Http` supports server body I/O, native HTTP/1.1 and HTTP/2 client exchanges, HTTP/2 frames and HPACK. See [HTTP build options and capabilities](../runtime/NVM.md#http-client-services). HTTP/3, QPACK and MASQUE transport operations return typed `Unsupported` in 0.3.1. General QUIC, RPC, Realtime and Mesh remain in progress for 0.3.1.
+`Std.Net.Http` supports server body I/O, native HTTP/1.1 and HTTP/2 client exchanges, HTTP/2 frames and HPACK. See [HTTP build options and capabilities](../runtime/NVM.md#http-client-services). HTTP/3, QPACK and MASQUE transport operations return typed `Unsupported` in 0.3.1. General QUIC, RPC, Realtime and Mesh remain in progress for 0.3.1. The internal DEFLATE, zlib and gzip implementation is in place ([Stdlib 13.1](Stdlib.md#131-stdencoding)). WebSocket permessage-deflate (RFC 7692), gRPC `gzip` and `deflate` compression, and compact JWE `"zip":"DEF"` use it. `H2Client` and `H2.serve_connection` run HTTP/2 connections in Neura, with an internal stateful HPACK and the Huffman code that QPACK shares; `Std.Net.Rpc.Grpc` runs gRPC over them (`Grpc.connect`, and `GrpcServer.serve` in a module of its own), with live client, server and bidirectional streams (`GrpcChannel.open_call`, `H2.serve_streams`), per-read deadlines from `grpc-timeout`, and a limit on the connections served at once (`ServeSettings.max_concurrent`); fourteen of grpc-go 1.84's interop cases pass in both directions, run locally ([Stdlib 11.4](Stdlib.md#114-stdnet)). A gRPC deadline bounds each wait of a call, in real time, not the whole call, which waits for the `select` arm on host reads. `H2.hpack_*` still use nghttp2. A server serves the streams of one connection in turn (head-of-line blocking per connection, which with a long live stream starves the connection's other calls until release item 12); concurrent streams across tasks wait for the TLS read/write halves.
 
 Direct TLS uses OpenSSL 4.1.0. Windows needs runtime verification for Winsock TLS and HTTP, guest-generation polling and the locked-memory provider. Generic secret locking protects the retained encoded representation with Linux page locking and dump exclusion or Windows `VirtualLock` with Windows Error Reporting memory exclusion. The original value and its aliases use ordinary program storage.
 
@@ -217,10 +217,14 @@ After install, `neura update`, `neura uninstall`, the SDK/runtime split, and `ne
   - file paths and line endings.
 
   A host feature that Windows cannot provide is a documented, typed `Unsupported` result. It is never a crash or a silent difference.
+
+  Windows limits of 0.3.1:
+  - **PostgreSQL:** the PostgreSQL provider of `Std.Data.Sql` is not built on Windows. Configuring with `NEURA_ENABLE_POSTGRES` there stops with an error, and at run time the provider reports that it is unavailable. SQLite works on Windows as elsewhere.
+  - **TLS and HTTP/2 (in progress, B7):** the server listeners' TLS adapter and HTTP/2 build on Windows from the pinned OpenSSL 4.1 and nghttp2 (`cmake/windows/server-components.cmake`). The Windows CI job that qualifies them is still to come, so until it passes they remain unverified on Windows.
 - Native tier-3 code generation either supports the Windows x64 calling convention or declines to tier 2 on Windows. Both paths must give identical results under the runtime-identity and tier-boundary gates.
 - Apps:
   - `neura build --target web|server|desktop` and `neura run` work on Windows;
-  - `neura package` produces a Windows desktop package (`.zip`, and `.msix` once trusted signing and a clean Windows install both pass), replacing today's E1033 refusal;
+  - `neura package` produces a Windows desktop package (`.zip`, and `.msix` once trusted signing and a clean Windows install both pass), replacing the 0.3.0 E1033 refusal;
   - the browser runtime is tested in Edge and Chrome on Windows.
 - The editor extension and the debugger work against the native Windows install.
 
@@ -279,7 +283,7 @@ They do not replace the runtime's memory manager.
 
 The declarations and usage examples in this document describe the proposed API using Neura syntax.
 
-Version 0.3.1 implements `Pointer<T>`, `ConstPointer<T>`, and `ListPointer<T>`. The other six types are planned. Ownership transfer, restricted borrowing, weak and soft reachability, and atomic reference updates require additional compiler or runtime support.
+Version 0.3.1 implements `Pointer<T>`, `ConstPointer<T>`, `ListPointer<T>`, `SharedPointer<T>`, `WeakPointer<T>`, `AtomicPointer<T>`, and `LockedPointer<T>`. It declares the other two types with the target types each accepts and its task-transfer rules, below. They have no public constructor yet, and the milestone that adds each one's constructor and operations is listed there. Ownership transfer, restricted borrowing, weak and soft reachability, and atomic reference updates require additional compiler or runtime support.
 
 They must not be implemented as ordinary wrappers if doing so would weaken their stated guarantees.
 
@@ -287,7 +291,7 @@ They must not be implemented as ordinary wrappers if doing so would weaken their
 
 # 2. Pointer Types
 
-## 2.1 Pointer<escape><T></escape>
+## 2.1 `Pointer<T>`
 
 ### Purpose
 
@@ -308,7 +312,7 @@ let p: Pointer<int64> = new(storage);
 
 A `Pointer<T>` references a managed storage cell.
 
-**0.3.1 decision.** Creating the first pointer to a live `Cell<T>` acquires a separate, private handle to its storage. The cell and pointer see the same values until the cell is destroyed. `destroy cell` invalidates every cell alias and runs its normal cleanup. The pointer and its clones retain the storage until their last holder becomes unreachable. A cell that never acquires a pointer uses its original representation and allocation costs.
+**0.3.1 decision.** Each pointer created from a live `Cell<T>` acquires its own private handle to the cell's storage. Clones and read-only views share the handle of the pointer they come from. The cell and pointer see the same values until the cell is destroyed. `destroy cell` invalidates every cell alias and runs its normal cleanup. The pointer and its clones retain the storage until their last holder becomes unreachable. A cell that never acquires a pointer uses its original representation and allocation costs.
 
 ### API
 
@@ -342,7 +346,7 @@ let current = p.read();   // 20
 - `clone()` cannot create a dangling reference.
 - `write()` accepts only values of the declared type.
 - A non-nil `Pointer<T>` always refers to valid managed storage.
-- Mutable pointers follow the [task transfer rules](#type-erasure-and-native-code), including moves through a join result.
+- Pointers follow the [task transfer rules](#type-erasure-and-native-code), including moves through a join result.
 
 A `Pointer<T>` binding may itself be `nil` under Neura's existing class-reference rules. Dereferencing a nil pointer produces a defined runtime trap, never an unchecked memory access.
 
@@ -350,7 +354,7 @@ For reference-valued `T`, `read()` follows Neura's ordinary value semantics: it 
 
 ---
 
-## 2.2 ConstPointer<escape><T></escape>
+## 2.2 `ConstPointer<T>`
 
 ### Purpose
 
@@ -418,7 +422,7 @@ The library must not introduce an ordinary mutable object reference as a substit
 
 ---
 
-## 2.3 ListPointer<escape><T></escape>
+## 2.3 `ListPointer<T>`
 
 ### Purpose
 
@@ -507,13 +511,25 @@ A list view and its subviews hold the structural version recorded at constructio
 
 Static use of a managed pointer at the `Std.DynamicForeign` boundary is an error. For an erased argument, native argument packing checks the object's runtime class and uses its existing argument-layout failure for a managed pointer before a foreign call.
 
-Mutable `Pointer<T>` and `ListPointer<T>` values are never shared between live tasks. A join result moves them from the finished task to the joining task. A `ConstPointer<T>` with a deeply immutable transferable value may cross to another task on the scheduler. Isolated parallel work uses its own heap and cannot use a live view of the original storage.
+`Pointer<T>`, `ConstPointer<T>`, and `ListPointer<T>` values are never shared between live tasks. Each class is `#NotThreadSafe`. Giving one to a spawned task, sending one on a channel or in a `select` send arm, or passing one to a parallel item produces E0602. Reading one through a `const` global from a spawned call or a parallel worker produces E0601. A join result moves them from the finished task to the joining task. Isolated parallel work uses its own heap and cannot use a live view of the original storage.
 
-`ConstPointer<FrozenList<T>>` can be used within a task. Sending it to another task produces E0602 because `FrozenList<T>` has private list backing that does not meet the task-transfer rules. Shared frozen backing across tasks is a proposed future extension.
+**0.3.1 decision (revised).** A `ConstPointer<T>` stays in its task even when `T` is deeply immutable. The storage it reads remains writable through any `Pointer<T>` to the same cell. If another task held the view, what it read would depend on the schedule, which is a data race under the [memory model](Concurrency.md#54-memory-model). To give another task what a view reads, give it the value: `view.read()` is transferable when `T` is. Sharing an immutable object by reference between tasks is planned for `SharedPointer<T>` over an `#Immutable` `T`.
+
+**Declared types (0.3.1).** The other six types are declared with these rules, which the compiler checks on each instantiation and at every task boundary:
+
+| Type | Target type | Between tasks | Constructor and operations |
+| --- | --- | --- | --- |
+| `UniquePointer<T>` | A class or interface (E0418 otherwise) | Stays in its task (`#NotThreadSafe`) | Implemented (section 2.4): moves, placement, and borrows with their escape and read-only checks; a borrow of an owner in a field is checked at run time |
+| `SharedPointer<T>`, `WeakPointer<T>` | A class, interface, array, or list (E0418 otherwise) | Shared when `T` is deeply immutable and transferable; otherwise stays in its task (E0602) | Implemented (sections 2.5 and 2.6) |
+| `SoftPointer<T>` | A class, interface, array, or list (E0418 otherwise) | Shared when `T` is deeply immutable and transferable; otherwise stays in its task (E0602) | Implemented (section 2.7) |
+| `AtomicPointer<T>` | An `#Immutable` class (E0418 for any other type, E0580 for a mutable class) | Shared | Implemented (section 2.8) |
+| `LockedPointer<T>` | Any type | Shared | Implemented (section 2.9) |
+
+None of them is a parallel item (E0602) or a `const` global that a parallel worker reads (E0601): a parallel item runs in a heap of its own and would receive a copy. Each is a managed pointer at the native boundary, in casts, and for `destroy`, like the three implemented types.
 
 ---
 
-## 2.4 UniquePointer<escape><T></escape>
+## 2.4 `UniquePointer<T>`
 
 ### Purpose
 
@@ -527,6 +543,7 @@ Exactly one logical owner may exist at a time.
 
 | Method | Return type | Behavior |
 |---|---|---|
+| `new(target)` | `UniquePointer<T>` | Takes exclusive ownership of a value that nothing else refers to (E0465, 0.3.1) |
 | `move()` | `UniquePointer<T>` | Transfers ownership to a new handle |
 | `with_read(callback)` | Callback result | Temporarily grants read-only access |
 | `with_mut(callback)` | Callback result | Temporarily grants exclusive mutable access |
@@ -585,6 +602,23 @@ The compiler must track ownership transfer across function calls, control-flow b
 
 The library must not simulate exclusive ownership solely through runtime reference counts.
 
+**0.3.1 decision: moves are checked at compile time, with a runtime backstop.** A pass over the specialized program, before optimization, follows every local and parameter of a `UniquePointer` type:
+
+- A use as a value moves the owner: an argument, a return, an initializer, an assignment, a field store, a capture by a closure, and the receiver of `move()`. `with_read`, `with_mut`, `to_string`, `==`, `!=` and a nil test do not move it. Using a moved owner, or one that moved on some path into the use, such as a branch or an earlier iteration of a loop, is E0460. An assignment gives the binding a new owner, and overwriting an owner drops it (rule 8).
+- An owner in a field, a global or a closure's capture is a place the compiler cannot follow, so using it as a value is E0461. Its methods may be called: `holder.owner.move()` takes it out. The owner object checks those uses when they run. An operation on an owner that has moved traps with `invalid state: moved UniquePointer`. A `move()` or a `with_mut` while a borrow of the same owner runs, or a `with_read` while a `with_mut` runs, traps with `invalid state: UniquePointer already borrowed`. A trap ends the run, so the flags need no repair. Only the root object is exclusive: what the target's fields refer to may be shared (as for `SharedPointer`, section 2.5).
+- `new(target)` takes a value that nothing else refers to (E0465): a new object whose constructor does not keep its receiver, or a local whose only definition is one and whose only use is this argument.
+- An owner is never somewhere it could be copied without the compiler seeing (E0466): a type argument, including `Optional`, `Cell`, a collection, a task's result and a generic function's; an element of an array, a list or a tuple; an enum payload; a conversion to `class`, an interface or `any`, also as an overloaded function's argument or an extension call's receiver; the subject of a type test; or the target type of a cast, a type test or a type pattern. `nil` stands for "no owner". A generator cannot keep an owner across a `yield` or take one as a parameter (E0477). `Std.Reflect` does not list or set a field that holds an owner, and has no constructor or method that takes or returns one: reading such a field by name fails as for a field that does not exist. These restrictions are lifted when generic containers can move out what they hold, in a later release.
+- A `UniquePointer` stays in its task (`#NotThreadSafe`, E0602). Since a task's result is a type argument of `Task<T>`, a task cannot return one in 0.3.1.
+- A closure that captures an owner moves it, except a callback written at a call of `with_read` or `with_mut`: that callback borrows the other owners it names for the call, which keep their owner afterwards. Inside it, `move()` on such an owner, or any use of the owner whose `with_read` or `with_mut` is running, is E0463.
+- `defer owner.with_read(...)` and `defer owner.with_mut(...)` borrow the owner until the deferred call runs, at the end of its block: moving or assigning the owner before then is E0463.
+- A nil test of a `UniquePointer` field read through a binding that is never assigned, such as `if (holder.owner) { holder.owner.move(); }`, narrows the field for the nil analysis (W0006) until the field is assigned or a call is made, other than the owner's own `with_read`, `with_mut` and `to_string`: another reference to the holder could clear the field. The narrowing only decides the warning; the run-time check of the owner is the guarantee.
+- `Std.Reflect` does not show a `UniquePointer`'s `move`, `with_read` or `with_mut`.
+- A `with_read` or `with_mut` callback is a lambda or the name of a function, written at the call (E0464), where it is checked. A function value passed in or kept in a binding is rejected, and so is `with_read` or `with_mut` taken as a function value. `defer` keeps the callback written in it.
+- The target is lent to the callback as its parameter and cannot escape it (rule 6, E0462). It, or a part of it that can refer to objects, is not returned, stored in a field, a global, an element, a list or a binding outside the callback, or sent on a channel. It is not passed to a function whose retention summary keeps it, or to a function value. It is not captured by a function value whose body keeps it, or by a task, even one joined inside the callback. A function value that returns it is given to no function but a `with_read`, which returns what its callback returns. A number, a string or a deeply immutable value read from it may leave. This is the escape check of a `using` resource, over the callback's body; a named function is checked by its summary. It is also not sent by a `select`'s send arm, or kept by a class's own `to_string`, `equals` or `hash_code` that a value's member runs, or by a `get` or `set` clause of a part of it, including a set clause's `instance`, the part a store replaces. A reference to a field or an element of the target holds the target. The check is default-deny: the target reaching an operation it does not list as safe is an error. It is conservative: appending the target to a list that never leaves the callback is rejected too, and so is a callback two levels inside the lent one that names the target.
+- A `with_read` callback does not write its target or an object reached from it (rule 5, E0467). The check reads the write facts of the callback's summary, which follow aliases and calls. A call of a function value counts as writing everything its arguments and captures reach, and so does taking a reference to a field or an element of the target; a nested `with_read` or `with_mut` with a callback written at the call counts as that callback. A function value made in the callback that captures the target may not write anything it captured, which rejects some callbacks that change only another captured object.
+- A `UniquePointer` cannot own an instance of a class with a `get` or `set` clause, or of a class or interface such a class is assignable to (E0466): the clause runs with the instance on every read or store and can keep it.
+- A conflicting borrow of an owner in a field (rules 4, 5 and 7), which the compiler cannot follow, is checked when it runs.
+
 ### Safety guarantees
 
 - No use-after-move.
@@ -596,7 +630,7 @@ The library must not simulate exclusive ownership solely through runtime referen
 
 ---
 
-## 2.5 SharedPointer<escape><T></escape>
+## 2.5 `SharedPointer<T>`
 
 ### Purpose
 
@@ -613,6 +647,8 @@ It is intended for data structures, graph representations, shared application ob
 | `with_read(callback)` | Callback result | Provides scoped read access |
 | `with_mut(callback)` | Callback result | Provides task-local, checked mutable access |
 | `downgrade()` | `WeakPointer<T>` | Creates a weak reference |
+| `release()` | `void` | Ends this owner claim (0.3.1) |
+| `close()` | `Result<Unit>` | Ends this owner claim if it is held, for `using` (0.3.1) |
 
 ### Example
 
@@ -651,6 +687,19 @@ Weak references do not contribute to strong reachability.
 
 A public `ref_count()` is intentionally excluded from the initial API. Neura's garbage collection and ordinary class aliases make raw ownership counts unsuitable as correctness guarantees.
 
+**0.3.1 decision: owner claims end explicitly.** When a collection runs is not part of Neura's deterministic contract, so whether a target is still reachable cannot decide what a program observes. Ownership is therefore counted in explicit claims:
+
+- `new(target)` creates the first owner claim. `clone()` on a SharedPointer, and a successful `upgrade()` on a WeakPointer, each add one.
+- `release()` ends one claim. A plain alias of a SharedPointer (`let b = a;`) is the same claim, not a new one, so releasing either releases both.
+- A second `release()` of the same claim traps with `invalid state: SharedPointer released twice`. Any other use of a released claim traps with `invalid state: released SharedPointer`.
+- `close()` ends the claim if it is still held and returns `Ok`; closing again does nothing, as `Std.Io.Closeable` requires. So `using (copy = shared.clone()) { ... }` ends the claim when the block is left, in a function whose result is a `Result` (E0473).
+- When the last claim ends and no `SoftPointer` keeps the target (section 2.7), the target *expires*: every WeakPointer to it returns `None`, and the pointer drops its reference so that collection can reclaim the target once nothing else holds it.
+- A claim that is never released keeps the target available for as long as anything can reach its group. Release claims that a weak reference should outlive.
+
+**0.3.1 decision: the target belongs to the pointer.** `new(target)` takes a value that nothing else refers to (E0465): a new object whose constructor does not keep its receiver, an array or list literal, or a local whose only definition is one of these and whose only use is this argument. An `#Immutable` object is accepted when it is new, whatever its constructor does, since it never changes. Only the target itself is checked, not what its fields refer to. The pointer keeps its own handle to a class target, so `destroy` of the object read from it traps with `invalid reference handle: pointer-owned storage is released by collection`. An array target lives on the managed heap, as a `ListPointer`'s array does.
+
+**0.3.1 decision: scoped access.** `with_read<U>(callback: func(T) -> U)` returns the callback's result. `with_mut(callback: func(T) -> void)` takes a callback without a result, because a generic function cannot be overloaded and `void` is not a type argument. While a `with_mut` runs, a `with_mut` or `with_read` of the same target traps with `invalid state: SharedPointer is borrowed by with_mut`. There is no other borrow check: `read()` already returns the target under the ordinary reference rules. Across tasks, `with_mut` does not wait: while one task's `with_mut` runs, another task's `with_mut` or `with_read` of the same target traps the same way. A target that tasks share is deeply immutable anyway, so there is nothing for `with_mut` to change, and `LockedPointer<T>` (section 2.9) is the way to mutate shared state.
+
 ### Mutability and concurrency
 
 `SharedPointer<T>` does not automatically make mutable `T` thread-safe.
@@ -660,6 +709,8 @@ Mutable targets remain subject to Neura's task-isolation rules.
 Sharing a mutable target between tasks through `SharedPointer<T>` alone is prohibited.
 
 When cross-task sharing is required, use an immutable target, `AtomicPointer<T>`, or `LockedPointer<T>`, depending on the operation.
+
+**0.3.1 decision.** A SharedPointer or WeakPointer whose target type is deeply immutable and transferable may be given to another task, as the same claim (clone it first to give the task a claim of its own). The claims of one target are counted in state that every task reaches. Its methods change that state only in straight-line field operations before their first call, so no task switch falls between a read and the write that depends on it (`tests/pointer/polls.py`). Operations on one target's claims are therefore totally ordered ([Concurrency](Concurrency.md#54-memory-model)).
 
 ### Safety guarantees
 
@@ -672,7 +723,7 @@ When cross-task sharing is required, use an immutable target, `AtomicPointer<T>`
 
 ---
 
-## 2.6 WeakPointer<escape><T></escape>
+## 2.6 `WeakPointer<T>`
 
 ### Purpose
 
@@ -722,6 +773,8 @@ The result never contains an invalid or partially destroyed object.
 
 `is_alive()` is advisory. The target may become unavailable immediately after a successful check, so callers must use `upgrade()` to access it.
 
+**0.3.1 decision.** A target becomes unavailable when it expires (section 2.5): its last owner claim has ended and no `SoftPointer` keeps it (section 2.7). It never becomes unavailable because a collection ran. Until then, a WeakPointer keeps the target allocated, so a weak reference whose owners are never released keeps upgrading. While only SoftPointers keep a target, `upgrade()` succeeds as `fetch()` does, and returns `None` once the runtime has dropped the target at the heap limit. This is Java's order too: a weak reference to an object that is still softly reachable is not cleared. In a single task that uses no SoftPointer, `is_alive()` stays true until the program itself ends the last claim.
+
 ### Safety guarantees
 
 - Weak references cannot produce dangling dereferences.
@@ -732,7 +785,7 @@ The result never contains an invalid or partially destroyed object.
 
 ---
 
-## 2.7 SoftPointer<escape><T></escape>
+## 2.7 `SoftPointer<T>`
 
 ### Purpose
 
@@ -744,6 +797,7 @@ Unlike a strong pointer, a soft reference allows the runtime to discard its targ
 
 | Method | Return type | Behavior |
 |---|---|---|
+| `new(strong)` | `SoftPointer<T>` | A soft claim of the target of the SharedPointer `strong`, which stays an owner claim (0.3.1) |
 | `fetch()` | `Optional<SharedPointer<T>>` | Attempts to obtain a strong owner |
 | `is_available()` | `bool` | Advisory availability check |
 | `clear()` | `void` | Releases the soft reference's retention claim |
@@ -782,6 +836,14 @@ The collector determines whether to retain or clear softly reachable objects.
 
 Strong references always take precedence over soft-reference clearing.
 
+**0.3.1 decision: soft claims and eviction at the heap limit.** Like owners (section 2.5), soft references are counted in claims, and the collector never decides by itself what a program observes:
+
+- Each `SoftPointer` is one soft claim of its target. While an owner claim is held, the target is owned as usual. After the last owner claim ends, a target with a soft claim stays available: `fetch()` returns a new owner claim, and so does `upgrade()` on a WeakPointer of it.
+- `clear()` ends this pointer's claim; `fetch()` on it then returns `None` and `is_available()` returns `false`. Clearing again does nothing. When no owner claim and no soft claim remains, the target expires. A SoftPointer that becomes unreachable without `clear()` keeps its claim, as an unreleased owner claim does, until the runtime drops the target.
+- The runtime drops a target at one point only: when an allocation would exceed the heap limit (`--max-heap-cells`) after a collection. Then, before the heap-limit trap, it drops every target that only soft claims hold, collects again, and traps only if the allocation still does not fit. Those targets expire: `fetch()` and `upgrade()` return `None` from then on. A target with an owner claim is never dropped. Nothing else, and no timing of collections, drops a target, so a program that does not reach the heap limit never loses one.
+- The heap limit is exact in every tier, so eviction happens at the same point in every tier. A program that uses `SoftPointer` and approaches the heap limit may see different `fetch()` results in optimized and unoptimized builds; each build is exact in every tier. The same holds for `is_available()`, and for `upgrade()` and `is_alive()` on a WeakPointer of a target that only soft claims keep. An optimized build can allocate less, for example by reusing the result of a pure call ([IrOptimization.md](../IrOptimization.md#pure-calls)), and so evict at another point or not at all.
+- Tasks may share a SoftPointer whose target type is deeply immutable and transferable. Its methods change the shared claim counts in straight-line field operations, as SharedPointer's do (`tests/pointer/polls.py`), so the operations on one target are totally ordered.
+
 ### Safety guarantees
 
 - No dangling references following cache eviction.
@@ -796,11 +858,11 @@ Soft references do not guarantee cache retention.
 
 Programs must treat every `fetch()` as potentially returning `None`.
 
-Memory-pressure heuristics are runtime policy, not part of the language's deterministic execution guarantees.
+Memory-pressure heuristics are runtime policy, not part of the language's deterministic execution guarantees. In 0.3.1 the only heuristic is eviction at the heap limit, which is deterministic in each build.
 
 ---
 
-## 2.8 AtomicPointer<escape><T></escape>
+## 2.8 `AtomicPointer<T>`
 
 ### Purpose
 
@@ -880,6 +942,8 @@ More relaxed memory-ordering options are outside the initial proposal.
 
 An optimization must not introduce observable data races or invalid reference states.
 
+**0.3.1 decision.** An `AtomicPointer` is made from a `SharedPointer`, `new(initial)`, and its slot holds one owner claim of its current target (section 2.5). `load()` and the result of `swap()` are owner claims, which the caller releases like any other. `store()` and a successful `compare_exchange()` end the slot's claim of the previous target, which may expire it. `compare_exchange()` compares targets, not claims: two claims of the same target are the same reference. Passing a released claim traps with `invalid state: released SharedPointer`. Each operation changes the slot and the owner counts in straight-line field operations after its last call, so no task switch falls between a read and the write that depends on it (`tests/pointer/polls.py`), and the operations on one AtomicPointer are totally ordered ([Concurrency](Concurrency.md#54-memory-model)).
+
 ### Safety guarantees
 
 - No torn reference reads or writes.
@@ -891,7 +955,7 @@ An optimization must not introduce observable data races or invalid reference st
 
 ---
 
-## 2.9 LockedPointer<escape><T></escape>
+## 2.9 `LockedPointer<T>`
 
 ### Purpose
 
@@ -947,6 +1011,13 @@ For mutable reference-valued `T`, `read()` cannot simply return the protected ob
 The compiler and runtime must prevent protected mutable state from escaping through callback return values, captures, or stored aliases.
 
 This is particularly important when `T` is a mutable class.
+
+**0.3.1 decision.** `LockedPointer<T>` keeps its value in a `Std.Concurrent.Guarded`, so its operations behave as `Guarded.with` does ([Concurrency](Concurrency.md#8-shared-state)):
+
+- `new(value)` takes only a transferable `T` (E0602), because the caller could keep an alias to any other value. `locked<T>(initializer)` builds a value of any type inside the lock; its captures must be transferable and it must be task-safe (E0601).
+- `read()` returns the value and needs a deeply immutable `T` (E0580). `update(callback: func(T) -> T)` replaces the value. `with<U>(callback: func(T) -> U)` returns the callback's result, which must be transferable (E0602).
+- A callback's captures must be transferable and it must be task-safe, so it cannot store the value anywhere that outlives the lock, and its result cannot refer to the value unless that value is transferable.
+- An operation of another task waits until the current one returns, first come, first served. An operation of the same LockedPointer inside a callback traps with `invalid state: guard already held`. A cycle of waits across tasks is a deadlock. A trap ends the run, so the lock is never left in an invalid state.
 
 ### Safety guarantees
 
@@ -1333,7 +1404,7 @@ Before release, the implementation must include positive and negative tests for:
 
 1. Strong-reference reachability.
 2. Weak-reference expiration and upgrade.
-3. Soft-reference clearing during garbage collection.
+3. Soft-reference clearing during garbage collection (in 0.3.1, at the heap limit, which collects first).
 4. Bounds validation, including negative and overflowing indices.
 5. Nested collection views.
 6. Collection resizing and view invalidation.

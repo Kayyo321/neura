@@ -513,6 +513,11 @@ private:
             const auto* summary = known(id) ? purity_.summary(id) : nullptr;
             if (!known(id)) return false; // allocation using the implicit constructor
             if (!summary || slot >= summary->retention.size()) return !symbol(id).has_body;
+            // A closure is kept only when the callee keeps the closure object
+            // itself: a call of it may keep or return what it captured
+            // (purity.hpp, keeps_object), which is not the closure.
+            if (closure && summary->retention[slot] != PurityAnalysis::Retention::NotRetained)
+                return purity_.keeps_object(id, slot);
             switch (summary->retention[slot]) {
             case PurityAnalysis::Retention::Elsewhere: return true;
             case PurityAnalysis::Retention::Unknown: return closure || !symbol(id).has_body;
@@ -520,6 +525,25 @@ private:
             case PurityAnalysis::Retention::NotRetained: return false;
             }
             return true;
+        });
+    }
+
+    // Whether a call may keep, or return, an object reached from argument
+    // `index`: for a closure, what it captured. A frame closure that another
+    // closure captured escapes when that is kept, though the outer closure
+    // itself may not be.
+    bool captures_kept(const IrNode& call, std::size_t index) const {
+        if (call.op == IrOp::CallClosure || scoped_virtual(call)) return index != 0;
+        if (call.op == IrOp::ExternalCall && known(call.symbol) && kernel_bound(symbol(call.symbol))) return false;
+        const auto targets = call.op == IrOp::VirtualCall ? purity_.targets(call) : std::vector{call.symbol};
+        const bool has_receiver = call.op == IrOp::VirtualCall || call.op == IrOp::BaseInitialize;
+        const std::size_t slot = index + (has_receiver ? 0 : 1);
+        if (targets.empty()) return index != 0;
+        return std::ranges::any_of(targets, [&](SymbolId id) {
+            if (!known(id)) return false; // allocation using the implicit constructor
+            const auto* summary = purity_.summary(id);
+            if (!summary || slot >= summary->retention.size()) return !symbol(id).has_body;
+            return summary->retention[slot] != PurityAnalysis::Retention::NotRetained;
         });
     }
 
@@ -572,7 +596,12 @@ private:
         case IrOp::CallClosure:
         case IrOp::ExternalCall:
             for (std::size_t i = 0; i < node.operands.size(); ++i) {
-                if (may_retain(node, i, true)) escape_closures(node.operands[i]);
+                if (may_retain(node, i, true)) {
+                    escape_closures(node.operands[i]);
+                } else if (captures_kept(node, i)) {
+                    for (const auto* closure : closures(node.operands[i]))
+                        for (const auto& captured : closure->operands) escape_closures(captured);
+                }
             }
             break;
         default: break;
@@ -662,12 +691,28 @@ private:
         }
         if (destination.op == IrOp::Field) {
             const auto kind = static_field(program_, destination.symbol) ? EscapeKind::ArrayInGlobal : EscapeKind::ArrayInField;
+            // A constructor of the trusted pointer implementation stores the
+            // array that a view or shared pointer keeps; the allocation was
+            // retained where the program constructed the pointer.
             const bool view_backing = known(destination.symbol) && known(body_.owner) &&
-                symbol(destination.symbol).name == "source" &&
                 symbol(body_.owner).name == "init" &&
                 symbol(destination.symbol).owner == symbol(body_.owner).owner &&
-                pointer_class(program_, symbol(destination.symbol).owner) == PointerKind::List;
-            if (!view_backing) arrays_into(kind, at, value, scope, destination.symbol);
+                trusted_pointer_declaration(program_, symbol(destination.symbol).owner);
+            // A soft or weak pointer moves the array its group's soft cell
+            // keeps back into the group: both are fields of the trusted
+            // implementation, and the array was retained where the shared
+            // pointer was made.
+            const auto moved_kept = [&] {
+                if (!known(destination.symbol) || !known(body_.owner) ||
+                    !trusted_pointer_declaration(program_, body_.owner) ||
+                    !trusted_pointer_declaration(program_, symbol(destination.symbol).owner))
+                    return false;
+                const auto set = origins(value, scope);
+                return !set.empty() && std::ranges::all_of(set, [](const Origin& origin) {
+                    return origin.kind == Origin::Kind::Field;
+                });
+            };
+            if (!view_backing && !moved_kept()) arrays_into(kind, at, value, scope, destination.symbol);
             references_into(EscapeKind::ReferenceInField, at, value, scope, destination.symbol);
         } else if (destination.op == IrOp::Load && known(destination.symbol) &&
                    symbol(destination.symbol).kind == SymbolKind::Global) {
@@ -738,7 +783,13 @@ private:
     }
 
     void retained(const IrNode& call, const StorageOwner& scope) {
-        const bool view = call.op == IrOp::Allocate && pointer_class(program_, call.type.symbol) == PointerKind::List &&
+        // The trusted pointer implementation passes a retained array on to
+        // its own classes.
+        if (call.op == IrOp::Allocate && known(body_.owner) && trusted_pointer_declaration(program_, body_.owner) &&
+            trusted_pointer_declaration(program_, call.type.symbol))
+            return;
+        const auto pointer = call.op == IrOp::Allocate ? pointer_class(program_, call.type.symbol) : PointerKind::None;
+        const bool view = (pointer == PointerKind::List || pointer == PointerKind::Shared) &&
                           !call.operands.empty() && call.operands.front().type.kind == TypeKind::Array;
         if (view) retain_view_array(call, scope);
         for (std::size_t i = view ? 1 : 0; i < call.operands.size(); ++i) {
@@ -865,6 +916,10 @@ private:
                 if (origin.kind == Origin::Kind::Local || origin.kind == Origin::Kind::Parameter ||
                     origin.kind == Origin::Kind::Unknown)
                     report(EscapeKind::ReferenceReturned, node, value, origin);
+            } else if (origin.kind == Origin::Kind::Field && known(body_.owner) &&
+                       trusted_pointer_declaration(program_, body_.owner)) {
+                // A shared pointer returns the array it keeps, whose allocation
+                // was retained on the managed heap where the pointer was made.
             } else if (borrowed || origin.kind == Origin::Kind::Unknown) {
                 report(EscapeKind::ArrayReturnedBorrowed, node, value, origin);
             }

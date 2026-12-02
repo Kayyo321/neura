@@ -1,0 +1,7 @@
+error[E0602]: a value of type B is not transferable, so it cannot be given to a spawned task
+  --> $DIR/transfer-cycle-asked-first.nra:22:24
+   |
+22 |             spawn take(B.W(1));
+   |                        ^^^^^^ not transferable
+
+For more information about this error, try `neura explain E0602`.

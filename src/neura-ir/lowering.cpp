@@ -552,6 +552,10 @@ private:
     IrNode propagate(const Expr& expr, Context& context);
     // The type any and the scope-bound conversion rule (lowering_any.inc).
     void reject_erasure(const IrType& actual, const IrType& target, const Span& span) const;
+    bool unique_owner(const IrType& type) const;
+    void reject_owner_erasure(const IrType& actual, const IrType& target, const Span& span) const;
+    void reject_owner_test(const IrType& subject, const Span& span) const;
+    void reject_owner_target(const IrType& actual, const IrType& target, const Span& span) const;
     void reserve_any(const std::string& name, const Span& span, std::string_view what) const;
     IrNode pack_any(IrNode inner, const Span& span);
     IrNode pack_expression(const Expr& expr, Context& context, bool call_argument);
@@ -2982,6 +2986,28 @@ IrNode Lowering::call(const Expr& expr, Context& context, const IrType* expected
         retained.operands.push_back(std::move(cell));
         return retained;
     }
+    if (!expr.operands.empty() && expr.operands.front().kind == ExprKind::Name &&
+        expr.operands.front().text == "register_soft_cell" &&
+        trusted_pointer_declaration(program_, lexical_owner(context))) {
+        if (expr.operands.size() != 2 || !expr.type_arguments.empty() || !expr.labels.empty())
+            throw Diagnostic(expr.span, "register_soft_cell takes one cell and no type arguments").with_code("E0407");
+        auto soft = value(expr.operands[1], context);
+        if (soft.type.kind != TypeKind::Object)
+            throw Diagnostic(soft.span, "register_soft_cell requires a soft cell object").with_code("E0403");
+        auto registered = node(IrOp::RegisterSoftCell, expr.span, soft.type);
+        registered.operands.push_back(std::move(soft));
+        return registered;
+    }
+    if (!expr.operands.empty() && expr.operands.front().kind == ExprKind::Name &&
+        expr.operands.front().text == "retain_object_storage" &&
+        trusted_pointer_declaration(program_, lexical_owner(context))) {
+        if (expr.operands.size() != 2 || !expr.type_arguments.empty() || !expr.labels.empty())
+            throw Diagnostic(expr.span, "retain_object_storage takes one value and no type arguments").with_code("E0407");
+        auto target = value(expr.operands[1], context);
+        auto retained = node(IrOp::RetainObjectStorage, expr.span, target.type);
+        retained.operands.push_back(std::move(target));
+        return retained;
+    }
 
     const auto& callee_expr = expr.operands.front();
     if (callee_expr.kind == ExprKind::OptionalMember) return optional_access(callee_expr, &expr, context);
@@ -3465,6 +3491,9 @@ SymbolId Lowering::select_overload(SymbolId group, const Expr& expr, std::size_t
     for (std::size_t i = 0; i < count; ++i) {
         const auto& input = expr.operands[i + first];
         auto argument = inputs[i] ? std::move(*inputs[i]) : value(input, context, &selected->types[i]);
+        // An argument lowered before the alternative was chosen has not been
+        // checked against its parameter's type yet (E0466, E0605).
+        reject_erasure(argument.type, selected->types[i], input.span);
         if (is_primitive_reference(selected->types[i]))
             argument = bind_reference(std::move(argument), selected->types[i]);
         else if (selected->casts[i] != no_symbol)
@@ -3535,8 +3564,13 @@ IrNode Lowering::binary(const Expr& expr, Context& context, const IrType* expect
         left = value(lhs, context, comparison ? nullptr : expected);
         if (equality && class_reference(left.type)) {
             if (rhs.kind == ExprKind::Nil) return nil_test(std::move(left), expr.span, op == "==");
+            // An owner is compared as itself, not converted to `class`
+            // (E0466): comparing does not copy it.
             const auto root = symbol(root_class()).type;
-            right = value(rhs, context, &root);
+            right = value(rhs, context, unique_owner(left.type) ? nullptr : &root);
+            if (unique_owner(left.type) && !class_reference(right.type))
+                throw Diagnostic(rhs.span, "expected a class or interface reference, got " + describe(right.type))
+                    .with_code("E0403").label("compared with a " + describe(left.type));
         } else {
             right = value(rhs, context, &left.type);
         }
@@ -4195,6 +4229,8 @@ IrNode Lowering::expression_node(const Expr& expr, Context& context, const IrTyp
         if (class_reference(source.type) && class_reference(target)) {
             const auto test = expr.kind == ExprKind::TypeTest;
             if (!test) reject_erasure(source.type, target, expr.span);
+            else reject_owner_test(source.type, expr.span);
+            reject_owner_target(source.type, target, expr.span);
             auto result = node(test ? IrOp::ClassIs : IrOp::ClassCast, expr.span, test ? bool_type : target);
             if (test) result.type_arguments.push_back(target);
             result.operands.push_back(std::move(source));

@@ -2060,9 +2060,12 @@ def neurad_checks(kit: Kit) -> None:
     check(home.neura("build", echo, "-o", image).returncode == 0, "the echo image builds")
     application = start_application(home.bin / "neura")
     stopped = start_application(home.bin / "neura")
-    identifier = next(a["id"] for a in ps(home.current()) if a["state"] == "running" and a["id"].endswith(".2"))
-    result = run([home.bin / "neura", "runtime", "stop", identifier], env=env)
-    check(result.returncode == 0 and "stopped" in result.stdout and stopped.wait(30) != 0, f"runtime stop reaches an application: {result.stdout}{result.stderr}")
+    applications = ps(home.current())
+    identifier = next((a["id"] for a in applications if a["state"] == "running" and a["id"].endswith(".2")), None)
+    if check(identifier is not None, f"the second application runs as <...>.2: runtime ps lists {applications}"):
+        result = run([home.bin / "neura", "runtime", "stop", identifier], env=env)
+        check(result.returncode == 0 and "stopped" in result.stdout and stopped.wait(30) != 0,
+              f"runtime stop reaches an application: {result.stdout}{result.stderr}")
     result = run([home.bin / "neura-uninstall", "uninstall", "--yes", "--terminate"], env=env)
     check(result.returncode == 0 and not home.root.exists(), f"uninstall --terminate: {result.stdout}{result.stderr}")
     check(application.wait(30) != 0, "the application was terminated")

@@ -32,9 +32,12 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 
 #ifdef _WIN32
 #include "platform/windows.hpp"
+#else
+#include <unistd.h>
 #endif
 
 namespace neura::testing {
@@ -172,13 +175,15 @@ private:
     nvm::HostSignature signature_;
 };
 
-// A virtual clock: it moves only when the driver would otherwise sleep.
+// The clock usually moves only when the driver would otherwise sleep. A
+// busy task can instead see a fixed advance on each scheduler clock read.
 class FakeClock final : public nvm::TaskClock {
 public:
-    std::int64_t now() override { return time; }
+    std::int64_t now() override { return time += increment_ns; }
     void wait_until(std::int64_t deadline) override { time = std::max(time, deadline); }
     bool virtual_time() const override { return true; }
     std::int64_t time = 1'000'000;
+    std::int64_t increment_ns = 0;
 };
 
 class FakeMonotonic final : public nvm::HostService {
@@ -485,16 +490,63 @@ struct Recorded {
     std::vector<std::uint64_t> schedule;
 };
 
-Recorded record_scenario(const Environment& environment, const std::string& scenario, nvm::RunLimits limits = {}) {
-    const auto& image = scenarios(environment);
+Recorded record_image(const nvr::Image& image, std::span<const std::string> arguments, nvm::RunLimits limits,
+                      std::int64_t clock_increment = 0) {
     World world;
+    world.clock.increment_ns = clock_increment;
     Recorded recorded;
     limits.schedule = &recorded.schedule;
     const auto bindings = world.bind(image);
-    recorded.trace = nvm::record(image, bindings, std::vector<std::string>{scenario}, limits, &world.clock);
+    recorded.trace = nvm::record(image, bindings, arguments, limits, &world.clock);
     recorded.text = nvm::write_trace(recorded.trace);
     recorded.output = world.console.output();
     return recorded;
+}
+
+Recorded record_scenario(const Environment& environment, const std::string& scenario, nvm::RunLimits limits = {}) {
+    return record_image(scenarios(environment), std::vector<std::string>{scenario}, limits);
+}
+
+NEURA_TEST(concurrency, execution_tiers_match_schedule_vectors_and_deterministic_io_traces) {
+    const auto busy = build_program({environment.source_dir / "tests" / "concurrency" / "busy-deadline.nra"});
+    const auto compare = [&](const std::string& fixture, const nvr::Image& image, std::span<const std::string> arguments,
+                             std::int64_t clock_increment, std::string_view expected_output) {
+        for (const auto quantum : {1, 2, 3, 7, 64, 1024}) {
+            nvm::RunLimits limits;
+            limits.tier = 0;
+            limits.task_quantum = quantum;
+            limits.max_steps = 2'000'000;
+            const auto expected = record_image(image, arguments, limits, clock_increment);
+            const auto label = fixture + ", quantum " + std::to_string(quantum);
+            check(expected.trace.outcome.completed && expected.trace.outcome.status == 0, label + ": completes");
+            check(expected.output.find(expected_output) != std::string::npos,
+                  label + ": missing '" + std::string(expected_output) + "' in output:\n" + expected.output);
+            check(std::ranges::count(expected.schedule, std::uint64_t{1}) > 1, label + ": task 1 ran several turns");
+            check(expected.text.find("\nclock ") != std::string::npos, label + ": a deadline expired");
+
+            limits.tier = 2;
+            for (const auto mode : {nvm::TierOptions::Tier3::Off, nvm::TierOptions::Tier3::Interp,
+                                    nvm::TierOptions::Tier3::Native}) {
+                nvm::TierOptions options;
+                options.tier3 = mode;
+                options.hint_after = options.search_after = options.region_after = options.native_after = 1;
+                options.programs = mode == nvm::TierOptions::Tier3::Off ? nvm::TierOptions::Programs::Off
+                                                                      : nvm::TierOptions::Programs::On;
+                nvm::TierCache cache(image, options);
+                limits.tier_cache = &cache;
+                const auto actual = record_image(image, arguments, limits, clock_increment);
+                const auto case_label = label + ", tier 3 mode " + std::to_string(static_cast<int>(mode));
+                check(actual.schedule == expected.schedule, case_label + ": scheduling decisions differ");
+                check_equal(actual.text, expected.text, case_label + ": the trace bytes");
+                check_equal(actual.output, expected.output, case_label + ": output");
+                check_equal(actual.trace.steps, expected.trace.steps, case_label + ": steps");
+                check_equal(actual.trace.peak_heap_cells, expected.trace.peak_heap_cells, case_label + ": peak heap");
+            }
+        }
+    };
+    compare("overlapping I/O", scenarios(environment), std::vector<std::string>{"mixed"}, 0,
+            "wait 99 failed: Cancelled");
+    compare("busy deadline", busy, {}, 250'000, "busy task stopped: true\n");
 }
 
 // What a replay of `trace` makes of the scenario: with no service bound.
@@ -799,10 +851,10 @@ struct Loopback {
         return service->invoke(HostRequest{0, 0, std::move(arguments)});
     }
 
-    // Starts the cancellable form (version 2) of an overlapping service and
-    // returns the request's sequence number.
-    std::uint64_t begin(std::string_view name, std::vector<HostValue> arguments) {
-        auto* service = registry.find(name, 2);
+    // Starts the cancellable form (version 2, or a later version) of an
+    // overlapping service and returns the request's sequence number.
+    std::uint64_t begin(std::string_view name, std::vector<HostValue> arguments, std::uint32_t version = 2) {
+        auto* service = registry.find(name, version);
         check(service != nullptr && service->overlapping() && service->cancellable(),
               "the cancellable form of " + std::string(name));
         const auto sequence = next_sequence++;
@@ -953,6 +1005,77 @@ NEURA_TEST(concurrency, overlapping_loopback_sockets_are_all_closed) {
     check(after <= before, "the process holds no more handles or descriptors than before: " + std::to_string(after) +
                                " after, " + std::to_string(before) + " before");
 }
+
+// neura.net.accept version 3 overlaps and is cancellable like version 2, and
+// answers [ID, address, port] with the peer's numeric address. A cancelled
+// accept answers 15 and leaves the connection that comes next to the next
+// accept.
+NEURA_TEST(concurrency, accept_version_3_overlaps_and_reports_the_peer) {
+    Loopback host;
+    const auto listener = host.call("neura.net.listen", {Loopback::text("127.0.0.1"), Loopback::number(0)});
+    check(listener.success, "listen on the loopback interface (error " + std::to_string(listener.value.bits) + ")");
+    const auto port = host.call("neura.net.local_port", {listener.value});
+    check(port.success, "the listener's port");
+
+    const auto cancelled = host.begin("neura.net.accept", {listener.value}, 3);
+    host.take(host.pending.poll());
+    check(!host.answers.contains(cancelled), "an accept waits for a connection");
+    host.pending.cancel(cancelled);
+    host.wait_for({cancelled});
+    check_equal(host.error_of(cancelled), std::uint64_t{host_error::cancelled}, "a cancelled accept");
+
+    const auto accepting = host.begin("neura.net.accept", {listener.value}, 3);
+    const auto client = host.call("neura.net.connect", {Loopback::text("127.0.0.1"), port.value,
+                                                        Loopback::number(5'000'000'000)});
+    check(client.success, "connect (error " + std::to_string(client.value.bits) + ")");
+    host.wait_for({accepting});
+    const auto& accepted = host.value_of(accepting);
+    check_equal(accepted.elements.size(), std::size_t{3}, "[ID, address, port]");
+    const auto local = host.call("neura.net.local_address", {client.value});
+    check(local.success, "the client's local address");
+    check_equal(accepted.elements.at(1).bytes, local.value.elements.at(0).bytes, "the peer address");
+    check_equal(accepted.elements.at(2).bits, local.value.elements.at(1).bits, "the peer port");
+    check(host.call("neura.net.write", {client.value, Loopback::text("v3")}).success, "write to the peer");
+    const auto read = host.call("neura.net.read", {accepted.elements.at(0), Loopback::number(8),
+                                                   Loopback::number(5'000'000'000)});
+    check(read.success && read.value.bytes == "v3", "the accepted ID is the client's peer");
+    check(host.pending.empty(), "nothing is pending");
+}
+
+#ifdef __linux__
+// neura.net.unix.seqpacket.receive is overlapping and cancellable at
+// version 1, the first version of a new service: a cancelled receive answers
+// 15 and takes no record, which the next receive gets.
+NEURA_TEST(concurrency, seqpacket_receive_overlaps_and_is_cancellable) {
+    Loopback host;
+    const auto path = (std::filesystem::temp_directory_path() /
+                       ("neura-seqpacket-" + std::to_string(::getpid()) + ".sock")).string();
+    std::filesystem::remove(path);
+    const auto listener = host.call("neura.net.unix.seqpacket.listen", {Loopback::text(path)});
+    check(listener.success, "seqpacket listen (error " + std::to_string(listener.value.bits) + ")");
+    const auto connecting = host.begin("neura.net.unix.seqpacket.connect", {Loopback::text(path)}, 1);
+    const auto accepting = host.begin("neura.net.accept", {listener.value}, 3);
+    host.wait_for({connecting, accepting});
+    const auto client = host.value_of(connecting);
+    const auto server = host.value_of(accepting).elements.at(0);
+
+    const auto cancelled = host.begin("neura.net.unix.seqpacket.receive",
+                                      {server, Loopback::number(64), Loopback::number(0)}, 1);
+    host.take(host.pending.poll());
+    check(!host.answers.contains(cancelled), "a receive waits for a record");
+    host.pending.cancel(cancelled);
+    host.wait_for({cancelled});
+    check_equal(host.error_of(cancelled), std::uint64_t{host_error::cancelled}, "a cancelled receive");
+
+    check(host.call("neura.net.write", {client, Loopback::text("record")}).success, "send a record");
+    const auto receiving = host.begin("neura.net.unix.seqpacket.receive",
+                                      {server, Loopback::number(64), Loopback::number(0)}, 1);
+    host.wait_for({receiving});
+    check_equal(host.value_of(receiving).elements.at(0).bytes, std::string("record"), "the record");
+    check(host.pending.empty(), "nothing is pending");
+    std::filesystem::remove(path);
+}
+#endif
 
 #ifdef _WIN32
 // IPv6 sockets are dual-stack on Windows, as Linux and macOS make them by

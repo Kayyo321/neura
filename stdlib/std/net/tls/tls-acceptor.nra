@@ -1,4 +1,6 @@
+let.promote _ = import:Std.Net.AcceptedConnection;
 let bytes = import:Std.Io.Internal.Bytes;
+let handoff = import:Std.Net.Internal.Handoff;
 let host = import:Std.Net.Socket.Internal.HostCalls;
 let host_error = import:Std.Core.Internal.HostError;
 let.promote _ = import:Std.Core.Error;
@@ -21,9 +23,17 @@ let.promote _ = import:Std.Core.Unit;
 /// configured with `NEURA_ENABLE_SERVER_TLS` has. The extended service supports client certificate requirements,
 /// exact version ranges and a kernel TLS request. For certificate rotation,
 /// build a new acceptor from `DynamicCertResolver.current()`; streams already accepted keep their certificate.
+///
+/// `accept_handle` takes only the TCP connection and returns an `AcceptedConnection` that carries the acceptor's
+/// settings. The task that adopts it with `TlsStream.adopt` runs the handshake, so one slow client delays only
+/// that task, never the accepting one (Concurrency.md section 8.4). `accept`, by contrast, handshakes before it
+/// returns, and the host's `neura.net.tls.accept` does not overlap: every task waits for it.
 /// @see [Std.Net.Tls.TlsAcceptor](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Tls-TlsAcceptor)
 .Since("0.3.0")
 export let TlsAcceptor = module (
+    /// @brief The handshake deadline of an adopted connection when the configuration's timeout is zero: 30 s.
+    const DefaultHandshakeNanos: int64 = 30000000000;
+
     /// @brief A listening socket that accepts TLS streams.
     .[Final, NoDiscard(reason: "an acceptor must be closed"), NotThreadSafe]
     export let TlsAcceptor = class implements Listener<SocketAddr, TlsStream> (
@@ -35,6 +45,19 @@ export let TlsAcceptor = module (
         export last config: TlsConfig;
         /// @brief Tracks whether the acceptor may still use the host ID.
         let open_now: bool = true;
+
+        /// @brief The most connections `accept_handle` keeps accepted and not yet adopted; at the limit it fails
+        /// with `AcceptedConnection.LimitCode` and takes no connection. 64 by default; a value outside 1 through
+        /// 65,536 traps with "invalid argument: max_unadopted".
+        .Since("0.3.1")
+        export let max_unadopted: int = DefaultMaxUnadopted;
+            | get: max_unadopted;
+            | set: {
+                if (value < 1 || value > 65536) {
+                    trap_with_message("invalid argument: max_unadopted");
+                }
+                max_unadopted = value;
+            };
 
         /// @brief Use `bind`; the handle comes from the library.
         export let init = func(opened: socket.Handle, address: SocketAddr, server: TlsConfig) {
@@ -64,6 +87,41 @@ export let TlsAcceptor = module (
                         ? "TLS operation is unavailable in this runtime"
                         : "TLS accept failed", bound.to_string())),
             };
+        };
+
+        /// @brief Waits for the next TCP connection without a handshake and returns it as a handle for another task
+        /// to adopt with `TlsStream.adopt`, which runs the handshake within this acceptor's `handshake_timeout`
+        /// (30 seconds when it is zero). The wait overlaps and is cancellable, as `TcpListener.accept` is. Fails
+        /// with `AcceptedConnection.LimitCode` at once, taking no connection, while `max_unadopted` connections it
+        /// accepted are still unadopted and open.
+        .[NoDiscard, Since("0.3.1")]
+        export let accept_handle = func -> Result<AcceptedConnection> {
+            return Result<AcceptedConnection>.Err(bytes.closed("listener", bound.to_string())) unless open_now;
+            handoff.check_limit(handoff.KindTcp, id, max_unadopted, bound.to_string())?;
+            last nanos = support.timeout_nanos(config.handshake_timeout);
+            last accepted: int64;
+            last peer: string;
+            match (host.accept(id)) {
+                host.PeerOutcome.Ok(connection) => {
+                    let [connection_id, address, port] = connection;
+                    accepted = connection_id;
+                    peer = socket.peer_label(address, port);
+                },
+                host.PeerOutcome.Error(code) => {
+                    return Result<AcceptedConnection>.Err(host_error.io(code, "accept failed", bound.to_string()));
+                },
+            }
+            match (handoff.detach(handoff.KindTcp, accepted, id)) {
+                host.DoneOutcome.Ok => {},
+                host.DoneOutcome.Error(code) => {
+                    host.close(accepted);
+                    return Result<AcceptedConnection>.Err(host_error.io(code, "accept failed", bound.to_string()));
+                },
+            }
+            return Result<AcceptedConnection>.Ok(new AcceptedConnection(new socket.Handle(accepted, peer),
+                config.certificate_file, config.key_file, handoff.pack(config.alpn()),
+                nanos == 0 ? DefaultHandshakeNanos : nanos, tls_connector.version_code(config.min_version),
+                tls_connector.version_code(config.max_version), config.client_ca_file, config.kernel_offload));
         };
 
         /// @brief Releases the listener. Closing again returns Ok.
