@@ -1990,7 +1990,10 @@ NEURA_TEST(concurrency, the_trace_of_a_started_request_is_version_4_and_its_repl
             "unexpected text 'cancellable'");
     rejects("neura-trace 4\n" + settings + "request a.b 1 [] task 0 tick 0 sideways\nok 0\n", 3,
             "expected 'overlapping', 'cancellable', 'started', or the end of the line");
-    rejects("neura-trace 5\n", 1, "unsupported trace version 5; expected 1 through 4");
+    // The next version after the newest this reader accepts.
+    rejects("neura-trace " + std::to_string(nvm::trace_file_version + 1) + "\n", 1,
+            "unsupported trace version " + std::to_string(nvm::trace_file_version + 1) + "; expected 1 through " +
+                std::to_string(nvm::trace_file_version));
     // Version 4 reads back. A trace with no started request is written as
     // version 3, the lowest that holds it.
     const auto text = "neura-trace 4\n" + settings +

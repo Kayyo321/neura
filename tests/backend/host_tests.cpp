@@ -776,7 +776,10 @@ NEURA_TEST(host, trace_files_round_trip) {
         fail("accepted malformed trace: " + std::string(text));
     };
     rejects("", 0, "missing the header");
-    rejects("neura-trace 5\n", 1, "unsupported trace version 5; expected 1 through 4");
+    // The next version after the newest this reader accepts.
+    rejects("neura-trace " + std::to_string(nvm::trace_file_version + 1) + "\n", 1,
+            "unsupported trace version " + std::to_string(nvm::trace_file_version + 1) + "; expected 1 through " +
+                std::to_string(nvm::trace_file_version));
     rejects("neura-trace 2\nrequest a.b 1 []\ncallback c.d 1 []\nok 0\noutcome completed 0\n", 4,
             "expected 'request', 'return', or 'ended'");
     rejects("neura-trace 2\nrequest a.b 1 []\ncallback c.d 1 []\n", 3, "no return");
