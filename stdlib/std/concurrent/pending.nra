@@ -57,7 +57,8 @@ export let Pending = module (
         };
 
         /// @brief Gives the request up when no result is kept: it is cancelled if its service can be, and its
-        /// answer is dropped. A later `wait` fails. Nothing happens once a result is kept.
+        /// answer is dropped. A later `wait` fails. Nothing happens once a result is kept. The request keeps its
+        /// `--max-pending-requests` slot until the answer to the cancel is delivered at a later scheduling point.
         export let abandon = func {
             if (id != 0) {
                 request_drop(id);
