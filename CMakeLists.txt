@@ -1637,6 +1637,15 @@ if(BUILD_TESTING AND NEURA_SDK)
         if(NEURA_SERVER_TEST_CURL)
             list(APPEND NEURA_SERVER_HOST_TEST_OPTIONS --curl "${NEURA_SERVER_TEST_CURL}")
         endif()
+        # A host-memory failure in the host's main thread (test_host_memory_failure).
+        # The preload replaces operator new for the whole process, and a sanitizer
+        # runtime (address, thread, undefined) replaces or wraps it too, changing
+        # the allocation and abort behaviour the test checks. So it is built only
+        # on Linux and only without any -fsanitize flag; the test skips without it.
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+            add_library(neura_host_fault_preload MODULE tests/server/host_fault_preload.cpp)
+            list(APPEND NEURA_SERVER_HOST_TEST_OPTIONS --fault-preload "$<TARGET_FILE:neura_host_fault_preload>")
+        endif()
         if(TARGET neura_http2_test_client)
             list(APPEND NEURA_SERVER_HOST_TEST_OPTIONS --http2-client "$<TARGET_FILE:neura_http2_test_client>")
         endif()
