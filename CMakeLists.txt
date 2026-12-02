@@ -1976,6 +1976,13 @@ if(BUILD_TESTING AND NEURA_SDK)
                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ui-test.py" --neura "$<TARGET_FILE:neura>" "${area_dir}")
         endif()
     endforeach()
+    # Type arguments that grow at each instantiation are E0808 at once. Before
+    # the size bound, `neura check` of this test never finished and `neura
+    # build` grew past 2 GB, so it has a short limit of its own.
+    add_test(NAME specialization-growing-arguments COMMAND neura check
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/types/polymorphic-doubling.nra")
+    set_tests_properties(specialization-growing-arguments PROPERTIES
+        PASS_REGULAR_EXPRESSION "error\\[E0808\\]" TIMEOUT 60)
     add_test(NAME laws-qualification COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/laws/qualification.py" "$<TARGET_FILE:neura>")
     add_test(NAME laws-proof-core COMMAND "${Python3_EXECUTABLE}"

@@ -408,6 +408,35 @@ private:
         }
     }
 
+    // The parts of `arguments`: each type with its arguments, at any depth.
+    // The count stops once it passes `limit`.
+    static std::size_t parts(const std::vector<IrType>& arguments, std::size_t limit) {
+        std::size_t count = 0;
+        for (const auto& argument : arguments) {
+            if (count > limit) break;
+            count += 1 + parts(argument.arguments, limit);
+        }
+        return count;
+    }
+
+    // E0808 before an instance's name is built: type arguments that grow at
+    // each instantiation (lane lang F2) would otherwise double the work at
+    // each level, long before the nesting limit.
+    void check_size(const std::string& generic, const std::vector<IrType>& arguments, const Span& where,
+                    const Origin& origin) {
+        if (parts(arguments, limits_.max_type_size) <= limits_.max_type_size) return;
+        const auto name = generic + "<...>";
+        auto error = Diagnostic(where, "generic specialization does not terminate: the type arguments of '" + name +
+                                           "' grow past " + std::to_string(limits_.max_type_size) + " parts")
+            .with_code("E0808").label("instantiates '" + name + "' with larger type arguments");
+        if (!origin.span.file.empty() && origin.span.offset != where.offset)
+            error.label(origin.span, origin.name.empty() ? "the chain of instantiations starts here"
+                                                         : "in this instantiation of '" + origin.name + "'");
+        error.note("each instantiation here instantiates one with larger type arguments, so specialization would "
+                   "never finish");
+        throw error;
+    }
+
     IrType type(const IrType& original, const Context& context, const Span& where) {
         if (original.kind == TypeKind::TypeParameter) {
             const auto found = context.substitution->find(original.symbol);
@@ -521,6 +550,8 @@ private:
 
     SymbolId nominal_instance(SymbolId generic, const std::vector<IrType>& arguments, const Span& where,
                               const Context& context) {
+        check_size(symbol(generic).name, arguments, where,
+                   context.copying ? context.origin : Origin{where, symbol(generic).name + "<...>"});
         const auto kind = symbol(generic).type.kind;
         const auto name = key(IrType{kind, "", generic, arguments});
         if (const auto found = instances_.find(name); found != instances_.end()) {
@@ -653,6 +684,8 @@ private:
     // the declaration's own owner.
     SymbolId function_instance(SymbolId generic, SymbolId owner, const std::vector<IrType>& arguments,
                                const Span& where, const Context& context) {
+        check_size(program_.symbols[generic].name, arguments, where,
+                   context.copying ? context.origin : Origin{where, program_.symbols[generic].name + "<...>"});
         const auto name = "F" + std::to_string(generic) + "@" + std::to_string(owner) +
                           key(IrType{TypeKind::Callable, "", no_symbol, arguments});
         if (const auto found = instances_.find(name); found != instances_.end()) {
