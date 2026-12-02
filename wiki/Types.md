@@ -781,7 +781,12 @@ each level it visits, so a value deeper than the frame limit (`--max-frames`,
 
 A box is heap storage, so a boxed payload cannot keep an array, a global one
 included: that is [E0451](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0451.md) at the construction, as for
-a class field. A list is the owned alternative. A class or a list still links values by reference where sharing is
+a class field. A list is the owned alternative. Nor can a boxed payload keep a
+borrow (`&T`) of a local or value parameter, even one used only in its frame
+([E0452](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0452.md)): a recursive enum holds borrows of locals
+only in payloads that are not boxed, so a list or tree of borrowed elements
+borrows from globals or fields of a long-lived owner, or holds the values
+themselves. A class or a list still links values by reference where sharing is
 wanted. A generic enum whose payload instantiates it with ever larger type
 arguments, such as `Node(E<[T, T]>)` inside `E<T>`, has no finite set of
 instances and is [E0808](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0808.md). A recursive enum crosses
