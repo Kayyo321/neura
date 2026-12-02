@@ -1663,15 +1663,20 @@ struct StartedRun {
     std::string output;
     std::vector<std::uint64_t> schedule;
     State state;
+    nvm::TierStatistics statistics;
 };
 
 // One recorded run with the fakes, or nothing where this platform has no JIT.
+// Tiers 1 and 2 lift, form regions and compile at the first arrival, so that
+// whatever these short programs can run there does.
 std::optional<StartedRun> record_started(const nvr::Image& image, nvm::RunLimits limits, const StartedSetting& setting,
                                          bool reads_cancellable) {
     World world;
     world.state.reads_cancellable = reads_cancellable;
     StartedRun run;
-    nvm::TierCache cache(image, {});
+    nvm::TierOptions options;
+    options.hint_after = options.search_after = options.region_after = options.native_after = 1;
+    nvm::TierCache cache(image, options);
     limits.schedule = &run.schedule;
     limits.tier = setting.tier;
     limits.jit = setting.jit;
@@ -1685,6 +1690,7 @@ std::optional<StartedRun> record_started(const nvr::Image& image, nvm::RunLimits
     run.text = nvm::write_trace(run.trace);
     run.output = world.console.output();
     run.state = world.state;
+    run.statistics = cache.statistics();
     return run;
 }
 
@@ -1707,7 +1713,13 @@ StartedRun started_scenario(const Environment& environment, const std::string& n
                 check(setting.jit == jit::Mode::On, name + ", " + setting.label + ": runs");
                 continue;
             }
-            if (repeat == 0) ++settings;
+            if (repeat == 0) {
+                ++settings;
+                const auto& statistics = run->statistics;
+                std::cout << name << ", " << setting.label << ": steps " << run->trace.steps << ", lifted "
+                          << statistics.steps.lifted << ", in regions " << statistics.steps.region << ", regions "
+                          << statistics.regions << ", compiled " << statistics.jit_compiled << "\n";
+            }
             if (!reference) {
                 reference = std::move(run);
                 continue;
@@ -1764,6 +1776,7 @@ void shadow_started(const nvr::Image& image, const std::string& name, nvm::RunLi
     nvm::run(image, bindings, std::vector<std::string>{}, limits, &world.clock);
     check(reports.empty(), name + ", under the shadow oracle: no difference" + (reports.empty() ? "" : ": " + reports[0]));
     check(notices.empty(), name + ", under the shadow oracle: no notice" + (notices.empty() ? "" : ": " + notices[0]));
+    check(hooks.syncs > 0, name + ", under the shadow oracle: it reached sync points");
     check_equal(world.console.output(), output, name + ", under the shadow oracle: the output");
 }
 
@@ -1897,6 +1910,15 @@ NEURA_TEST(concurrency, a_started_request_costs_8_cells_and_its_answer_is_charge
     const auto converted = peak("answer-taken", small);
     check_trap(converted, nvm::TrapKind::HeapLimit, "(task 0", "answer-taken under the limit");
     check(converted.trace.trap.function == 0 && converted.trace.trap.block == 3, "the trap names the take's block");
+    // The record's 8 cells are checked at the start, before anything changes.
+    nvm::RunLimits tight;
+    tight.max_heap_cells = none.trace.peak_heap_cells + 7;
+    const auto refused = peak("cells-held", tight);
+    check_trap(refused, nvm::TrapKind::HeapLimit, "(task 0", "cells-held 7 cells above cells-none");
+    check(refused.trace.trap.function == 0 && refused.trace.trap.block == 0, "the trap names the start's block");
+    check(refused.text.find("\nrequest ") == std::string::npos, "the refused start issued no request");
+    tight.max_heap_cells = none.trace.peak_heap_cells + 8;
+    check(peak("cells-held", tight).trace.outcome.completed, "cells-held 8 cells above cells-none completes");
 }
 
 NEURA_TEST(concurrency, a_select_waits_for_a_started_request_beside_a_channel) {
