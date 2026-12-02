@@ -5,6 +5,7 @@
 #include "ir-optimization/concurrency_support.hpp"
 #include "lexer/lexer.hpp"
 #include "neura-ir/attributes.hpp"
+#include "neura-ir/host_binding.hpp"
 #include "neura-ir/linker.hpp"
 #include "neura-ir/nir_format.hpp"
 #include "neura-ir/reference_storage.hpp"
@@ -523,6 +524,81 @@ NEURA_TEST(nir, started_requests_need_1_20_and_round_trip) {
     check(read_nir(wait_bytes, "wait").bodies.front().instructions.front().text == "request.wait", "it reads in 1.20");
     wait_bytes[6] = static_cast<std::uint8_t>(nir_started_minor - 1);
     expect_nir_error(wait_bytes, "a started request operation requires NeuraIR format 1.20");
+}
+
+// RULINGS-33 item 2: the started-request rules hold in the verifier for
+// lowered NeuraIR, so a .nir file cannot bypass them. A request scheduler
+// call outside the trusted library files and a kind 4 arm whose handle is not
+// a Pending's select_handle() are refused; the honest programs pass, and a
+// Pending program builds to the same image from source and through .nir.
+NEURA_TEST(nir, started_request_rules_hold_for_nir_input) {
+    const auto concurrency = environment.source_dir / "tests" / "concurrency";
+    const auto honest = lower_files({concurrency / "programs" / "started-requests.nra"});
+    check(verify_started_requests(honest).empty(), "an honest started-request program passes");
+    const auto reread = read_nir(write_nir(honest), "honest.nir");
+    check(verify_started_requests(reread).empty(), "and so does its .nir");
+    require_valid_ir(reread, "before specialization");
+
+    // The review's edit: a join arm's kind 2 changed to 4 on a Task receiver.
+    auto joined = lower_files({concurrency / "started-join-arm.nra"});
+    bool edited = false;
+    for (auto& body : joined.bodies) {
+        std::function<void(std::vector<IrNode>&)> walk = [&](std::vector<IrNode>& nodes) {
+            for (auto& node : nodes) {
+                if (node.op == IrOp::SchedulerCall && node.text == "select" && !node.operands.empty() &&
+                    node.operands.front().op == IrOp::Integer && node.operands.front().text == "2") {
+                    node.operands.front().text = "4";
+                    edited = true;
+                }
+                walk(node.operands);
+                walk(node.body);
+                walk(node.alternative);
+            }
+        };
+        walk(body.instructions);
+    }
+    check(edited, "the join arm was found");
+    const auto edited_file = read_nir(write_nir(joined), "joinarm_kind4.nir");
+    const auto joined_issues = verify_started_requests(edited_file);
+    check(!joined_issues.empty() && joined_issues.front().message ==
+              "a request select arm waits on the select_handle() of a Std.Concurrent.Pending",
+          "a kind 4 arm on a Task's handle is refused");
+    bool thrown = false;
+    try {
+        require_valid_ir(edited_file, "before specialization");
+    } catch (const Diagnostic& error) {
+        thrown = std::string(error.what()).find("a request select arm waits on") != std::string::npos;
+    }
+    check(thrown, "the build's verification refuses it");
+
+    // A request.cancel in program code, as a hand-written .nir could hold.
+    auto direct = lower_files({concurrency / "started-join-arm.nra"});
+    SymbolId main_body = no_symbol;
+    for (std::size_t i = 0; i < direct.bodies.size(); ++i) {
+        const auto& owner = direct.symbols[direct.bodies[i].owner];
+        if (owner.name == "main" && source_file(direct, direct.bodies[i].owner) != no_symbol &&
+            direct.symbols[source_file(direct, direct.bodies[i].owner)].library_path.empty())
+            main_body = static_cast<SymbolId>(i);
+    }
+    check(main_body != no_symbol, "the program's main has a body");
+    IrNode cancel{};
+    cancel.op = IrOp::SchedulerCall;
+    cancel.text = "request.cancel";
+    cancel.type = IrType{TypeKind::Void, "void", no_symbol, {}};
+    IrNode handle{};
+    handle.op = IrOp::Integer;
+    handle.text = "2";
+    handle.type = IrType{TypeKind::Integer, "uint64", no_symbol, {}};
+    cancel.operands.push_back(handle);
+    IrNode discard{};
+    discard.op = IrOp::Discard;
+    discard.operands.push_back(cancel);
+    auto& instructions = direct.bodies[main_body].instructions;
+    instructions.insert(instructions.begin(), discard);
+    const auto direct_issues = verify_started_requests(read_nir(write_nir(direct), "direct.nir"));
+    check(!direct_issues.empty() && direct_issues.front().message ==
+              "scheduler operation 'request.cancel' is used outside the library files of started requests",
+          "a request operation in program code is refused");
 }
 
 NEURA_TEST(nir, task_files_are_rejected_when_malformed_or_newer) {

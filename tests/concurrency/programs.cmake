@@ -808,6 +808,14 @@ foreach(tier IN LISTS timer_tiers)
     endforeach()
 endforeach()
 
+# A Pending program builds to the same image from source and through its .nir
+# (RULINGS-33 item 2: the verifier's started-request rules accept honest
+# lowered NeuraIR).
+must("started-requests nir" emit-ir "${programs}/started-requests.nra" -o started-requests.nir)
+must("started-requests from nir" build started-requests.nir -o started-requests-nir.nvr)
+must("started-requests from source" build "${programs}/started-requests.nra" -o started-requests-src.nvr)
+same_bytes("started-requests through .nir" started-requests-nir.nvr started-requests-src.nvr)
+
 # Reflection cannot build a Pending (RULINGS-33 item 1): the class is
 # ReflectPolicy.Strip and its seal is outside the reflection universe.
 must("pending-reflect" build "${SOURCE_DIR}/tests/concurrency/pending-reflect.nra" -o pending-reflect.nvr)

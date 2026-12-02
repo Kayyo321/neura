@@ -20,6 +20,14 @@ struct VerificationIssue {
 // program order, depth first.
 std::vector<VerificationIssue> verify_ir(const IrProgram& program);
 
+// The rules of started host requests (Concurrency.md section 6.1) on lowered
+// NeuraIR: the request scheduler operations appear only in the library files
+// of started requests, and a request select arm (kind 4) waits on the
+// select_handle() of a Std.Concurrent.Pending. A .nir file and lowering's
+// output are checked; specialized and optimized IR is not, because inlining
+// moves library code into program functions.
+std::vector<VerificationIssue> verify_started_requests(const IrProgram& program);
+
 // Throws a Diagnostic at the first issue. `stage` names the boundary being
 // checked, for example "before optimization".
 void require_valid_ir(const IrProgram& program, std::string_view stage);

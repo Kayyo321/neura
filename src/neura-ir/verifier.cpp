@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <charconv>
 #include <cstddef>
+#include <functional>
+#include <map>
 #include <set>
 #include <utility>
 
@@ -1982,8 +1984,90 @@ std::vector<VerificationIssue> verify_ir(const IrProgram& program) {
     return Verifier(program).run();
 }
 
+namespace {
+
+// The trusted files of started host requests (Concurrency.md section 6.1).
+bool started_request_file(const IrProgram& program, SymbolId id) {
+    const auto file = source_file(program, id);
+    if (file == no_symbol || file >= program.symbols.size()) return false;
+    const auto& path = program.symbols[file].library_path;
+    return path == "std/concurrent/internal/started.nra" || path == "std/concurrent/pending.nra";
+}
+
+void each_ir_node(const std::vector<IrNode>& nodes, const std::function<void(const IrNode&)>& visit) {
+    for (const auto& node : nodes) {
+        visit(node);
+        each_ir_node(node.operands, visit);
+        each_ir_node(node.body, visit);
+        each_ir_node(node.alternative, visit);
+    }
+}
+
+} // namespace
+
+std::vector<VerificationIssue> verify_started_requests(const IrProgram& program) {
+    std::vector<VerificationIssue> issues;
+    const auto pending_handle_call = [&](const IrNode& node) {
+        if ((node.op != IrOp::Call && node.op != IrOp::VirtualCall) || node.symbol >= program.symbols.size())
+            return false;
+        const auto& target = program.symbols[node.symbol];
+        if (target.name != "select_handle" || target.owner >= program.symbols.size()) return false;
+        const auto& owner = program.symbols[target.owner];
+        if (owner.kind != SymbolKind::Class || owner.name.rfind("Pending", 0) != 0) return false;
+        const auto file = source_file(program, target.owner);
+        return file != no_symbol && file < program.symbols.size() &&
+               program.symbols[file].library_path == "std/concurrent/pending.nra";
+    };
+    for (const auto& body : program.bodies) {
+        const bool trusted = started_request_file(program, body.owner);
+        // Locals that only an Initialize defines and only Loads read: a
+        // request arm's handle may be one, initialized by Pending.select_handle().
+        std::map<SymbolId, const IrNode*> defined;
+        std::map<SymbolId, int> definitions;
+        std::set<SymbolId> other_uses;
+        each_ir_node(body.instructions, [&](const IrNode& node) {
+            if (node.op == IrOp::Initialize && !node.operands.empty()) {
+                defined[node.symbol] = &node.operands.front();
+                ++definitions[node.symbol];
+            } else if (node.op != IrOp::Load && node.op != IrOp::Initialize && node.symbol != no_symbol) {
+                other_uses.insert(node.symbol);
+            }
+        });
+        each_ir_node(body.instructions, [&](const IrNode& node) {
+            if (node.op != IrOp::SchedulerCall) return;
+            if (!trusted && node.text.starts_with("request.")) {
+                issues.push_back({node.span, "scheduler operation '" + node.text +
+                                                 "' is used outside the library files of started requests"});
+                return;
+            }
+            if (node.text != "select" && node.text != "select+default") return;
+            for (std::size_t at = 0; at + 1 < node.operands.size();) {
+                const auto& kind = node.operands[at];
+                if (kind.op != IrOp::Integer) break;
+                if (kind.text == "4") {
+                    const auto& handle = node.operands[at + 1];
+                    bool from_pending = pending_handle_call(handle);
+                    if (!from_pending && handle.op == IrOp::Load && definitions[handle.symbol] == 1 &&
+                        !other_uses.contains(handle.symbol))
+                        from_pending = pending_handle_call(*defined[handle.symbol]);
+                    if (!from_pending)
+                        issues.push_back({handle.span, "a request select arm waits on the select_handle() of a "
+                                                       "Std.Concurrent.Pending"});
+                }
+                at += kind.text == "1" ? 3 : 2;
+            }
+        });
+    }
+    return issues;
+}
+
 void require_valid_ir(const IrProgram& program, std::string_view stage) {
     auto issues = verify_ir(program);
+    // The started-request rules hold for lowered NeuraIR, the form a .nir
+    // file holds and lowering produces; after specialization, inlining may
+    // move a library method's request operation into program code.
+    if (issues.empty() && stage.starts_with("before") && stage.find("specialization") != std::string_view::npos)
+        issues = verify_started_requests(program);
     if (!issues.empty()) {
         auto& first = issues.front();
         auto message = "NeuraIR verification failed " + std::string(stage) + ": " + first.message;
