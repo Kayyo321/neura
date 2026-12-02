@@ -8,6 +8,7 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <system_error>
 
 #ifdef __APPLE__
@@ -268,14 +269,16 @@ Start start(const Tool& tool, int argc, char** argv) {
 LeaseHandle lease_descriptor() { return lease; }
 
 int run_on_compiler_stack(const std::function<int()>& body) {
+    static_assert(compiler_stack_bytes == std::size_t{2} << 30, "the messages below name the size");
     CompilerWork work{&body, 1, nullptr};
 #ifdef _WIN32
     // STACK_SIZE_PARAM_IS_A_RESERVATION makes the size the thread's reserve,
     // not its initial commit, as pthreads does.
+    static_assert(compiler_stack_bytes <= std::numeric_limits<unsigned>::max(), "_beginthreadex takes an unsigned size");
     const auto thread = ::_beginthreadex(nullptr, static_cast<unsigned>(compiler_stack_bytes), compiler_thread, &work,
                                          STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (thread == 0) {
-        std::cerr << "neura: error: cannot start the compiler's thread with a stack of 1 GiB: "
+        std::cerr << "neura: error: cannot start the compiler's thread with a stack of 2 GiB: "
                   << std::strerror(errno) << '\n';
         return 1;
     }
@@ -292,7 +295,7 @@ int run_on_compiler_stack(const std::function<int()>& body) {
         ::pthread_attr_destroy(&attributes);
     }
     if (error != 0) {
-        std::cerr << "neura: error: cannot start the compiler's thread with a stack of 1 GiB: " << std::strerror(error)
+        std::cerr << "neura: error: cannot start the compiler's thread with a stack of 2 GiB: " << std::strerror(error)
                   << '\n';
         return 1;
     }

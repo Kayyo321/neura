@@ -127,14 +127,14 @@ inline constexpr const char* removed_generation_message = "neura: this generatio
 // Pointers into `arguments` for code that takes argc and argv.
 std::vector<char*> argv_of(std::vector<std::string>& arguments);
 
-// The stack of the thread that runs a tool's compiler work: 1 GiB on every
+// The stack of the thread that runs a tool's compiler work: 2 GiB on every
 // platform. The compiler recurses over the syntax tree and over declarations
 // resolved inside one another, and the language's nesting limits
 // (docs/lang/CoreLanguage.md, "Limits") are chosen so that the deepest of
 // those walks fits in this stack four times over, in a sanitized build too.
 // The size is reserved, not committed: a program uses only the pages its
 // nesting needs.
-inline constexpr std::size_t compiler_stack_bytes = std::size_t{1} << 30;
+inline constexpr std::size_t compiler_stack_bytes = std::size_t{1} << 31;
 
 // Runs `body` on a new thread whose stack is compiler_stack_bytes, waits for
 // it, and returns its result; an exception that `body` throws is rethrown
