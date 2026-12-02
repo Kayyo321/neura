@@ -589,12 +589,18 @@ def test_postgres(args):
                             check(status == 200, f"{label}: a statement over TLS: {status} {body!r}")
                     else:
                         diagnostics = tls.stderr()
-                        # A matching issuer name can make OpenSSL try the
-                        # wrong public key and report the RSA error instead.
-                        rejections = ("certificate verify failed", "invalid padding", "data too large for modulus",
-                                      "rsa lib")
-                        check(not tls.ready and any(f"ssl error: {message}" in diagnostics.lower()
-                                                    for message in rejections),
+                        # The connection must not become ready and libpq must report
+                        # an SSL error for it. An unrelated CA is refused by the
+                        # chain check: "certificate verify failed". A CA with the
+                        # server certificate's issuer name and another key makes
+                        # OpenSSL check the signature with the wrong public key,
+                        # and which RSA error comes out depends on the random key
+                        # bytes ("invalid padding", "data too large for modulus",
+                        # "rsa lib", "block type is not 01", ...), so that case
+                        # accepts any SSL error and the list is only examples.
+                        lowered = diagnostics.lower()
+                        wanted = "ssl error: certificate verify failed" if ca == unrelated_ca else "ssl error:"
+                        check(not tls.ready and wanted in lowered,
                               f"{label}: verify-full refuses {ca.name}: {diagnostics}")
                 finally:
                     tls.stop()
