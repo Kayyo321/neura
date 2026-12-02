@@ -349,7 +349,9 @@ bool TaskAnalysis::class_transferable(SymbolId cls, bool item) const {
         }
     } else if (capture_layout(cls)) {
         result = parts(cls);
-    } else if (concurrent_handle(cls)) {
+    } else if (concurrent_handle(cls) && not_thread_safe_class(cls) == no_symbol) {
+        // A #NotThreadSafe class in std/concurrent (Pending<T>, Started<T>)
+        // is not a shared handle: the tag is checked first, below.
         // A handle is an identity of this run's scheduler state, shared by
         // reference. A parallel item runs in a heap of its own and would
         // receive a copy whose updates are lost, so a handle cannot enter one.
