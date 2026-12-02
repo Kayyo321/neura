@@ -17,7 +17,9 @@ macro(neura_windows_server_tls)
     target_include_directories(neura_server_tls PUBLIC "${PROJECT_SOURCE_DIR}/src")
     target_link_libraries(neura_server_tls PRIVATE neura_server_http neura_openssl PUBLIC neura_platform ws2_32)
     neura_target_defaults(neura_server_tls)
-    target_compile_definitions(neura_server_listeners PRIVATE NEURA_SERVER_TLS_ENABLED)
+    # PUBLIC: neura-server-host (server_host.cpp) tests the macro too, to refuse
+    # --tls-listen in a build without the adapter, and links this library.
+    target_compile_definitions(neura_server_listeners PUBLIC NEURA_SERVER_TLS_ENABLED)
     target_link_libraries(neura_server_listeners PRIVATE neura_server_tls)
 endmacro()
 
