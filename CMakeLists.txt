@@ -1508,10 +1508,33 @@ if(BUILD_TESTING AND NEURA_SDK)
     if(TARGET neura_launcher AND NOT WIN32)
         add_executable(neura_native_container_tests tests/native/container_cases.cpp)
         neura_target_defaults(neura_native_container_tests)
+        # The launcher's host-memory exits (statuses 70 and 71, native-run): the
+        # server host test's operator new preload (tests/server/host_fault_preload.cpp)
+        # fails an allocation of one size on the main thread. The shipped launchers
+        # link libstdc++ statically, so the preload cannot reach their operator new;
+        # neura_launcher_fault is the same program linked to the shared libstdc++,
+        # which neura build --native --launcher can embed. Linux only and never in
+        # a sanitizer build, as the server host's test (below).
+        set(NEURA_NATIVE_FAULT_OPTIONS)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+            if(NOT TARGET neura_host_fault_preload)
+                add_library(neura_host_fault_preload MODULE tests/server/host_fault_preload.cpp)
+            endif()
+            add_executable(neura_launcher_fault src/launcher/main.cpp)
+            target_compile_definitions(neura_launcher_fault PRIVATE
+                NEURA_LAUNCHER_TRIPLE="${neura_launcher_triple}" NEURA_LAUNCHER_FLAVOR=0)
+            target_include_directories(neura_launcher_fault PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+            target_link_libraries(neura_launcher_fault PRIVATE neura_runner neura_nvm "${NEURA_STATIC_LIBFFI}")
+            neura_target_defaults(neura_launcher_fault)
+            add_dependencies(neura_native_container_tests neura_launcher_fault neura_host_fault_preload)
+            list(APPEND NEURA_NATIVE_FAULT_OPTIONS "-DFAULT_LAUNCHER=$<TARGET_FILE:neura_launcher_fault>"
+                "-DFAULT_PRELOAD=$<TARGET_FILE:neura_host_fault_preload>")
+        endif()
         foreach(suite IN ITEMS build run container)
             add_test(NAME native-${suite} COMMAND ${CMAKE_COMMAND}
                 "-DNEURA=$<TARGET_FILE:neura>"
                 "-DLAUNCHER=$<TARGET_FILE:neura_launcher>"
+                ${NEURA_NATIVE_FAULT_OPTIONS}
                 "-DCONTAINER_TESTS=$<TARGET_FILE:neura_native_container_tests>"
                 "-DSTRIP=${CMAKE_STRIP}"
                 "-DSUITE=${suite}"
@@ -1643,7 +1666,9 @@ if(BUILD_TESTING AND NEURA_SDK)
         # the allocation and abort behaviour the test checks. So it is built only
         # on Linux and only without any -fsanitize flag; the test skips without it.
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
-            add_library(neura_host_fault_preload MODULE tests/server/host_fault_preload.cpp)
+            if(NOT TARGET neura_host_fault_preload)
+                add_library(neura_host_fault_preload MODULE tests/server/host_fault_preload.cpp)
+            endif()
             list(APPEND NEURA_SERVER_HOST_TEST_OPTIONS --fault-preload "$<TARGET_FILE:neura_host_fault_preload>")
         endif()
         if(TARGET neura_http2_test_client)
