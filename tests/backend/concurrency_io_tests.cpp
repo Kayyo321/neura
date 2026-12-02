@@ -2195,6 +2195,51 @@ NEURA_TEST(concurrency, the_first_of_several_request_arms_on_one_request_commits
     }
 }
 
+NEURA_TEST(concurrency, collection_spares_a_task_parked_on_a_started_request) {
+    // A heap-limit sweep while task 0 is parked on a request arm, or in
+    // request-wait, and task 1 makes 1,604 cells of garbage: at each limit
+    // every tier ends the same way, and limits below the garbage complete,
+    // so collections ran during the park.
+    for (const std::string name : {"gc-parked-arm", "gc-parked-wait"}) {
+        const auto& image = started_image(environment, name);
+        const auto free_run = started_scenario(environment, name);
+        check_equal(free_run.output, std::string("50\nx\n"), name + ": the unconstrained run");
+        std::uint64_t smallest = 0;
+        for (std::uint64_t limit = 100; limit <= free_run.trace.peak_heap_cells + 50; limit += 13) {
+            nvm::RunLimits limits;
+            limits.max_heap_cells = limit;
+            std::optional<StartedRun> first;
+            for (const auto& setting : started_settings()) {
+                auto run = record_started(image, limits, setting, true);
+                if (!run) continue;
+                if (!first) {
+                    first = std::move(run);
+                    continue;
+                }
+                const auto label = name + " at " + std::to_string(limit) + " cells, " + setting.label;
+                check_equal(run->text, first->text, label + ": the trace");
+                check_equal(run->output, first->output, label + ": the output");
+                check(run->trace.trap.kind == first->trace.trap.kind && run->trace.trap.block == first->trace.trap.block,
+                      label + ": the outcome");
+            }
+            if (first->trace.outcome.completed && smallest == 0) smallest = limit;
+            if (first->trace.outcome.completed) {
+                check_equal(first->output, free_run.output, name + " at " + std::to_string(limit) + ": the output");
+            }
+        }
+        std::cout << name << ": peak heap cells " << free_run.trace.peak_heap_cells
+                  << ", smallest limit in the sweep that completes " << smallest << "\n";
+        check(smallest != 0 && smallest < 1'604, name + ": completes under a limit below the garbage made");
+    }
+}
+
+NEURA_TEST(concurrency, a_cancel_that_meets_an_undelivered_answer_gets_the_answer) {
+    const auto run = started_scenario(environment, "cancel-completed");
+    check_equal(run.output, std::string("0\n0\n"), "cancel-completed: the wait reports success and the take is empty");
+    check_equal(occurrences(run.text, " cancelled\n"), std::size_t{1}, "cancel-completed: the delivery is marked");
+    check_equal(run.state.cancel_attempts, std::size_t{0}, "cancel-completed: the provider had nothing to cancel");
+}
+
 NEURA_TEST(concurrency, the_shadow_oracle_reports_a_difference_in_a_started_request) {
     const auto& image = started_image(environment, "wait-take");
     World world;
