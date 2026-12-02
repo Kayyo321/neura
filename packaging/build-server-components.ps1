@@ -85,6 +85,18 @@ function Find-Tool([string] $name, [string[]] $fallbacks) {
 $gitUsr = 'C:\Program Files\Git\usr\bin'
 $gpg = Find-Tool 'gpg' @("$gitUsr\gpg.exe")
 if (-not $gpg) { Fail 'GnuPG (gpg) is required to verify release signatures' }
+# Git for Windows' gpg is an MSYS program: it treats a path that does not start
+# with '/' as relative, so C:\... becomes <cwd>/C:\... . Hand it MSYS paths
+# (/c/...) through the cygpath beside it; a native gpg takes Windows paths as they are.
+$cygpath = Join-Path (Split-Path -Parent $gpg) 'cygpath.exe'
+function Gpg-Path([string] $path) {
+    if (Test-Path $cygpath -PathType Leaf) {
+        $converted = & $cygpath -u $path
+        if ($LASTEXITCODE -ne 0 -or -not $converted) { Fail "cannot convert $path for gpg" }
+        return $converted
+    }
+    return $path
+}
 
 if (-not $Downloads) {
     if (-not $Prefix) { Fail 'usage: build-server-components.ps1 [-Fetch] -Downloads DIR [-Jobs N] PREFIX' }
@@ -102,10 +114,11 @@ function Verify-Signature([string] $section, [string] $signature, [string] $arch
     $keyring = Join-Path ([IO.Path]::GetTempPath()) ("neura-signatures-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $keyring | Out-Null
     try {
-        & $gpg --no-options --homedir $keyring --batch --no-autostart --quiet --import $key
+        $gpgHome = Gpg-Path $keyring
+        & $gpg --no-options --homedir $gpgHome --batch --no-autostart --quiet --import (Gpg-Path $key)
         if ($LASTEXITCODE -ne 0) { Fail "${section}: cannot import release key $key" }
-        $status = & $gpg --no-options --homedir $keyring --batch --no-autostart --no-auto-key-retrieve `
-            --trust-model always --status-fd 1 --verify $signature $archive 2>$null
+        $status = & $gpg --no-options --homedir $gpgHome --batch --no-autostart --no-auto-key-retrieve `
+            --trust-model always --status-fd 1 --verify (Gpg-Path $signature) (Gpg-Path $archive) 2>$null
         if ($LASTEXITCODE -ne 0) { Fail "${section}: signature verification failed for $(Split-Path -Leaf $archive)" }
         $valid = 0
         $pinned = 0
