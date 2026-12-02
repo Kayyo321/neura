@@ -2356,4 +2356,45 @@ NEURA_TEST(concurrency, the_held_answer_limit_drops_an_answer_that_would_pass_it
     }
 }
 
+NEURA_TEST(concurrency, a_collection_under_heap_pressure_leaves_pending_requests_and_their_tasks_intact) {
+    // Gap 18 of docs/design/MemorySafety031.md. A pending host request keeps only a slot and a
+    // block number (section 2.5), so a collection while one is pending must change nothing a
+    // task sees. The collector runs when the live cells reach the limit, so each limit from 1
+    // up to the unconstrained run's peak makes it run at other allocations of a run whose tasks
+    // wait on overlapping requests. Every limit must either end exactly as the unconstrained run
+    // did (output, status, steps, scheduling decisions) or trap on the heap limit, never
+    // anything else. A run that completes under a limit below the peak did so only because a
+    // collection reclaimed what the unconstrained run held: that is the evidence that the
+    // collector ran in it (RunResult has no collection count). Under ASan, which the sanitizer
+    // shards use, an entry the collector freed and a pending request or a parked task still
+    // used would also be reported.
+    for (const std::string scenario : {"order", "mixed", "starve"}) {
+        World base_world;
+        const auto base = run_scenario(base_world, scenarios(environment), scenario);
+        const auto peak = base.result.peak_heap_cells;
+        check(base.result.completed, scenario + ": the unconstrained run completes");
+        check(peak > 1, scenario + ": the run allocates");
+        check(base.result.peak_pending_requests >= 1, scenario + ": a request is pending at some point");
+        std::size_t collected = 0;
+        for (std::uint64_t limit = 1; limit <= peak; ++limit) {
+            World world;
+            nvm::RunLimits limits;
+            limits.max_heap_cells = limit;
+            const auto run = run_scenario(world, scenarios(environment), scenario, limits);
+            const auto label = scenario + " at " + std::to_string(limit) + " heap cells";
+            if (run.result.completed) {
+                if (limit < peak) ++collected;
+                check_equal(run.output, base.output, label + ": output");
+                check_equal(run.result.status, base.result.status, label + ": status");
+                check_equal(run.result.steps, base.result.steps, label + ": steps");
+                check(run.schedule == base.schedule, label + ": scheduling decisions");
+            } else {
+                check(run.result.trap.kind == nvm::TrapKind::HeapLimit,
+                      label + ": ended on the heap limit, not " + run.result.trap.detail);
+            }
+        }
+        check(collected > 0, scenario + ": some limit below the peak completed, so the collector ran");
+    }
+}
+
 } // namespace neura::testing
