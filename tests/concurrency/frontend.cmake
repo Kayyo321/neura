@@ -1174,7 +1174,7 @@ let Odd = class (
         select {
             odd.wait() => { },
         }
-]=] "13:13" "error\\[E0606\\]: the select handle of a wait arm is a Timer or a started request's uint64 handle")
+]=] "13:13" "error\\[E0606\\]: a wait arm waits on a Std.Concurrent.Timer or a Std.Concurrent.Pending")
 
 # A program's own class cannot forge a request arm with a uint64 handle.
 check_rejection(select_wait_arm_on_a_forged_request [=[
@@ -1189,7 +1189,7 @@ let Forged = class (
         select {
             forged.wait() => { },
         }
-]=] "13:13" "error\\[E0606\\]: a wait arm on a started request is a wait of a Std.Concurrent.Pending")
+]=] "13:13" "error\\[E0606\\]: a wait arm waits on a Std.Concurrent.Timer or a Std.Concurrent.Pending")
 
 check_rejection(pending_not_transferable "${pending_import}let hold = func(request: pending.Pending<result.Result<Unit>>) { };\n" [=[
         last sleeping = pending.start_sleep(durations.of_millis(1));
@@ -1232,5 +1232,41 @@ check_rejection(pending_rewrapped_handle "${pending_import}" [=[
         last real = pending.start_sleep(durations.of_millis(1));
         last copy = pending.of<result.Result<Unit>>(real.select_handle(), func -> result.Result<Unit> => real.wait());
 ]=] "10:21" "error\\[E0407\\]: expected 3 argument\\(s\\)")
+
+# RULINGS-33 item 3: a wait arm's receiver is a Std.Concurrent.Timer or a
+# Pending; a program class whose select_handle() gives an object (the S3
+# review's fake_timer.nra) is refused at the arm, and a Timer arm is accepted.
+check_rejection(select_wait_arm_on_a_fake_timer [=[
+let Box = class (
+    export let init = func { };
+);
+let FakeTimer = class (
+    last box: Box;
+    export let init = func {
+        box = new Box();
+    };
+    export let wait = func -> int => 1;
+    export let select_handle = func -> Box => box;
+    export let wait_selected = func(code: uint32) -> int => 1;
+);
+]=] [=[
+        last fake = new FakeTimer();
+        select {
+            fake.wait() => { },
+        }
+]=] "19:13" "error\\[E0606\\]: a wait arm waits on a Std.Concurrent.Timer or a Std.Concurrent.Pending")
+
+check_accepted(select_wait_arm_on_a_timer [=[
+let timers = import:Std.Concurrent.Timer;
+let durations = import:Std.Time.Duration;
+let result = import:Std.Core.Result;
+]=] [=[
+        last timer = result.expect<timers.Timer>(timers.after(durations.of_millis(1)), "clock");
+        select {
+            let outcome = timer.wait() => {
+                console.print_line(outcome.to_string());
+            },
+        }
+]=] "Fired\n")
 
 message(STATUS "concurrency frontend conformance passed")

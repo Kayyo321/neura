@@ -2007,16 +2007,16 @@ void each_ir_node(const std::vector<IrNode>& nodes, const std::function<void(con
 
 std::vector<VerificationIssue> verify_started_requests(const IrProgram& program) {
     std::vector<VerificationIssue> issues;
-    const auto pending_handle_call = [&](const IrNode& node) {
+    // A select_handle() call of the library class `name` declared in `path`.
+    const auto handle_call = [&](const IrNode& node, std::string_view name, std::string_view path) {
         if ((node.op != IrOp::Call && node.op != IrOp::VirtualCall) || node.symbol >= program.symbols.size())
             return false;
         const auto& target = program.symbols[node.symbol];
         if (target.name != "select_handle" || target.owner >= program.symbols.size()) return false;
         const auto& owner = program.symbols[target.owner];
-        if (owner.kind != SymbolKind::Class || owner.name.rfind("Pending", 0) != 0) return false;
+        if (owner.kind != SymbolKind::Class || !owner.name.starts_with(name)) return false;
         const auto file = source_file(program, target.owner);
-        return file != no_symbol && file < program.symbols.size() &&
-               program.symbols[file].library_path == "std/concurrent/pending.nra";
+        return file != no_symbol && file < program.symbols.size() && program.symbols[file].library_path == path;
     };
     for (const auto& body : program.bodies) {
         const bool trusted = started_request_file(program, body.owner);
@@ -2044,15 +2044,21 @@ std::vector<VerificationIssue> verify_started_requests(const IrProgram& program)
             for (std::size_t at = 0; at + 1 < node.operands.size();) {
                 const auto& kind = node.operands[at];
                 if (kind.op != IrOp::Integer) break;
-                if (kind.text == "4") {
+                if (kind.text == "3" || kind.text == "4") {
+                    const bool request = kind.text == "4";
+                    const auto name = request ? std::string_view("Pending") : std::string_view("Timer");
+                    const auto path = request ? std::string_view("std/concurrent/pending.nra")
+                                              : std::string_view("std/concurrent/timer.nra");
                     const auto& handle = node.operands[at + 1];
-                    bool from_pending = pending_handle_call(handle);
-                    if (!from_pending && handle.op == IrOp::Load && definitions[handle.symbol] == 1 &&
+                    bool trusted_handle = handle_call(handle, name, path);
+                    if (!trusted_handle && handle.op == IrOp::Load && definitions[handle.symbol] == 1 &&
                         !other_uses.contains(handle.symbol))
-                        from_pending = pending_handle_call(*defined[handle.symbol]);
-                    if (!from_pending)
-                        issues.push_back({handle.span, "a request select arm waits on the select_handle() of a "
-                                                       "Std.Concurrent.Pending"});
+                        trusted_handle = handle_call(*defined[handle.symbol], name, path);
+                    if (!trusted_handle)
+                        issues.push_back({handle.span, request ? "a request select arm waits on the select_handle() "
+                                                                 "of a Std.Concurrent.Pending"
+                                                               : "a timer select arm waits on the select_handle() of "
+                                                                 "a Std.Concurrent.Timer"});
                 }
                 at += kind.text == "1" ? 3 : 2;
             }

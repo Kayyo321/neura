@@ -571,6 +571,42 @@ NEURA_TEST(nir, started_request_rules_hold_for_nir_input) {
     }
     check(thrown, "the build's verification refuses it");
 
+    // RULINGS-33 item 3: a timer arm whose handle is not a Timer's
+    // select_handle() (here, the Timer receiver itself) is refused too.
+    auto timed = lower_files({concurrency / "programs" / "select-request-timer.nra"});
+    bool retargeted = false;
+    for (auto& body : timed.bodies) {
+        std::function<void(std::vector<IrNode>&)> walk = [&](std::vector<IrNode>& nodes) {
+            for (auto& node : nodes) {
+                if (!retargeted && node.op == IrOp::SchedulerCall && node.text.starts_with("select")) {
+                    for (std::size_t at = 0; at + 1 < node.operands.size(); at += 2) {
+                        if (node.operands[at].op == IrOp::Integer && node.operands[at].text == "3") {
+                            auto& handle = node.operands[at + 1];
+                            IrNode receiver{};
+                            receiver.op = IrOp::Nil;
+                            receiver.type = handle.type;
+                            receiver.span = handle.span;
+                            handle = receiver;
+                            retargeted = true;
+                            break;
+                        }
+                    }
+                }
+                walk(node.operands);
+                walk(node.body);
+                walk(node.alternative);
+            }
+        };
+        walk(body.instructions);
+    }
+    check(retargeted, "a timer arm was found");
+    const auto timed_issues = verify_started_requests(read_nir(write_nir(timed), "timer.nir"));
+    check(!timed_issues.empty() && timed_issues.front().message ==
+              "a timer select arm waits on the select_handle() of a Std.Concurrent.Timer",
+          "a timer arm on another object is refused");
+    check(verify_started_requests(lower_files({concurrency / "programs" / "select-request-timer.nra"})).empty(),
+          "an honest timer and request select passes");
+
     // A request.cancel in program code, as a hand-written .nir could hold.
     auto direct = lower_files({concurrency / "started-join-arm.nra"});
     SymbolId main_body = no_symbol;

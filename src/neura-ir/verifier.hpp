@@ -22,8 +22,9 @@ std::vector<VerificationIssue> verify_ir(const IrProgram& program);
 
 // The rules of started host requests (Concurrency.md section 6.1) on lowered
 // NeuraIR: the request scheduler operations appear only in the library files
-// of started requests, and a request select arm (kind 4) waits on the
-// select_handle() of a Std.Concurrent.Pending. A .nir file and lowering's
+// of started requests, a request select arm (kind 4) waits on the
+// select_handle() of a Std.Concurrent.Pending, and a timer arm (kind 3) on
+// that of a Std.Concurrent.Timer. A .nir file and lowering's
 // output are checked; specialized and optimized IR is not, because inlining
 // moves library code into program functions.
 std::vector<VerificationIssue> verify_started_requests(const IrProgram& program);

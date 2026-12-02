@@ -620,6 +620,7 @@ private:
     // host binding returns, and whether a type is Std.Core.Unit's Unit.
     bool started_class(SymbolId id) const;
     bool pending_class(SymbolId id) const;
+    bool timer_class(SymbolId id) const;
     bool unit_enum(const IrType& type) const;
     bool scope_bound(const IrType& type) const;
     bool declared_in_task_scope(const IrNode& place, const Context& context) const;
@@ -4604,6 +4605,14 @@ bool Lowering::pending_class(SymbolId id) const {
     return file != no_symbol && program_.symbols[file].library_path == "std/concurrent/pending.nra";
 }
 
+bool Lowering::timer_class(SymbolId id) const {
+    if (id >= program_.symbols.size()) return false;
+    const auto& item = program_.symbols[id];
+    if (item.kind != SymbolKind::Class || item.name != "Timer") return false;
+    const auto file = source_file(program_, id);
+    return file != no_symbol && program_.symbols[file].library_path == "std/concurrent/timer.nra";
+}
+
 bool Lowering::unit_enum(const IrType& type) const {
     if (type.kind != TypeKind::Enum || type.symbol >= program_.symbols.size()) return false;
     const auto& item = program_.symbols[type.symbol];
@@ -4726,19 +4735,16 @@ IrNode Lowering::select_statement(const Statement& stmt, Context& context) {
         handle_call.operands.push_back(std::move(handle_callee));
         auto handle = save_temporary(value(handle_call, context), result.body, context, "$handle" + index);
         if (kind == select_timer) {
-            // A wait arm waits on a timer (an object handle) or on a started
-            // host request (its uint64 handle, NVR 1.14).
-            // Only the library's Pending holds a started request's handle,
-            // so a program's own class cannot forge one.
-            if (handle.type == uint64_type) {
-                if (lowered.receiver_type.kind != TypeKind::Object || !pending_class(lowered.receiver_type.symbol))
-                    throw Diagnostic(operation.span,
-                                     "a wait arm on a started request is a wait of a Std.Concurrent.Pending")
-                        .with_code("E0606");
+            // A wait arm waits on a Std.Concurrent.Timer (kind 3) or on the
+            // started host request of a Std.Concurrent.Pending (kind 4, NVR
+            // 1.14), decided by the receiver's class: a program's own class
+            // cannot stand in for either, whatever its select_handle() gives.
+            const bool on_class = lowered.receiver_type.kind == TypeKind::Object;
+            if (on_class && pending_class(lowered.receiver_type.symbol) && handle.type == uint64_type) {
                 call.operands[kind_operand].text = std::to_string(select_request);
-            } else if (handle.type.kind != TypeKind::Object) {
+            } else if (!on_class || !timer_class(lowered.receiver_type.symbol) || handle.type.kind != TypeKind::Object) {
                 throw Diagnostic(operation.span,
-                                 "the select handle of a wait arm is a Timer or a started request's uint64 handle")
+                                 "a wait arm waits on a Std.Concurrent.Timer or a Std.Concurrent.Pending")
                     .with_code("E0606");
             }
         }
