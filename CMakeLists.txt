@@ -1727,8 +1727,8 @@ if(BUILD_TESTING AND NEURA_SDK)
             # replay on SQLite; the same against PostgreSQL 16, 17 and 18 in
             # Docker, skipped without Docker or the PostgreSQL provider.
             set(NEURA_SQL_TEST_OPTIONS)
-            if(NEURA_SERVER_TEST_CURL)
-                list(APPEND NEURA_SQL_TEST_OPTIONS --curl "${NEURA_SERVER_TEST_CURL}")
+            if(neura_server_test_curl)
+                list(APPEND NEURA_SQL_TEST_OPTIONS --curl "${neura_server_test_curl}")
             endif()
             if(NEURA_ENABLE_POSTGRES)
                 list(APPEND NEURA_SQL_TEST_OPTIONS --postgres-build --openssl "${NEURA_SERVER_TEST_OPENSSL}")
