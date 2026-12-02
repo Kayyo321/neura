@@ -1292,6 +1292,7 @@ if(BUILD_TESTING)
     target_link_libraries(neura_kernel_fuzz PRIVATE neura_kernels)
     neura_target_defaults(neura_kernel_fuzz)
     add_test(NAME kernel-fuzz COMMAND neura_kernel_fuzz run --seed 1 --iterations 200)
+    add_test(NAME kernel-fuzz-exponents COMMAND neura_kernel_fuzz exponents)
 
     # The platform layer, one entry per module, on every host.
     add_executable(neura_platform_tests tests/platform/platform_tests.cpp)

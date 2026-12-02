@@ -104,6 +104,7 @@ kernels-math
 kernels-sort
 kernels-table
 kernel-fuzz
+kernel-fuzz-exponents
 kernels-text
 laws-class-existentials
 laws-ordered-quantifiers

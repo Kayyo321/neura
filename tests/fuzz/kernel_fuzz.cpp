@@ -19,6 +19,7 @@
 // memory, or nondeterminism.
 //
 // Usage: neura_kernel_fuzz run [--seed N] [--iterations N] [--kernel NAME]
+//        neura_kernel_fuzz exponents      (every exponent of a double through the float64 kernels)
 //        neura_kernel_fuzz list
 // The seed names the whole run: a pure function of it, with no clock.
 // Exit status 0 when no difference was found (a sanitizer report ends the
@@ -395,9 +396,66 @@ int run(const std::vector<std::string>& only, std::uint64_t seed, std::uint64_t 
     return differences == 0 ? 0 : 1;
 }
 
+// Every float64 kernel (the math functions) with every biased exponent of a
+// double, from 0 (zero and the denormals) to 2047 (infinities and NaNs), and
+// for each exponent the extreme mantissas and a few between, with both signs.
+// fdlibm's argument reduction for sin, cos and tan (neura_math.c, the port of
+// __kernel_rem_pio2) indexes fixed arrays by values derived from the
+// argument's exponent, a finite domain, so this is the whole domain of those
+// indices, not a sample. A two-argument kernel takes the swept value as each
+// argument in turn, the other from a few fixed values. Under ASan and UBSan an
+// index out of an array is reported; the result is also required to be the
+// same when called again (a kernel is pure).
+int sweep_exponents() {
+    static const std::uint64_t mantissas[] = {0x0000000000000ULL, 0x0000000000001ULL, 0x0000000000002ULL,
+                                              0x8000000000000ULL, 0x7FFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFULL,
+                                              0xFFFFFFFFFFFFEULL, 0x5555555555555ULL, 0xAAAAAAAAAAAAAULL,
+                                              0x921FB54442D18ULL /* the mantissa of pi */, 0x0000100000000ULL};
+    static const double others[] = {0.0, 1.0, 0.5, -3.0, 1e10, 3.141592653589793, 1e-300};
+    std::uint64_t calls = 0;
+    std::uint64_t kernels = 0;
+    std::uint64_t differences = 0;
+    std::string names;
+    for (const auto& info : kKernels) {
+        if (info.result != Kind::F64 || info.param_count == 0 || info.param_count > 2) continue;
+        bool all_float = true;
+        for (std::size_t p = 0; p < info.param_count; ++p) all_float = all_float && info.params[p] == Kind::F64;
+        if (!all_float) continue;
+        ++kernels;
+        names += std::string(names.empty() ? "" : ", ") + info.name;
+        for (std::uint64_t exponent = 0; exponent < 2048; ++exponent) {
+            for (const auto mantissa : mantissas) {
+                for (const std::uint64_t sign : {0ULL, 1ULL}) {
+                    const std::uint64_t bits = sign << 63 | exponent << 52 | mantissa;
+                    double swept;
+                    std::memcpy(&swept, &bits, sizeof swept);
+                    for (std::size_t position = 0; position < info.param_count; ++position) {
+                        for (const double other : others) {
+                            double values[2] = {other, other};
+                            values[position] = swept;
+                            void* arguments[2] = {&values[0], &values[1]};
+                            alignas(8) unsigned char first[8]{};
+                            alignas(8) unsigned char second[8]{};
+                            info.thunk(arguments, first);
+                            info.thunk(arguments, second);
+                            ++calls;
+                            if (std::memcmp(first, second, 8) != 0) ++differences;
+                            if (info.param_count == 1) break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "exponent sweep: " << kernels << " float64 kernels, 2048 exponents x " << sizeof mantissas / sizeof *mantissas
+              << " mantissas x 2 signs, " << calls << " calls, " << differences << " differences\n  kernels: " << names << "\n";
+    return differences == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "exponents") return sweep_exponents();
     if (argc >= 2 && std::string(argv[1]) == "list") {
         for (const auto& info : kKernels) std::cout << info.name << " v" << info.version << '\n';
         return 0;
