@@ -103,7 +103,7 @@ void Lowering::lower_defer(std::vector<IrNode>& instructions, const Statement& s
 // (std/io/internal/close-outcome.nra); on any other exit a failed close returns
 // its error from the function.
 namespace {
-bool frame_owned(const IrProgram& program, const IrType& type, unsigned depth);
+bool frame_owned(const IrProgram& program, const IrType& type);
 } // namespace
 
 IrNode Lowering::lower_using(const Statement& stmt, Context& context) {
@@ -125,7 +125,7 @@ IrNode Lowering::lower_using(const Statement& stmt, Context& context) {
     // A return's value is combined with the close by close_outcome, which
     // takes the value as an argument: an array it carries would be returned
     // from a call that did not create it (docs/design/Storage030.md).
-    if (!result_type.arguments.empty() && frame_owned(program_, result_type.arguments.front(), 0)) {
+    if (!result_type.arguments.empty() && frame_owned(program_, result_type.arguments.front())) {
         auto error = Diagnostic(stmt.keyword, "'using' cannot carry the returned '" +
                                                   describe(result_type) + "' through its close").with_code("E0473");
         if (const auto written = result_spans_.find(function); written != result_spans_.end())
@@ -267,20 +267,27 @@ IrNode Lowering::lower_using(const Statement& stmt, Context& context) {
 namespace {
 
 // Storage owned by the frame cannot survive a suspension: an array, a
-// primitive reference, or a tuple or enum that contains one.
-bool frame_owned(const IrProgram& program, const IrType& type, unsigned depth = 0) {
-    if (depth > 8) return false;
+// primitive reference, or a tuple or enum that contains one at any depth.
+// Each enum's variants are read once per question (lifetime.cpp keeps the
+// same rule), so a recursive or deeply nested enum is answered exactly.
+bool frame_owned(const IrProgram& program, const IrType& type, std::set<SymbolId>& expanded) {
     if (type.kind == TypeKind::Array || is_primitive_reference(type)) return true;
     if (type.kind != TypeKind::Tuple && type.kind != TypeKind::Enum) return false;
-    if (std::ranges::any_of(type.arguments, [&](const IrType& item) { return frame_owned(program, item, depth + 1); }))
+    if (std::ranges::any_of(type.arguments, [&](const IrType& item) { return frame_owned(program, item, expanded); }))
         return true;
-    if (type.kind == TypeKind::Enum && type.symbol < program.symbols.size() && type.arguments.empty())
+    if (type.kind == TypeKind::Enum && type.symbol < program.symbols.size() && type.arguments.empty() &&
+        expanded.insert(type.symbol).second)
         for (const auto& item : program.symbols)
             if (item.kind == SymbolKind::Variant && item.owner == type.symbol &&
                 std::ranges::any_of(item.payload_types,
-                                    [&](const IrType& payload) { return frame_owned(program, payload, depth + 1); }))
+                                    [&](const IrType& payload) { return frame_owned(program, payload, expanded); }))
                 return true;
     return false;
+}
+
+bool frame_owned(const IrProgram& program, const IrType& type) {
+    std::set<SymbolId> expanded;
+    return frame_owned(program, type, expanded);
 }
 
 

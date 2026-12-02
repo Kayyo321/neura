@@ -31,7 +31,7 @@ A tuple or payload-enum value occupies a fixed sequence of *value words* whereve
 | --- | --- |
 | A tuple's words are its elements' words, in order. A nested tuple or enum is flattened in place. | proposed |
 | A payload enum's words are a `uint32` tag, then its payload words. The payload words are pooled by NVR type: for each type, the enum has as many words of that type as the variant that needs the most of them, and each variant uses the first words of each type in payload order. A word a variant does not use holds zero or nil and is initialized. A fieldless enum stays one `uint32` word. | proposed |
-| The containment check of M2 is enforced here: `E0448` is reported at the declaration that closes a cycle, and the five enums that close one today are migrated in the same change. | proposed |
+| The containment check of M2 is enforced here: `E0448` is reported at the declaration that closes a cycle, and the five enums that close one today are migrated in the same change. | proposed; amended in 0.3.1, where a payload that closes a cycle is boxed and `E0448` is no longer reported ([Types](../lang/Types.md#recursive-enums)) |
 | A shape of more than 64 value words is an error, `E0449`, that names the shape and its size. | proposed |
 | A value is copied word by word. Copying never calls a class hook or accessor, and a reference word keeps the identity of the object it names. | proposed |
 | A function's result may be several words (NVR 1.7). A call writes them to consecutive caller slots. | proposed |
