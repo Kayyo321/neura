@@ -81,6 +81,9 @@ struct TierShadowHooks {
         ChannelBuffer,
         // The lowest-numbered task: one more committed select.
         TaskSelects,
+        // The lowest-numbered started host request (NVR 1.14): its
+        // cancel-sent flag flips.
+        StartedRequest,
     };
     Perturb perturb = Perturb::None;
     std::uint64_t at_step = 0;
@@ -366,10 +369,16 @@ struct Event {
     // - Cancel: the task waiting for request `sequence` was cancelled. The
     //   driver asks the provider to cancel; the provider still answers
     //   exactly once, with the completion or with error 15.
+    //
+    // A HostRequest with `started` set (NVR 1.14 request-start) leaves its
+    // task running: the driver begins an overlapping one and keeps
+    // advancing, as for a parked one, and answers one that does not overlap
+    // with complete(), which keeps the answer for the task to take.
     enum class Kind { Completed, Trapped, HostRequest, Poll, Waiting, Cancel };
 
     Kind kind = Kind::Completed;
     bool overlapping = false;
+    bool started = false;
     // Poll and Waiting: a timer is armed, and when the earliest one is due
     // on the monotonic clock, in nanoseconds.
     bool timer = false;
@@ -456,12 +465,12 @@ public:
     // exit. A host request suspends the run until complete() supplies its
     // response. Advancing a finished run returns its final event again.
     Event advance();
-#ifdef NEURA_WASM_RUNTIME
     // Stops at the first safe point after `budget` charged steps or at an
     // event. A kernel or joined parallel item is atomic and may charge more
-    // than the remaining budget. A host-only yield changes no VM state.
+    // than the remaining budget. A host-only yield changes no VM state: the
+    // next call goes on exactly where this one stopped. A run with a shadow
+    // (NEURA_TIER_CHECK=2) behaves as advance().
     std::optional<Event> advance_slice(std::uint64_t budget);
-#endif
     // Snapshot of scheduler state between block steps: the task tree with
     // each task's spawn site, state, and stack. Empty for a serial image.
     std::string dump_tasks(TaskDumpFormat format = TaskDumpFormat::Text) const;

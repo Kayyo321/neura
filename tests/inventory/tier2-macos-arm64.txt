@@ -85,6 +85,7 @@ expressions-range-loop-stack
 frontend
 hook-operations
 hook-references
+host-quic-provider
 hpack-codec
 image-fuzz-append-runs
 image-fuzz-corpus
@@ -326,6 +327,7 @@ stdlib-net-http-proto-hpack
 stdlib-net-http-wire
 stdlib-net-mesh
 stdlib-net-quic
+stdlib-net-quic-loopback
 stdlib-net-resilience
 stdlib-net-rpc
 stdlib-net-socket

@@ -295,6 +295,7 @@ void write_entries(std::string& out, const std::vector<TraceEntry>& entries, boo
             out += " task " + std::to_string(entry.task) + " tick " + std::to_string(entry.tick);
             if (entry.mode == 1) out += " overlapping";
             if (entry.mode == 2) out += " cancellable";
+            if (entry.started) out += " started";
         }
         out += '\n';
         for (const auto& callback : entry.callbacks) {
@@ -329,10 +330,15 @@ void write_entries(std::string& out, const std::vector<TraceEntry>& entries, boo
 } // namespace
 
 std::string write_trace(const Trace& trace) {
-    // Version 3 is the trace of an image with tasks. Otherwise version 2 adds
-    // callbacks, and a trace without them stays version 1.
-    const auto version =
-        trace.settings ? trace_tasks_version : has_callbacks(trace.entries) ? trace_callbacks_version : 1;
+    // Version 3 is the trace of an image with tasks, and version 4 one whose
+    // run started a host request. Otherwise version 2 adds callbacks, and a
+    // trace without them stays version 1.
+    const bool started = std::ranges::any_of(trace.entries, [](const TraceEntry& entry) { return entry.started; });
+    if (started && !trace.settings) throw std::invalid_argument("a started request needs the trace of an image with tasks");
+    const auto version = started              ? trace_started_version
+                         : trace.settings     ? trace_tasks_version
+                         : has_callbacks(trace.entries) ? trace_callbacks_version
+                                                        : 1;
     std::string out = "neura-trace " + std::to_string(version) + "\n";
     if (trace.settings) {
         const auto& settings = *trace.settings;
@@ -393,7 +399,7 @@ Trace read_trace(std::string_view text) {
                                                        std::to_string(trace_file_version) + "'");
             const auto number = reader.number(reader.word());
             if (number < 1 || number > static_cast<std::uint64_t>(trace_file_version)) {
-                reader.error("unsupported trace version " + std::to_string(number) + "; expected 1, 2, or " +
+                reader.error("unsupported trace version " + std::to_string(number) + "; expected 1 through " +
                              std::to_string(trace_file_version));
             }
             version = static_cast<int>(number);
@@ -514,10 +520,20 @@ Trace read_trace(std::string_view text) {
                 entry.tick = reader.number(reader.word());
                 reader.skip_spaces();
                 if (!reader.at_end()) {
-                    const auto how = reader.word();
-                    if (how == "overlapping") entry.mode = 1;
-                    else if (how == "cancellable") entry.mode = 2;
-                    else reader.error("expected 'overlapping', 'cancellable', or the end of the line");
+                    auto how = reader.word();
+                    if (how == "overlapping" || how == "cancellable") {
+                        entry.mode = how == "overlapping" ? 1 : 2;
+                        reader.skip_spaces();
+                        how = reader.at_end() ? std::string_view() : reader.word();
+                    }
+                    if (how == "started") {
+                        if (version < trace_started_version) reader.error("'started' requires trace version 4");
+                        entry.started = true;
+                    } else if (!how.empty()) {
+                        reader.error(version < trace_started_version
+                                         ? "expected 'overlapping', 'cancellable', or the end of the line"
+                                         : "expected 'overlapping', 'cancellable', 'started', or the end of the line");
+                    }
                 }
             }
             reader.finish();
