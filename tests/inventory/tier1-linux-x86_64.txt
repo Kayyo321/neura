@@ -199,6 +199,8 @@ neura-libclang-load
 neura-libclang-missing
 nil-conditions
 nir-link
+nir-library-identity
+nir-core-roundtrip
 nvm-wait-source
 nvm-wait-source-epoll
 nvm-wait-source-io-uring
