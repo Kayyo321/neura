@@ -182,6 +182,77 @@ let make = func -> ListPointer<int64> {
             self.assert_counts_agree(self.run_modes(0, expected))
             self.run_modes(139, expected, "index out of bounds: stale ListPointer view", ("change",))
 
+    NIL_DECLARATIONS = """
+.Immutable
+let Fixed = class (
+    export last n: int = 0;
+);
+let Mutable = class (
+    export let n: int = 0;
+);
+
+let nil_unique = func(pointer: UniquePointer<Mutable>) {
+    let _ = pointer.with_read<int>(func(target: Mutable) -> int => target.n);
+};
+let nil_shared = func(pointer: SharedPointer<Fixed>) {
+    let _ = pointer.read();
+};
+let nil_weak = func(pointer: WeakPointer<Fixed>) {
+    let _ = pointer.is_alive();
+};
+let nil_soft = func(pointer: SoftPointer<Fixed>) {
+    let _ = pointer.is_available();
+};
+let nil_atomic = func(pointer: AtomicPointer<Fixed>) {
+    pointer.load().release();
+};
+let nil_locked = func(pointer: LockedPointer<int64>) {
+    let _ = pointer.read();
+};
+let nil_text = func(kind: string) -> string {
+    if (kind == "unique-text") {
+        let pointer: UniquePointer<Mutable> = nil;
+        return pointer.to_string();
+    } else if (kind == "shared-text") {
+        let pointer: SharedPointer<Fixed> = nil;
+        return pointer.to_string();
+    } else if (kind == "weak-text") {
+        let pointer: WeakPointer<Fixed> = nil;
+        return pointer.to_string();
+    } else if (kind == "soft-text") {
+        let pointer: SoftPointer<Fixed> = nil;
+        return pointer.to_string();
+    } else if (kind == "atomic-text") {
+        let pointer: AtomicPointer<Fixed> = nil;
+        return pointer.to_string();
+    }
+    let pointer: LockedPointer<int64> = nil;
+    return pointer.to_string();
+};
+"""
+
+    def test_a_method_of_a_nil_pointer_traps(self):
+        # Neura0.3.1.md 6.3, item 16 and 3.2, for the six types of 2.4 to 2.9:
+        # a method call on nil is trap 139 in every tier, in both builds.
+        body = """
+        let kind = args[0];
+        if (kind == "unique") { nil_unique(nil); }
+        else if (kind == "shared") { nil_shared(nil); }
+        else if (kind == "weak") { nil_weak(nil); }
+        else if (kind == "soft") { nil_soft(nil); }
+        else if (kind == "atomic") { nil_atomic(nil); }
+        else if (kind == "locked") { nil_locked(nil); }
+        else { console.println("{}", nil_text(kind)); }
+"""
+        for flags in ((), ("--no-optimize",)):
+            self.build(program(body, self.NIL_DECLARATIONS), *flags,
+                       warnings=tuple(("W0007", "nil") for _ in range(6)) + tuple(("W0006", "pointer") for _ in range(6)))
+            for kind in ("unique", "shared", "weak", "soft", "atomic", "locked"):
+                with self.subTest(flags=flags, kind=kind):
+                    self.run_modes(139, "", "nil class reference", (kind,))
+                with self.subTest(flags=flags, kind=kind, method="to_string"):
+                    self.run_modes(139, "", "nil class reference", (kind + "-text",))
+
     def test_bounds_and_nil(self):
         self.build(program('''
         let original: int[] = [1, 2, 3];
