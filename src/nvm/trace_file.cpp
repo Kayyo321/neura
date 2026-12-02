@@ -347,11 +347,10 @@ std::string write_trace(const Trace& trace) {
                std::to_string(settings.max_queued_messages) + " max-pending-requests " +
                std::to_string(settings.max_pending_requests);
         // Version 4: a --max-held-answer-cells given explicitly (0 is the
-        // run's heap limit, which a replay is given like its own).
-        if (settings.max_held_answer_cells != 0) {
-            if (version < trace_started_version) {
-                throw std::invalid_argument("max-held-answer-cells needs a trace of a run that started a request");
-            }
+        // run's heap limit, which a replay is given like its own). A run
+        // that started no request held no answer, so the limit was never
+        // exercised; its trace keeps its earlier version and omits it.
+        if (settings.max_held_answer_cells != 0 && version >= trace_started_version) {
             out += " max-held-answer-cells " + std::to_string(settings.max_held_answer_cells);
         }
         out += "\n";

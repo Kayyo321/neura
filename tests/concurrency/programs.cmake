@@ -816,6 +816,20 @@ must("started-requests from nir" build started-requests.nir -o started-requests-
 must("started-requests from source" build "${programs}/started-requests.nra" -o started-requests-src.nvr)
 same_bytes("started-requests through .nir" started-requests-nir.nvr started-requests-src.nvr)
 
+# --record with an explicit --max-held-answer-cells, for a task program that
+# starts no request (RULINGS-33 item 4): the trace is written as before.
+must("tasks-nostart" build "${SOURCE_DIR}/tests/concurrency/tasks-nostart.nra" -o tasks-nostart.nvr)
+neura(nostart run --record nostart.trace --max-held-answer-cells 100 tasks-nostart.nvr)
+file(READ "${TEST_DIR}/nostart.trace" nostart_trace)
+if(NOT nostart_status STREQUAL "0" OR NOT nostart_stdout STREQUAL "42\n" OR
+   NOT nostart_trace MATCHES "^neura-trace 3\n" OR nostart_trace MATCHES "max-held-answer-cells")
+    message(FATAL_ERROR "tasks-nostart: status ${nostart_status}\n${nostart_stdout}\n${nostart_stderr}\n${nostart_trace}")
+endif()
+neura(nostart_replay run --deny-all --replay nostart.trace tasks-nostart.nvr)
+if(NOT nostart_replay_status STREQUAL "0" OR NOT nostart_replay_stdout STREQUAL "42\n")
+    message(FATAL_ERROR "tasks-nostart replay: status ${nostart_replay_status}\n${nostart_replay_stderr}")
+endif()
+
 # Reflection cannot build a Pending (RULINGS-33 item 1): the class is
 # ReflectPolicy.Strip and its seal is outside the reflection universe.
 must("pending-reflect" build "${SOURCE_DIR}/tests/concurrency/pending-reflect.nra" -o pending-reflect.nvr)
