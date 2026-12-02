@@ -2326,6 +2326,13 @@ NEURA_TEST(concurrency, the_held_answer_limit_drops_an_answer_that_would_pass_it
         trace.settings->max_held_answer_cells = 12;
         const auto replayed = nvm::replay(started_image(environment, "hold-loop"), trace, std::vector<std::string>{}, {});
         check(!replayed.matches, "hold-loop: a trace edited to limit 12 does not replay: " + replayed.difference);
+        // A stricter edited limit ends the replay early, and the message names
+        // the limit the replay ran under (RULINGS-33 item 5, review finding 8).
+        trace.settings->max_held_answer_cells = 5;
+        const auto stricter = nvm::replay(started_image(environment, "hold-loop"), trace, std::vector<std::string>{}, {});
+        check(!stricter.matches && stricter.difference.find("under the trace's max-held-answer-cells 5") !=
+                                       std::string::npos,
+              "hold-loop: a trace edited to limit 5 names it: " + stricter.difference);
     }
     {
         nvm::RunLimits limits;

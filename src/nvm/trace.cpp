@@ -427,8 +427,16 @@ Replay replay_tasks(const nvr::Image& image, const Trace& expected, std::span<co
         break;
     }
     if (result.trace.entries.size() != expected.entries.size()) {
+        // A trace whose held-answer limit differs from the recording's ends
+        // the run early at a HeapLimit trap: name the limit it replayed with.
+        std::string held;
+        if (expected.settings && expected.settings->max_held_answer_cells != 0) {
+            held = "; the run ended with " + describe(result.trace.outcome) +
+                   " under the trace's max-held-answer-cells " +
+                   std::to_string(expected.settings->max_held_answer_cells);
+        }
         return fail("the run made " + std::to_string(result.trace.entries.size()) + " of " +
-                    std::to_string(expected.entries.size()) + " recorded requests");
+                    std::to_string(expected.entries.size()) + " recorded requests" + held);
     }
     if (cursor != expected.events.size()) {
         const auto& next = expected.events[cursor];
