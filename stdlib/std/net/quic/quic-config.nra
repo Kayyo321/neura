@@ -17,8 +17,8 @@ let varint = import:Std.Net.Quic.VarInt;
 /// 1.3") and list at least one ALPN protocol (section 8.1); the stream limits are at most 2^60 (RFC 9000 section
 /// 4.6); `max_datagram_frame_size` is at most 2^62 - 1, 0 meaning DATAGRAM frames are not accepted (RFC 9221
 /// section 3); the idle timeout is not negative (0 means none); and the maximum datagram size is 1,200 through
-/// 65,527 bytes (RFC 9002 section B.2). `new_controller` builds the chosen congestion controller for a new
-/// connection; BBRv3 is a stub.
+/// 65,527 bytes (RFC 9002 section B.2); `Bbr3` is a typed `Unsupported` (see `Bbr.bbr3`). `new_controller`
+/// builds the chosen controller as a library state machine; a connection's sending is the stack's NewReno.
 /// @see [Std.Net.Quic.QuicConfig](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Quic-QuicConfig)
 .Since("0.3.0")
 export let QuicConfig = module (
@@ -65,17 +65,19 @@ export let QuicConfig = module (
         };
 
         /// @brief A new congestion controller of the configured algorithm (Cubic with fast convergence, LEDBAT
-        /// with a 100 ms target). Bbr3 traps (see `Bbr.bbr3`).
+        /// with a 100 ms target), as a library state machine. `Bbr3` is the typed `Unsupported` of `Bbr.bbr3`.
         .NoDiscard
-        export let new_controller = func -> CongestionController {
+        export let new_controller = func -> Result<CongestionController> {
             if (congestion == CongestionAlgorithm.NewReno) {
-                return new new_reno.NewReno(max_datagram_size);
+                return Result<CongestionController>.Ok(new new_reno.NewReno(max_datagram_size));
             }
             if (congestion == CongestionAlgorithm.Cubic) {
-                return new cubic.Cubic(max_datagram_size, true);
+                return Result<CongestionController>.Ok(new cubic.Cubic(max_datagram_size, true));
             }
-            return if (congestion == CongestionAlgorithm.Ledbat) -> new ledbat.Ledbat(max_datagram_size, of_millis(100))
-                else -> bbr.bbr3(max_datagram_size);
+            if (congestion == CongestionAlgorithm.Ledbat) {
+                return Result<CongestionController>.Ok(new ledbat.Ledbat(max_datagram_size, of_millis(100)));
+            }
+            return bbr.bbr3(max_datagram_size);
         };
 
         /// @brief Text such as "QuicConfig(Cubic, alpn h3, 100/100 streams, datagrams 65535)".
@@ -129,6 +131,14 @@ export let QuicConfig = module (
         }
         if (read_timeout.to_nanos() < 0) {
             return invalid("the read timeout is negative");
+        }
+        if (congestion == CongestionAlgorithm.Bbr3) {
+            match (bbr.bbr3(max_datagram_size)) {
+                Result.Err(failure) => {
+                    return Result<QuicConfig>.Err(failure);
+                },
+                Result.Ok(_) => {},
+            }
         }
         return Result<QuicConfig>.Ok(new QuicConfig(tls_config, max_bidirectional_streams, max_unidirectional_streams,
             max_datagram_frame_size, idle_timeout, max_datagram_size, congestion, early_data, read_timeout));

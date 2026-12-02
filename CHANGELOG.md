@@ -83,6 +83,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Changed
 
+- `Std.Net.Quic.Bbr.bbr3` returns `Result<CongestionController>` and is always a typed `Unsupported` instead of trapping, naming the two reasons (the pinned QUIC stack exposes no congestion-control hook; BBRv3 is still an IETF draft); `QuicConfig.create` with `Bbr3` returns the same error, and `QuicConfig.new_controller` returns a `Result`. The docs of `CongestionController`, `Cubic` and `Ledbat` say they are library state machines that do not drive a connection's sending. [Stdlib 11.4](docs/lang/Stdlib.md#114-stdnet)
 - `--max-pending-requests` also counts started host requests (NVR 1.14) until they are released, and the trace reader's message for an unsupported version now reads `expected 1 through 4`.
 - `E0448` is no longer reported: an enum that contains itself is boxed instead. The code stays reserved. The boxes of a recursive enum's payloads join the objects tasks may share, as `#Immutable` instances do, because nothing writes them after the value is built ([Concurrency 8.1](docs/lang/Concurrency.md#81-monitors)).
 - A frame closure that another closure captures needs `new func` (E0453) when a callee keeps what the outer closure reaches, such as a function that calls it and stores its result. Before, only the outer closure itself was checked, and the stored inner closure trapped with released storage when called. [Diagnostic E0453](docs/diagnostics/E0453.md)
