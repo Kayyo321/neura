@@ -92,7 +92,9 @@ bool same_program(const IrProgram& a, const IrProgram& b) {
             x.attributes != y.attributes ||
             x.host_binding.has_value() != y.host_binding.has_value() ||
             (x.host_binding && (x.host_binding->name != y.host_binding->name ||
-                                x.host_binding->version != y.host_binding->version))) {
+                                x.host_binding->version != y.host_binding->version ||
+                                x.host_binding->started != y.host_binding->started ||
+                                !(x.host_binding->success == y.host_binding->success)))) {
             mismatch = where + " differs";
             return false;
         }
@@ -442,6 +444,85 @@ NEURA_TEST(nir, programs_with_tasks_are_written_as_1_9_and_keep_their_polls) {
         check(without != bytes, fixture.name + ": polls are not part of the bytes");
     }
     std::cout << "  " << polls << " polls and " << spawns << " spawns survived the round trip in 1.9 files\n";
+}
+
+// NeuraIR 1.20 (docs/NirFormat.md, "Revision 1.20"): a starting host
+// binding sets the high bit of its version word and carries its success
+// type, and the request scheduler calls and a select with a request arm
+// need 1.20. A program without them keeps its minor version.
+NEURA_TEST(nir, started_requests_need_1_20_and_round_trip) {
+    const auto source = environment.source_dir / "tests" / "concurrency" / "programs" / "started-requests.nra";
+    const auto program = lower_files({source});
+    std::size_t started = 0;
+    for (const auto& symbol : program.symbols)
+        if (symbol.host_binding && symbol.host_binding->started) {
+            ++started;
+            check(symbol.host_binding->success.kind == TypeKind::Void,
+                  symbol.name + ": a started sleep succeeds with Unit, carried as void");
+        }
+    check(started > 0, "started-requests.nra links a starting host binding");
+    std::size_t requests = 0;
+    std::size_t request_arms = 0;
+    for_each_node(program, [&](const IrNode& node) {
+        if (node.op != IrOp::SchedulerCall) return;
+        if (node.text.starts_with("request.")) ++requests;
+        if (node.text.starts_with("select"))
+            for (const auto& operand : node.operands)
+                if (operand.op == IrOp::Integer && operand.type.name == "uint32" && operand.text == "4") ++request_arms;
+    });
+    check(requests > 0 && request_arms > 0, "request operations and request arms were lowered");
+    const auto bytes = write_nir(program);
+    check_equal(static_cast<int>(bytes[6]), static_cast<int>(nir_started_minor), "started requests are written as 1.20");
+    std::uint16_t minor = 0;
+    const auto read = read_nir(bytes, "started.nir", &minor);
+    check_equal(static_cast<int>(minor), static_cast<int>(nir_started_minor), "minor version read");
+    check(same_program(program, read), "a 1.20 program round-trips: " + mismatch);
+    check(write_nir(read) == bytes, "a 1.20 program is rewritten byte for byte");
+
+    // The same bytes claiming 1.19 are rejected at the first starting binding.
+    auto older = bytes;
+    older[6] = static_cast<std::uint8_t>(nir_started_minor - 1);
+    expect_nir_error(older, "a starting host binding needs NeuraIR format 1.20");
+
+    // Without the starting binding and the request nodes, the file is older.
+    const auto plain = lower_files({environment.fixtures() / "concurrency" / "discard.nra"});
+    check(write_nir(plain)[6] < nir_started_minor, "a program without started requests stays below 1.20");
+
+    // A select whose send arm sends the constant 4 is not a request arm.
+    IrProgram sends;
+    sends.symbols.push_back(IrSymbol{SymbolKind::Function, "f", {}, no_symbol, no_symbol, no_symbol, {}, {}, {}, {},
+                                     false, false, false, true});
+    IrNode select{};
+    select.op = IrOp::SchedulerCall;
+    select.text = "select";
+    select.type = IrType{TypeKind::Integer, "uint64", no_symbol, {}};
+    const IrType uint32{TypeKind::Integer, "uint32", no_symbol, {}};
+    for (const auto* digits : {"1", "0", "4"}) {
+        IrNode literal{};
+        literal.op = IrOp::Integer;
+        literal.type = uint32;
+        literal.text = digits;
+        select.operands.push_back(literal);
+    }
+    sends.bodies.push_back({0, {select}});
+    check(write_nir(sends)[6] < nir_started_minor, "a sent constant 4 does not make a request arm");
+    select.operands[0].text = "4";
+    sends.bodies.front().instructions.front() = select;
+    auto arm_bytes = write_nir(sends);
+    check_equal(static_cast<int>(arm_bytes[6]), static_cast<int>(nir_started_minor), "a kind 4 arm needs 1.20");
+    arm_bytes[6] = static_cast<std::uint8_t>(nir_started_minor - 1);
+    expect_nir_error(arm_bytes, "a started request operation requires NeuraIR format 1.20");
+    // A request scheduler call in a file that claims 1.19 is rejected too.
+    IrNode wait{};
+    wait.op = IrOp::SchedulerCall;
+    wait.text = "request.wait";
+    wait.type = select.type;
+    sends.bodies.front().instructions.front() = wait;
+    auto wait_bytes = write_nir(sends);
+    check_equal(static_cast<int>(wait_bytes[6]), static_cast<int>(nir_started_minor), "request.wait needs 1.20");
+    check(read_nir(wait_bytes, "wait").bodies.front().instructions.front().text == "request.wait", "it reads in 1.20");
+    wait_bytes[6] = static_cast<std::uint8_t>(nir_started_minor - 1);
+    expect_nir_error(wait_bytes, "a started request operation requires NeuraIR format 1.20");
 }
 
 NEURA_TEST(nir, task_files_are_rejected_when_malformed_or_newer) {

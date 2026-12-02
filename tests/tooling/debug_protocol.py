@@ -864,6 +864,56 @@ let App = module:program.Entry (
         self.assertEqual(self.client.event('exited')['exitCode'], 0)
         self.client.event('terminated')
 
+    def test_started_request_runs_and_stops_between_start_and_wait(self):
+        # A started host request (Std.Concurrent.Pending, docs/lang/Concurrency.md
+        # section 6) under the debugger: a breakpoint between the start and
+        # the wait stops in the task with the request pending, and the
+        # program then selects on it, waits for it and exits normally.
+        source = """let program = import:Std.Program;
+let console = import:Std.Io.Console;
+let durations = import:Std.Time.Duration;
+let pending = import:Std.Concurrent.Pending;
+let result = import:Std.Core.Result;
+let.promote _ = import:Std.Core.Unit;
+let sleep_once = func(millis: int64) -> string {
+    last sleeping = pending.start_sleep(durations.of_millis(millis));
+    let marker = millis + 1;
+    select {
+        let outcome = sleeping.wait() => {
+            marker = marker + 1;
+        },
+    }
+    return match (sleeping.wait()) {
+        result.Result.Ok(_) => "slept " + marker.to_string(),
+        result.Result.Err(_) => "failed",
+    };
+};
+let App = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        scope {
+            last task = spawn sleep_once(1);
+            console.print_line(task.join());
+        }
+        return program.ExitCode.Ok;
+    };
+);
+"""
+        path = self.source('started.nra', source)
+        self.launch(path)
+        self.client.request('setBreakpoints', {'source': {'path': str(path)}, 'breakpoints': [{'line': 9}]})
+        self.client.request('configurationDone')
+        stopped = self.client.event('stopped')
+        stack = self.client.request('stackTrace', {'threadId': stopped['threadId']})['stackFrames']
+        self.assertIn('sleep_once', stack[0]['name'])
+        self.assertEqual(stack[0]['line'], 9)
+        self.assertEqual(self.client.request('evaluate', {'frameId': stack[0]['id'], 'expression': 'millis'})['result'],
+                         '1')
+        self.client.request('continue')
+        self.assertEqual(self.client.event('exited')['exitCode'], 0)
+        self.client.event('terminated')
+        outputs = ''.join(e['body']['output'] for e in self.client.events if e.get('event') == 'output')
+        self.assertIn('slept 3', outputs)
+
     def test_stdin_is_separate_from_protocol_and_wait_is_cancellable(self):
         path = self.source('input.nra', """let program = import:Std.Program;
 let console = import:Std.Io.Console;

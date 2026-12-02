@@ -46,7 +46,8 @@ endfunction()
 # (empty: standard error must be empty). Extra arguments are run options.
 set(fixtures fan-out values detached child-trap child-exit task-limit
     channel-order backpressure select-rotation cancellation tasks-helpers worker-group
-    collect-parked queued-limit deadlock deadline spawn-sites select-timer-default)
+    collect-parked queued-limit deadlock deadline spawn-sites select-timer-default select-request-timer
+    started-requests)
 set(status_fan-out 0)
 set(status_values 0)
 set(status_detached 0)
@@ -55,7 +56,8 @@ set(stderr_child-trap "child-trap.nvr: trap: source arithmetic failure \\(trap r
 set(status_child-exit 7)
 set(status_task-limit 0)
 foreach(phase2 IN ITEMS channel-order backpressure select-rotation cancellation tasks-helpers worker-group
-        collect-parked queued-limit deadline spawn-sites select-timer-default)
+        collect-parked queued-limit deadline spawn-sites select-timer-default select-request-timer
+        started-requests)
     set(status_${phase2} 0)
 endforeach()
 # A deadlock ends the run with status 134 (Abort), the diagnostic, the wait chain, and a task dump (10.5).
@@ -65,6 +67,9 @@ set(stderr_deadlock "^[^\n]*deadlock.nvr: trap: deadlock: all tasks are parked\n
 set(options_deadline --allow-clock)
 # Virtual time makes the ticks before a select's timer arm fires exact.
 set(options_select-timer-default --allow-clock --virtual-time)
+# Started host requests (Std.Concurrent.Pending) on virtual time.
+set(options_select-request-timer --allow-clock --virtual-time)
+set(options_started-requests --allow-clock --virtual-time)
 
 file(GLOB found "${programs}/*.nra")
 list(LENGTH found found_count)
@@ -136,8 +141,9 @@ foreach(name IN LISTS fixtures)
     # A task image is 1.5, or 1.7 when a function returns several result words (a tuple, or an
     # ExitCode, which every program's main returns), or 1.9 when it holds a concat-text state operation:
     # since the 0.3.0 modernization the standard library builds its messages with string chains
-    # (Std.Core.Error.message and io_text), which every program that reports an error links.
-    if(NOT assembly MATCHES "\nnvr 1\\.[579] profile 1\n" OR NOT assembly MATCHES "exit scheduler scope-enter" OR
+    # (Std.Core.Error.message and io_text), which every program that reports an error links. A program
+    # that starts a host request is 1.14.
+    if(NOT assembly MATCHES "\nnvr 1\\.([579]|14) profile 1\n" OR NOT assembly MATCHES "exit scheduler scope-enter" OR
        NOT assembly MATCHES "exit scheduler spawn" OR NOT assembly MATCHES "transferable-layouts \\[")
         message(FATAL_ERROR "${name}: the assembly does not show a 1.5 task image")
     endif()
@@ -705,5 +711,126 @@ foreach(tier IN LISTS timer_tiers)
         endif()
     endforeach()
 endforeach()
+
+# Started host requests through Std.Concurrent.Pending (Concurrency.md
+# section 6). Every trace of a run that starts a request is version 4, and
+# each started sleep's request line carries `started`.
+function(check_started_trace label trace_file)
+    file(READ "${trace_file}" text)
+    if(NOT text MATCHES "^neura-trace 4\n" OR NOT text MATCHES "\nrequest neura\\.clock\\.sleep 2 [^\n]* started\n")
+        message(FATAL_ERROR "${label}: not a version 4 trace with a started sleep\n${text}")
+    endif()
+endfunction()
+
+# A started request completes while its task computes (real time). The run
+# is recorded and replays with --deny-all to the same output.
+must("started-while-computing" build "${SOURCE_DIR}/tests/concurrency/started-while-computing.nra"
+     -o started-while-computing.nvr)
+foreach(quantum IN ITEMS 1 1024)
+    neura(computing run --allow-clock --task-quantum ${quantum} --record computing-${quantum}.trace
+          started-while-computing.nvr)
+    if(NOT computing_status STREQUAL "0" OR NOT computing_stdout STREQUAL
+       "the started sleep completed while the task computed: true\nits result is Ok: true\na second wait is Ok: true\n")
+        message(FATAL_ERROR "started-while-computing, quantum ${quantum}: status ${computing_status}\n"
+                            "${computing_stdout}\n${computing_stderr}")
+    endif()
+    check_started_trace("started-while-computing" "${TEST_DIR}/computing-${quantum}.trace")
+    neura(replayed run --deny-all --replay computing-${quantum}.trace started-while-computing.nvr)
+    if(NOT replayed_status STREQUAL "0" OR NOT replayed_stdout STREQUAL computing_stdout)
+        message(FATAL_ERROR "started-while-computing, quantum ${quantum}: the replay differs\n${replayed_stdout}")
+    endif()
+endforeach()
+
+# Cancellation of a started request: by its scope's cancel, and by the end of
+# the task that started it. Neither waits for the 60 s deadline: the traces
+# have no clock reading at 60 s, and the cancelled delivery is recorded. The
+# same traces in every tier, and each replays.
+must("request-scope-end" build "${SOURCE_DIR}/tests/concurrency/request-scope-end.nra" -o request-scope-end.nvr)
+unset(cancelled_reference)
+unset(finished_reference)
+foreach(tier IN LISTS timer_tiers)
+    string(REPLACE "|" ";" tier_options "${tier}")
+    neura(cancelled run --allow-clock --virtual-time ${tier_options} --record cancelled.trace request-scope-end.nvr
+          -- cancel)
+    file(READ "${TEST_DIR}/cancelled.trace" cancelled_trace)
+    if(NOT cancelled_status STREQUAL "0" OR NOT cancelled_stdout STREQUAL "the started sleep: Cancelled\n" OR
+       cancelled_trace MATCHES "\nclock [0-9]+ 60[0-9]{9}\n" OR NOT cancelled_trace MATCHES "\ndeliver [0-9]+ [0-9]+ cancelled\n")
+        message(FATAL_ERROR "request-scope-end cancel ${tier}: status ${cancelled_status}\n${cancelled_stdout}\n"
+                            "${cancelled_trace}")
+    endif()
+    check_started_trace("request-scope-end cancel ${tier}" "${TEST_DIR}/cancelled.trace")
+    neura(cancelled_replay run --deny-all --replay cancelled.trace request-scope-end.nvr -- cancel)
+    if(NOT cancelled_replay_status STREQUAL "0" OR NOT cancelled_replay_stdout STREQUAL cancelled_stdout)
+        message(FATAL_ERROR "request-scope-end cancel ${tier}: the replay differs\n${cancelled_replay_stdout}")
+    endif()
+    neura(finished run --allow-clock --virtual-time ${tier_options} --record finished.trace request-scope-end.nvr
+          -- finish)
+    file(READ "${TEST_DIR}/finished.trace" finished_trace)
+    if(NOT finished_status STREQUAL "134" OR NOT finished_stderr MATCHES "deadlock: all tasks are parked" OR
+       finished_trace MATCHES "\nclock " OR NOT finished_trace MATCHES "\ndeliver [0-9]+ [0-9]+ cancelled\n")
+        message(FATAL_ERROR "request-scope-end finish ${tier}: status ${finished_status}\n${finished_stderr}\n"
+                            "${finished_trace}")
+    endif()
+    neura(finished_replay run --deny-all --replay finished.trace request-scope-end.nvr -- finish)
+    if(NOT finished_replay_status STREQUAL "134")
+        message(FATAL_ERROR "request-scope-end finish ${tier}: the replay ended with ${finished_replay_status}")
+    endif()
+    if(NOT DEFINED cancelled_reference)
+        set(cancelled_reference "${cancelled_trace}")
+        set(finished_reference "${finished_trace}")
+    elseif(NOT cancelled_trace STREQUAL cancelled_reference OR NOT finished_trace STREQUAL finished_reference)
+        message(FATAL_ERROR "request-scope-end ${tier}: a trace differs between tiers")
+    endif()
+endforeach()
+
+# Native code beside a start, a select arm and a wait: the same output, steps
+# and trace in every tier, and under --jit=on the loop's region runs as
+# machine code (--tier-stats).
+must("started-native" build "${SOURCE_DIR}/tests/concurrency/started-native.nra" -o started-native.nvr)
+unset(native_reference)
+foreach(tier IN LISTS timer_tiers)
+    string(REPLACE "|" ";" tier_options "${tier}")
+    neura(native run --allow-clock --virtual-time --stats --tier-stats ${tier_options} --record native.trace
+          started-native.nvr)
+    file(READ "${TEST_DIR}/native.trace" native_trace)
+    string(REGEX MATCH "stats: steps [0-9]+" native_steps "${native_stderr}")
+    if(NOT native_status STREQUAL "0" OR NOT native_stdout MATCHES "^total [0-9]+, started 201, selected 201, waited 201\n$")
+        message(FATAL_ERROR "started-native ${tier}: status ${native_status}\n${native_stdout}\n${native_stderr}")
+    endif()
+    check_started_trace("started-native ${tier}" "${TEST_DIR}/native.trace")
+    if(NOT DEFINED native_reference)
+        set(native_reference "${native_stdout}${native_steps}${native_trace}")
+    elseif(NOT "${native_stdout}${native_steps}${native_trace}" STREQUAL native_reference)
+        message(FATAL_ERROR "started-native ${tier}: output, steps or trace differ between tiers")
+    endif()
+    neura(native_replay run --deny-all --replay native.trace started-native.nvr)
+    if(NOT native_replay_status STREQUAL "0" OR NOT native_replay_stdout STREQUAL native_stdout)
+        message(FATAL_ERROR "started-native ${tier}: the replay differs\n${native_replay_stdout}")
+    endif()
+endforeach()
+# Where tier 3 runs natively (Linux x86-64) a task image runs its hot code as
+# a function program on the IR interpreter, so --jit=on compiles no region.
+# With NEURA_TIER3=off no function program forms, the loop's region is
+# compiled, and machine code runs beside the start, the arm and the wait: the
+# same output, steps and trace, and --tier-stats shows native entries.
+if(NOT WIN32)
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E env NEURA_TIER3=off "${NEURA}" run --allow-clock --virtual-time --stats
+                --tier-stats --tier=2 --jit=on --record native-regions.trace started-native.nvr
+        WORKING_DIRECTORY "${TEST_DIR}" RESULT_VARIABLE regions_status OUTPUT_VARIABLE regions_stdout
+        ERROR_VARIABLE regions_stderr)
+    file(READ "${TEST_DIR}/native-regions.trace" regions_trace)
+    string(REGEX MATCH "stats: steps [0-9]+" regions_steps "${regions_stderr}")
+    if(NOT regions_status STREQUAL "0" OR NOT "${regions_stdout}${regions_steps}${regions_trace}" STREQUAL native_reference)
+        message(FATAL_ERROR "started-native, regions on the JIT: status ${regions_status}, output, steps or trace "
+                            "differ\n${regions_stdout}\n${regions_stderr}")
+    endif()
+    string(REGEX MATCH "jit on: [0-9]+ regions compiled[^\n]*" regions_jit "${regions_stderr}")
+    string(REGEX MATCH "entries native [0-9]+" regions_native "${regions_jit}")
+    if(regions_jit MATCHES "^jit on: 0 regions" OR regions_native STREQUAL "" OR regions_native STREQUAL "entries native 0")
+        message(FATAL_ERROR "started-native: no region ran as machine code\n${regions_stderr}")
+    endif()
+    message(STATUS "started-native, NEURA_TIER3=off --jit=on: ${regions_jit}")
+endif()
 
 message(STATUS "concurrency programs: ${fixture_count} fixtures, ${compared} quantum comparisons")
