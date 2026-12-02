@@ -583,6 +583,7 @@ void Adapter::launch(const Json& arguments) {
         capabilities.env = cap["env"].boolean(true); capabilities.clock = cap["clock"].boolean(true);
         capabilities.entropy = cap["entropy"].boolean(true);
         capabilities.raw = cap["raw"].boolean(false);
+        capabilities.ebpf = cap["ebpf"].boolean(false);
         if (cap.contains("http_client")) {
             const auto& grant = cap["http_client"];
             if (grant.is_bool()) {

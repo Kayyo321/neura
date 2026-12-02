@@ -1,4 +1,6 @@
+let capnp = import:Std.Net.Rpc.CapnProtoWire;
 let errors = import:Std.Core.Error;
+let flat = import:Std.Net.Rpc.FlatBuffersWire;
 let.promote json = import:Std.Encoding.Json;
 let proto = import:Std.Net.Rpc.ProtoWire;
 let.promote _ = import:Std.Core.Result;
@@ -10,8 +12,8 @@ let strings = import:Std.Text.Strings;
 /// `application/grpc+`. `RawCodec` passes bytes through; `JsonCodec` writes `Std.Encoding.Json` values;
 /// `MappedJsonCodec<T>` maps a type through `to_json`/`from_json` functions (the derived
 /// `Std.Encoding.Json.Codec<T>` of docs/design/Records030.md is not available in this release); `ProtoCodec<T>`
-/// maps a type through functions over `Std.Net.Rpc.ProtoWire`. FlatBuffers and Cap'n Proto codecs are stubs:
-/// this release has no schema compiler or runtime for them.
+/// maps a type through functions over `Std.Net.Rpc.ProtoWire`, and `FlatBuffersCodec<T>` through functions over
+/// `Std.Net.Rpc.FlatBuffersWire`, and `CapnProtoCodec<T>` through functions over `Std.Net.Rpc.CapnProtoWire`.
 /// @see [Std.Net.Rpc.Codec](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Rpc-Codec)
 .Since("0.3.0")
 export let Codec = module (
@@ -143,28 +145,34 @@ export let Codec = module (
         export let.override to_string = func -> string => "ProtoCodec";
     );
 
-    /// @brief A FlatBuffers codec for the table type named `table` (subtype `flatbuffers`).
+    /// @brief A type mapped to a FlatBuffers table through a builder function and a reader function, subtype
+    /// `flatbuffers`. The builder function writes the value's strings, vectors and tables and returns the root
+    /// table's offset; the reader function reads the value from the root table.
     .Final
     export let FlatBuffersCodec = class<T> implements RpcCodec<T> (
-        /// @brief The fully qualified table type.
+        /// @brief The fully qualified table type, as the schema names it; informational.
         export last table: string;
+        /// @brief Writes a value and returns its root table.
+        last writer: func(T, flat.FlatBuilder) -> int;
+        /// @brief Reads a value from its root table.
+        last reader: func(flat.FlatTable) -> Result<T>;
 
-        /// @brief A codec for `table_name`.
-        export let init = func(table_name: string) {
+        /// @brief A codec for `table_name` from the two functions.
+        export let init = func(table_name: string, write: func(T, flat.FlatBuilder) -> int,
+            read: func(flat.FlatTable) -> Result<T>) {
             table = table_name;
+            writer = write;
+            reader = read;
         };
 
-        /// @brief The FlatBuffers bytes of the value.
-        /// @stub no FlatBuffers schema compiler or runtime in this release
+        /// @brief The FlatBuffers buffer of the value.
         export let encode = func(value: T) -> uint8[list] {
-            trap_with_message("unsupported: Std.Net.Rpc.Codec.FlatBuffersCodec.encode is not implemented in Neura 0.3.0 (no FlatBuffers schema compiler or runtime in this release)");
+            last builder = new flat.FlatBuilder();
+            return builder.finish(writer(value, builder));
         };
 
-        /// @brief The value of FlatBuffers bytes.
-        /// @stub no FlatBuffers schema compiler or runtime in this release
-        export let decode = func(bytes: uint8[list]) -> Result<T> {
-            trap_with_message("unsupported: Std.Net.Rpc.Codec.FlatBuffersCodec.decode is not implemented in Neura 0.3.0 (no FlatBuffers schema compiler or runtime in this release)");
-        };
+        /// @brief Reads the value from a FlatBuffers buffer; a malformed buffer is a Parse error.
+        export let decode = func(bytes: uint8[list]) -> Result<T> => reader(flat.root(bytes)?);
 
         /// @brief `flatbuffers`.
         export let subtype = func -> string => "flatbuffers";
@@ -173,28 +181,36 @@ export let Codec = module (
         export let.override to_string = func -> string => "FlatBuffersCodec(" .. table .. ")";
     );
 
-    /// @brief A Cap'n Proto codec for the struct type named `struct_name` (subtype `capnp`).
+    /// @brief A type mapped to a Cap'n Proto message through a builder function and a reader function, subtype
+    /// `capnp`. The builder function writes the value into the message's root struct, which it creates with
+    /// `init_root`; the reader function reads the value from the root struct. Messages are framed with the stream
+    /// segment table.
     .Final
     export let CapnProtoCodec = class<T> implements RpcCodec<T> (
-        /// @brief The fully qualified struct type.
+        /// @brief The fully qualified struct type, as the schema names it; informational.
         export last struct_name: string;
+        /// @brief Writes a value into a message.
+        last writer: func(T, capnp.CapnpBuilder) -> void;
+        /// @brief Reads a value from the root struct.
+        last reader: func(capnp.CapnpStruct) -> Result<T>;
 
-        /// @brief A codec for `name`.
-        export let init = func(name: string) {
+        /// @brief A codec for `name` from the two functions.
+        export let init = func(name: string, write: func(T, capnp.CapnpBuilder) -> void,
+            read: func(capnp.CapnpStruct) -> Result<T>) {
             struct_name = name;
+            writer = write;
+            reader = read;
         };
 
-        /// @brief The Cap'n Proto bytes of the value.
-        /// @stub no Cap'n Proto schema compiler or runtime in this release
+        /// @brief The framed message of the value.
         export let encode = func(value: T) -> uint8[list] {
-            trap_with_message("unsupported: Std.Net.Rpc.Codec.CapnProtoCodec.encode is not implemented in Neura 0.3.0 (no Cap'n Proto schema compiler or runtime in this release)");
+            last builder = new capnp.CapnpBuilder();
+            writer(value, builder);
+            return builder.to_bytes();
         };
 
-        /// @brief The value of Cap'n Proto bytes.
-        /// @stub no Cap'n Proto schema compiler or runtime in this release
-        export let decode = func(bytes: uint8[list]) -> Result<T> {
-            trap_with_message("unsupported: Std.Net.Rpc.Codec.CapnProtoCodec.decode is not implemented in Neura 0.3.0 (no Cap'n Proto schema compiler or runtime in this release)");
-        };
+        /// @brief Reads the value from a framed message; a malformed message is a Parse error.
+        export let decode = func(bytes: uint8[list]) -> Result<T> => reader(capnp.read(bytes)?);
 
         /// @brief `capnp`.
         export let subtype = func -> string => "capnp";

@@ -113,8 +113,20 @@ endfunction()
 # that holds only the image.
 set(hello "${SOURCE_DIR}/examples/hello-world/hello-world.nra")
 if(CMAKE_HOST_WIN32)
-    expect_build_failure("Windows native launcher" "Windows has no native launcher in 0[.]3[.]0"
-        "${TEST_DIR}/native.exe" --native "${hello}")
+    # The PE launcher (the native-pe-* entries test it in depth): build
+    # --native from the build tree gives an executable that runs.
+    neura(native "${TEST_DIR}" build --error-format=short --native "${hello}" -o "${TEST_DIR}/native.exe")
+    if(NOT native_status STREQUAL "0" OR NOT EXISTS "${TEST_DIR}/native.exe")
+        message(FATAL_ERROR "Windows native launcher: build --native failed with status ${native_status}\n"
+                            "${native_stderr}")
+    endif()
+    execute_process(COMMAND "${TEST_DIR}/native.exe" WORKING_DIRECTORY "${TEST_DIR}"
+        RESULT_VARIABLE native_run_status OUTPUT_VARIABLE native_run_stdout ERROR_VARIABLE native_run_stderr)
+    if(NOT native_run_status STREQUAL "0" OR NOT native_run_stdout STREQUAL "Hello, World!\n"
+       OR NOT native_run_stderr STREQUAL "")
+        message(FATAL_ERROR "Windows native launcher: native.exe exited ${native_run_status}\n"
+                            "${native_run_stdout}${native_run_stderr}")
+    endif()
     if(NOT TLS_ENABLED)
         set(tls_refusal "${TEST_DIR}/windows-tls-refusal.nvr")
         build_image("${tls_refusal}" "${tests}/windows-tls-refusal.nra")

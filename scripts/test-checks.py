@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Test the repository's check scripts.
 
-`check-docs.py`, `check-workflows.py`, `check-test-report.py`,
+`check-docs.py`, `check-workflows.py`, `check-test-report.py`, `check-test-inventory.py`,
 `generate-wiki.py`, `check-doc-examples.py`, `check-diagnostics.py`, and
 `build-site.py` gate pull
 requests, so each must accept valid input and reject each kind of problem it
@@ -405,6 +405,32 @@ let selected = Choice
          repr(api.comment_notes(hashed, 4) + api.tag_notes(api.tags_above(hashed, 4))))
     same("wiki API: parameter tags in signatures use hash", api.declaration(mixed, 4), api.declaration(hashed, 4))
 
+    generator = load_script("generate-wiki")
+    spec = "\n".join(["# Spec", "", "## 8. Text", "", "### 8.1 `Strings`", "",
+                      "See [8.2](#82-builder) and [it](Overview.md#top).", "",
+                      "```text", "# not a heading", "```", "", "### 8.2 Builder", "", "Builder text.", ""])
+    page = "\n".join(["# Module", "", "## Notes", "", "### 8.1 hand written, not mirrored", "old", "",
+                      "## Detailed contracts", "", "Intro.", "", "### 8.1 `Strings`", "", "Stale text.", "",
+                      "### Hand-written subsection", "", "Mine.", "", "### 8.2 Builder", "", "Builder text.", "",
+                      "## Elsewhere", "", "### 9.9 hand written, not mirrored", "keep", ""])
+    updated, problems = api.mirror_sections("Stdlib-Core-Strings.md", page, spec, generator)
+    same("wiki API: a stale mirrored section is reported with page, heading and first differing line",
+         "\n".join(problems),
+         'wiki/Stdlib-Core-Strings.md: section "### 8.1 `Strings`" differs from docs/lang/Stdlib.md at page line 14: '
+         'page has "Stale text.", specification has "See [8.2](Stdlib-Design#82-builder) and [it](Overview#top)."')
+    same("wiki API: the refresh rewrites the section and leaves other text alone", updated,
+         page.replace("Stale text.", "See [8.2](Stdlib-Design#82-builder) and [it](Overview#top).\n\n"
+                                     "```text\n# not a heading\n```"))
+    same("wiki API: a refreshed page is current", repr(api.mirror_sections("X.md", updated, spec, generator)),
+         repr((updated, [])))
+    unknown = page.replace("### 8.2 Builder", "### 8.7 Missing")
+    same("wiki API: a numbered section under Detailed contracts without a counterpart is an error",
+         "\n".join(api.mirror_sections("X.md", unknown, spec, generator)[1][1:]),
+         'wiki/X.md: section "### 8.7 Missing" has no counterpart in docs/lang/Stdlib.md')
+    same("wiki API: a spec section of level two is mirrored at level three",
+         api.mirror_sections("X.md", "## Detailed contracts\n\n### 8. Text\n", spec, generator)[1][0][:50],
+         'wiki/X.md: section "### 8. Text" differs from docs')
+
 
 def redirects() -> None:
     """The preview's redirects stay on the preview and keep the request out of the header line."""
@@ -515,6 +541,56 @@ def report(label: str, cases: str | None, minimum: int, problem: str | None) -> 
             path.write_text(f'<?xml version="1.0"?>\n<testsuite name="s">{cases}</testsuite>\n', encoding="utf-8")
         expect(f"test report: {label}", [sys.executable, str(SCRIPTS / "check-test-report.py"), str(path),
                                          "--minimum", str(minimum)], problem)
+
+
+INVENTORY_LISTING = {"kind": "ctestInfo", "version": {"major": 1, "minor": 0}, "tests": [
+    {"name": "setup", "properties": [{"name": "FIXTURES_SETUP", "value": ["lib"]}]},
+    {"name": "a", "properties": [{"name": "FIXTURES_REQUIRED", "value": ["lib"]}]},
+    {"name": "b", "properties": []}, {"name": "c", "properties": []}, {"name": "crypto-x", "properties": []},
+]}
+INVENTORY = "# A configuration.\nsetup\na\nb\nc\ncrypto-x | not run: too slow here\n"
+
+
+def inventory(label: str, command: str, problem: str | None, text: str = INVENTORY, tests: list | None = None,
+              cases: str | None = None, extra: list[str] | None = None) -> None:
+    """Run check-test-inventory.py on a small inventory, listing and report."""
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        (folder / "inventory.txt").write_text(text, encoding="utf-8")
+        listing = dict(INVENTORY_LISTING, tests=tests if tests is not None else INVENTORY_LISTING["tests"])
+        (folder / "listing.json").write_text(json.dumps(listing), encoding="utf-8")
+        (folder / "junit.xml").write_text(f'<?xml version="1.0"?>\n<testsuite name="s">{cases or ""}</testsuite>\n',
+                                          encoding="utf-8")
+        files = {"registered": ["listing.json"], "select": [], "ran": ["listing.json", "junit.xml"]}[command]
+        expect(f"test inventory: {label}", [sys.executable, str(SCRIPTS / "check-test-inventory.py"), command,
+                                            str(folder / "inventory.txt"), *[str(folder / f) for f in files],
+                                            *(extra or [])], problem)
+
+
+def inventory_shards() -> None:
+    """Shards of a weighted inventory: disjoint, complete, deterministic, with the dedicated entries last."""
+    module = load_script("check-test-inventory")
+    names = [f"t{index:02}" for index in range(40)] + ["crypto-a", "crypto-b"]
+    weights = {name: float(1 + index % 7) for index, name in enumerate(names)}
+    assignment = module.shard_of(names, weights, 3, "^crypto-")
+    same("inventory shards: every name has one shard", str(sorted(assignment) == sorted(names)), "True")
+    same("inventory shards: the dedicated entries form the last shard",
+         ",".join(sorted(name for name, shard in assignment.items() if shard == 3)), "crypto-a,crypto-b")
+    same("inventory shards: the order of the names does not matter",
+         str(module.shard_of(list(reversed(names)), weights, 3, "^crypto-") == assignment), "True")
+    loads = [sum(weights[name] for name, shard in assignment.items() if shard == index) for index in (1, 2)]
+    same("inventory shards: the others are balanced", str(abs(loads[0] - loads[1]) <= max(weights.values())), "True")
+    two = module.shard_of(names, weights, 4, "^crypto-", 2)
+    same("inventory shards: two dedicated shards share the dedicated entries",
+         ",".join(f"{name}:{two[name]}" for name in ("crypto-a", "crypto-b")), "crypto-a:4,crypto-b:3")
+    same("inventory shards: the others keep the first shards",
+         str(sorted({shard for name, shard in two.items() if not name.startswith("crypto-")})), "[1, 2]")
+    with tempfile.TemporaryDirectory() as directory:
+        listing = Path(directory) / "listing.json"
+        listing.write_text(json.dumps(INVENTORY_LISTING), encoding="utf-8")
+        same("inventory from a listing: every listed entry, none left out",
+             str(module.read_inventory(listing)), str({"setup": None, "a": None, "b": None, "c": None, "crypto-x": None}))
+    same("inventory regex: dots and pluses are literal", module.regex(["a.b", "c+d", "e-f"]), r"^(a\.b|c\+d|e-f)$")
 
 
 def windows_binaries() -> None:
@@ -770,9 +846,37 @@ def main() -> int:
     report("no tests", "", 1, "at least 1 are required")
     report("a skipped test", ran + '<testcase name="c" status="notrun"><skipped message="no libclang"/></testcase>',
            2, "c: skipped (no libclang)")
+    report("a skipped test with its reason", ran + '<testcase name="c" status="notrun"><skipped message="SKIP_RETURN_CODE=77"/>'
+           '<system-out>building\nSKIP: c needs a desktop: session 0\n</system-out></testcase>', 2,
+           "c: skipped (SKIP_RETURN_CODE=77): SKIP: c needs a desktop: session 0")
     report("a disabled test", ran + '<testcase name="c" status="disabled"/>', 2, "c: status `disabled`, not run")
     report("a failed test", ran + '<testcase name="c" status="fail"><failure message="x"/></testcase>', 2, "c: failed")
     report("a missing report", None, 1, "cannot read the test report")
+    passed = ''.join(f'<testcase name="{name}" status="run"/>' for name in ("setup", "a", "b", "c"))
+    inventory("registered entries that match", "registered", None)
+    inventory("an entry that is no longer registered", "registered", "c: in the inventory but not registered",
+              tests=INVENTORY_LISTING["tests"][:3] + INVENTORY_LISTING["tests"][4:])
+    inventory("an entry that no inventory names", "registered", "d: registered but not in the inventory",
+              tests=[*INVENTORY_LISTING["tests"], {"name": "d", "properties": []}])
+    inventory("a not-run entry without a reason", "registered", "`not run` needs a reason",
+              text=INVENTORY.replace("too slow here", ""))
+    inventory("a name listed twice", "registered", "`b` is listed twice", text=INVENTORY + "b\n")
+    inventory("the selection leaves out not-run entries", "select", None)
+    inventory("every selected entry ran", "ran", None, cases=passed)
+    inventory("a selected entry missing from the report", "ran", "c: selected but not in the report",
+              cases=passed.replace('<testcase name="c" status="run"/>', ""))
+    inventory("a not-run entry that ran", "ran", "crypto-x: ran but was not selected",
+              cases=passed + '<testcase name="crypto-x" status="run"/>')
+    inventory("a skipped entry with its reason", "ran", "b: skipped (SKIP_RETURN_CODE=77): SKIP: b needs a desktop",
+              cases=passed.replace('<testcase name="b" status="run"/>', '<testcase name="b" status="notrun">'
+                                   '<skipped message="SKIP_RETURN_CODE=77"/><system-out>SKIP: b needs a desktop'
+                                   '</system-out></testcase>'))
+    # Shard 1 of 2 is a and c; CTest adds a's fixture setup by itself.
+    shard = ["--shards", "2", "--shard", "1"]
+    inventory("a shard with the fixture setup it requires", "ran", None,
+              cases=''.join(f'<testcase name="{name}" status="run"/>' for name in ("setup", "a", "c")), extra=shard)
+    inventory("a shard that ran another shard's entry", "ran", "b: ran but was not selected", cases=passed, extra=shard)
+    inventory_shards()
     windows_binaries()
 
     site("a site that follows the rules", {}, None)

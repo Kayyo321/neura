@@ -241,6 +241,7 @@ The networking contracts, TCP streams and listeners, and the packages added in 0
 
 | Module | Detailed contracts | Exported declarations |
 | --- | --- | --- |
+| [`Std.Net.AcceptedConnection`](Stdlib-Net-AcceptedConnection) | [Contracts](Stdlib-Net-AcceptedConnection#detailed-contracts) | [Declarations](Stdlib-Net-AcceptedConnection#exported-declarations) |
 | [`Std.Net.Connector`](Stdlib-Net-Connector) | [Contracts](Stdlib-Net-Connector#detailed-contracts) | [Declarations](Stdlib-Net-Connector#exported-declarations) |
 | [`Std.Net.Core.ByteRing`](Stdlib-Net-Core-ByteRing) | [Contracts](Stdlib-Net-Core-ByteRing#detailed-contracts) | [Declarations](Stdlib-Net-Core-ByteRing#exported-declarations) |
 | [`Std.Net.Core.CidrBlock`](Stdlib-Net-Core-CidrBlock) | [Contracts](Stdlib-Net-Core-CidrBlock#detailed-contracts) | [Declarations](Stdlib-Net-Core-CidrBlock#exported-declarations) |
@@ -360,10 +361,13 @@ The networking contracts, TCP streams and listeners, and the packages added in 0
 | [`Std.Net.Resilience.TokenBucketLimiter`](Stdlib-Net-Resilience-TokenBucketLimiter) | [Contracts](Stdlib-Net-Resilience-TokenBucketLimiter#detailed-contracts) | [Declarations](Stdlib-Net-Resilience-TokenBucketLimiter#exported-declarations) |
 | [`Std.Net.Resilience.VegasLimit`](Stdlib-Net-Resilience-VegasLimit) | [Contracts](Stdlib-Net-Resilience-VegasLimit#detailed-contracts) | [Declarations](Stdlib-Net-Resilience-VegasLimit#exported-declarations) |
 | [`Std.Net.Rpc.Call`](Stdlib-Net-Rpc-Call) | [Contracts](Stdlib-Net-Rpc-Call#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Call#exported-declarations) |
+| [`Std.Net.Rpc.CapnProtoWire`](Stdlib-Net-Rpc-CapnProtoWire) | [Contracts](Stdlib-Net-Rpc-CapnProtoWire#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-CapnProtoWire#exported-declarations) |
 | [`Std.Net.Rpc.Codec`](Stdlib-Net-Rpc-Codec) | [Contracts](Stdlib-Net-Rpc-Codec#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Codec#exported-declarations) |
 | [`Std.Net.Rpc.Deadline`](Stdlib-Net-Rpc-Deadline) | [Contracts](Stdlib-Net-Rpc-Deadline#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Deadline#exported-declarations) |
+| [`Std.Net.Rpc.FlatBuffersWire`](Stdlib-Net-Rpc-FlatBuffersWire) | [Contracts](Stdlib-Net-Rpc-FlatBuffersWire#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-FlatBuffersWire#exported-declarations) |
 | [`Std.Net.Rpc.Framing`](Stdlib-Net-Rpc-Framing) | [Contracts](Stdlib-Net-Rpc-Framing#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Framing#exported-declarations) |
 | [`Std.Net.Rpc.Grpc`](Stdlib-Net-Rpc-Grpc) | [Contracts](Stdlib-Net-Rpc-Grpc#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Grpc#exported-declarations) |
+| [`Std.Net.Rpc.GrpcServer`](Stdlib-Net-Rpc-GrpcServer) | [Contracts](Stdlib-Net-Rpc-GrpcServer#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-GrpcServer#exported-declarations) |
 | [`Std.Net.Rpc.GrpcWeb`](Stdlib-Net-Rpc-GrpcWeb) | [Contracts](Stdlib-Net-Rpc-GrpcWeb#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-GrpcWeb#exported-declarations) |
 | [`Std.Net.Rpc.Health`](Stdlib-Net-Rpc-Health) | [Contracts](Stdlib-Net-Rpc-Health#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Health#exported-declarations) |
 | [`Std.Net.Rpc.Metadata`](Stdlib-Net-Rpc-Metadata) | [Contracts](Stdlib-Net-Rpc-Metadata#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Metadata#exported-declarations) |
@@ -385,6 +389,8 @@ The networking contracts, TCP streams and listeners, and the packages added in 0
 | [`Std.Net.Socket.UdpSocket`](Stdlib-Net-Socket-UdpSocket) | [Contracts](Stdlib-Net-Socket-UdpSocket#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UdpSocket#exported-declarations) |
 | [`Std.Net.Socket.UnixDatagram`](Stdlib-Net-Socket-UnixDatagram) | [Contracts](Stdlib-Net-Socket-UnixDatagram#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UnixDatagram#exported-declarations) |
 | [`Std.Net.Socket.UnixListener`](Stdlib-Net-Socket-UnixListener) | [Contracts](Stdlib-Net-Socket-UnixListener#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UnixListener#exported-declarations) |
+| [`Std.Net.Socket.UnixSeqPacketListener`](Stdlib-Net-Socket-UnixSeqPacketListener) | [Contracts](Stdlib-Net-Socket-UnixSeqPacketListener#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UnixSeqPacketListener#exported-declarations) |
+| [`Std.Net.Socket.UnixSeqPacketSocket`](Stdlib-Net-Socket-UnixSeqPacketSocket) | [Contracts](Stdlib-Net-Socket-UnixSeqPacketSocket#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UnixSeqPacketSocket#exported-declarations) |
 | [`Std.Net.Socket.UnixStream`](Stdlib-Net-Socket-UnixStream) | [Contracts](Stdlib-Net-Socket-UnixStream#detailed-contracts) | [Declarations](Stdlib-Net-Socket-UnixStream#exported-declarations) |
 | [`Std.Net.TcpListener`](Stdlib-Net-TcpListener) | [Contracts](Stdlib-Net-TcpListener#detailed-contracts) | [Declarations](Stdlib-Net-TcpListener#exported-declarations) |
 | [`Std.Net.Http.Fetch`](Stdlib-Net-Http-Fetch) | [Contracts](Stdlib-Net-Http-Fetch#api-and-shared-contracts) | [Declarations](Stdlib-Net-Http-Fetch#exported-declarations) |
