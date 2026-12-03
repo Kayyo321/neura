@@ -7,7 +7,9 @@ those edits in `<name>.fixed`. A test that needs more files, such as a
 library in another directory, keeps them in the directory `<name>.files`, whose
 contents are copied beside `<name>.nra`. A test of a diagnostic that only
 another command reports names that command's arguments in `<name>.command`,
-one line such as `emit-ir -o out.nir`, which step 1 runs instead of `check`.
+one line such as `emit-ir -o out.nir`, which step 1 runs instead of `check`;
+step 2 still runs `check`, so that command's JSON rendering and
+machine-applicable edits are not looked at.
 A test passes whether `neura check`
 succeeds (with warnings) or fails; its standard error is what is compared. For
 each test, in a fresh temporary directory:
