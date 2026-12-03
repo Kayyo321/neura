@@ -93,6 +93,56 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  # The eBPF provider needs CAP_BPF and cgroup v2, so its strict path runs as
+  # root here only (RULINGS-24 Q5); every other run takes the refusal path.
+  linux-ebpf:
+    name: eBPF with CAP_BPF (Linux x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CC: gcc-14
+      CXX: g++-14
+    steps:
+      - name: Check out the repository and its submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install the build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends gcc-14 g++-14 libffi-dev
+
+      - name: Describe the machine
+        run: |
+          uname -a
+          test -f /sys/fs/cgroup/cgroup.controllers && echo "cgroup v2"
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)" --target neura neura_backend_tests 2>&1 | tee build/build.log
+
+      - name: Test the eBPF provider as root
+        run: |
+          sudo ./build/neura_backend_tests host "$PWD" ebpf_services_check_their_groups
+          sudo python3 tests/stdlib/net-socket/loopback/optional.py --neura build/neura --feature ebpf \
+            | tee build/ebpf.log
+          grep -q "ebpf: strict path" build/ebpf.log
+
+      - name: Upload the build log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tier2-linux-ebpf
+          path: |
+            build/build.log
+            build/ebpf.log
+          if-no-files-found: warn
+          retention-days: 30
+
   macos:
     name: Build and test (macOS ${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
@@ -314,6 +364,90 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tier2-sanitizers-${{ matrix.shard }}
+          path: |
+            build/build.log
+            build/ctest-junit.xml
+            build/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  # The memory-safety case, gap 8 (docs/design/MemorySafety031.md): parallel
+  # workers share the TierCache and the worker pool across OS threads, and
+  # providers start host threads. The entries that run them, under
+  # ThreadSanitizer. Machine code is not instrumented, as under ASan.
+  thread-sanitizer:
+    name: Thread sanitizer (Linux x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CC: gcc-14
+      CXX: g++-14
+      NEURA_LIBCLANG_REQUIRED: "1"
+      NEURA_TEST_SANITIZERS: "1"
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1:history_size=4
+    steps:
+      - name: Check out the repository and its submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install the build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            gcc-14 g++-14 libffi-dev libclang1-19 libclang-common-19-dev
+
+      # ThreadSanitizer's shadow layout does not fit the runner kernel's
+      # default of 32 random bits in mmap addresses.
+      - name: Allow ThreadSanitizer's memory layout
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      # As for the address sanitizer: no static launcher or dispatcher, time
+      # limits multiplied by 6, and the shards' limit for program-fuzz, the one
+      # suite here with a limit of its own (NEURA_PROGRAM_FUZZ_TEST_TIMEOUT).
+      # The server components are not configured, so the TLS entries are not
+      # registered and are not selected below.
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DNEURA_STATIC_LAUNCHER=OFF
+          -DNEURA_STATIC_DISPATCHER=OFF
+          -DNEURA_TEST_TIMEOUT_SCALE=6
+          -DNEURA_PROGRAM_FUZZ_TEST_TIMEOUT=1200
+          "-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer"
+          "-DCMAKE_C_FLAGS=-fsanitize=thread -fno-omit-frame-pointer"
+          "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread"
+          "-DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread"
+
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)" 2>&1 | tee build/build.log
+
+      # Parallel maps on worker threads (concurrency-parallel*,
+      # backend-concurrency, backend-fleet, backend-placement), the image
+      # fuzzer's corpus with two workers, program-fuzz, and the suites whose
+      # providers start threads: the HTTP fetch pool and the server's worker
+      # channel. Eighteen entries: 2 concurrency-parallel*, 7 concurrency-tiers-*
+      # (io, monitors, nonvacuity, parallel, programs, schedules, special),
+      # backend-concurrency, backend-fleet, backend-placement, image-fuzz-corpus,
+      # program-fuzz, stdlib-concurrent, stdlib-net-http-native-fetch,
+      # stdlib-http-fetch and server-worker-channel.
+      - name: Test
+        run: |
+          ulimit -s 1048576
+          ctest --test-dir build --parallel "$(nproc)" --no-tests=error \
+            --output-on-failure --output-junit ctest-junit.xml \
+            -R "^(concurrency-parallel|concurrency-parallel-globals|concurrency-tiers-.*|backend-concurrency|backend-fleet|backend-placement|image-fuzz-corpus|program-fuzz|stdlib-concurrent|stdlib-net-http-native-fetch|stdlib-http-fetch|server-worker-channel)$"
+
+      - name: Require every selected test to have run
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-test-report.py build/ctest-junit.xml --minimum 18
+
+      - name: Upload the build log and the test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tier2-thread-sanitizer
           path: |
             build/build.log
             build/ctest-junit.xml

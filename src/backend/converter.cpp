@@ -1826,6 +1826,13 @@ std::string source_label(const IrProgram& program, const std::string& file) {
         }
         root = common;
     }
+    // A module generated for a C import is named <c-import>/<header path>.<Module>.nra
+    // (the source loader): its label keeps the file name and not the header's
+    // directories, which belong to the machine that built the image.
+    if (file.starts_with(c_import_directory) && file.size() > c_import_directory.size() &&
+        file[c_import_directory.size()] == '/') {
+        return std::string(c_import_directory) + "/" + fs::path(file).filename().generic_string();
+    }
     const auto path = fs::path(file);
     if (!root || root->empty()) {
         return path.filename().generic_string();

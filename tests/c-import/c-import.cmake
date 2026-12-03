@@ -64,6 +64,57 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${TEST_DIR}/c-impor
 if(NOT different STREQUAL "0")
     message(FATAL_ERROR "repeating the build changed the image")
 endif()
+# An image does not depend on the directory it was built in (F10). qsort.nra
+# imports the system's stdlib.h, so the module generated for it has a header
+# outside the program's directory: the source map's common directory must not
+# widen to the file system root and label the program with the builder's path,
+# and the module itself is labeled <c-import>/<file name>. The same program
+# built from two other directories gives the same bytes, by the source route
+# and by the .nir route (emit-ir, then build the .nir), and no image holds
+# either directory.
+foreach(place IN ITEMS here/first there/second/deeper)
+    file(MAKE_DIRECTORY "${TEST_DIR}/${place}")
+    file(COPY "${tests}/qsort.nra" DESTINATION "${TEST_DIR}/${place}")
+    foreach(step IN ITEMS "build|qsort.nra|qsort.nvr" "emit-ir|qsort.nra|qsort.nir" "build|qsort.nir|qsort-nir.nvr")
+        string(REPLACE "|" ";" step "${step}")
+        list(GET step 0 verb)
+        list(GET step 1 input)
+        list(GET step 2 output)
+        execute_process(COMMAND "${NEURA}" ${verb} ${input} -o ${output} WORKING_DIRECTORY "${TEST_DIR}/${place}"
+            RESULT_VARIABLE status OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr ENCODING UTF-8)
+        if(NOT status STREQUAL "0")
+            message(FATAL_ERROR "${verb} ${input} in ${place} returned ${status}\n${stdout}${stderr}")
+        endif()
+    endforeach()
+    # A label is the path without its drive and its leading slash.
+    string(REGEX REPLACE "^([A-Za-z]:)?/" "" without_drive "${TEST_DIR}/${place}")
+    string(HEX "${without_drive}" place_hex)
+    string(HEX "<c-import>/stdlib.h.Stdlib.nra" label_hex)
+    foreach(image IN ITEMS qsort.nvr qsort-nir.nvr)
+        file(READ "${TEST_DIR}/${place}/${image}" image_hex HEX)
+        string(FIND "${image_hex}" "${place_hex}" held)
+        if(NOT held EQUAL -1)
+            message(FATAL_ERROR "${image} built in ${TEST_DIR}/${place} holds that directory")
+        endif()
+        string(FIND "${image_hex}" "${label_hex}" labeled)
+        if(labeled EQUAL -1)
+            message(FATAL_ERROR "${image} built in ${place} does not label its C import module <c-import>/stdlib.h.Stdlib.nra")
+        endif()
+    endforeach()
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${TEST_DIR}/${place}/qsort.nvr"
+                    "${TEST_DIR}/${place}/qsort-nir.nvr" RESULT_VARIABLE different)
+    if(NOT different STREQUAL "0")
+        message(FATAL_ERROR "the .nir route gave another image than the source route in ${place}")
+    endif()
+endforeach()
+foreach(image IN ITEMS qsort.nvr qsort-nir.nvr)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${TEST_DIR}/here/first/${image}"
+                    "${TEST_DIR}/there/second/deeper/${image}" RESULT_VARIABLE different)
+    if(NOT different STREQUAL "0")
+        message(FATAL_ERROR "the same program built in two directories gave different ${image}")
+    endif()
+endforeach()
+
 expect_ok(dis disassemble c-import.nvr -o c-import.nvra)
 expect_ok(asm assemble c-import.nvra -o reassembled.nvr)
 execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "${TEST_DIR}/c-import.nvr"
