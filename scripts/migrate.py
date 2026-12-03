@@ -12,10 +12,15 @@ kind of file that holds Neura source, so that one commit is one category:
    that imports another lets the fix reach it too, so the pass repeats until
    nothing changes;
 3. Neura source embedded in tests: CMake bracket arguments (`[=[ ... ]=]`),
-   Python triple-quoted strings without escapes, and C++ raw strings. A
-   block that checks as a program on its own is fixed as one, with typed
-   fixes; a block whose only errors are the category's is fixed with
-   `--syntax-only`; any other block that holds a site is listed;
+   Python triple-quoted strings without escapes, and C++ raw strings. Such
+   a literal is edited only when it is Neura by this rule: it lexes and
+   parses with no diagnostic but the category's own codes before the fix,
+   and with none at all after it. One that checks as a program on its own
+   is fixed as one, with typed fixes, the others with `--syntax-only`. A
+   literal that fails the rule is never edited; when it holds the retired
+   spelling (the category's `spelling` pattern), it is listed, and so is
+   every other line of these files that holds it. Every literal edit is
+   printed with its file, line, and both texts;
 4. the ```neura blocks of the Markdown documentation: `check`, `run` and
    `test` blocks as programs, the others with `--syntax-only`. Running text
    is never edited; the lines that mention the retired form (the category's
@@ -29,8 +34,18 @@ category's `skip` patterns. The script ends with what needs a hand: sites
 without a fix, blocks it could not rewrite, files refused, prose to edit.
 
 Usage: migrate.py CATEGORY --neura BIN [--dry-run] [--jobs N] [--paths PREFIX...]
+       migrate.py CATEGORY --neura BIN --verify PARENT COMMIT [--hand FILE...]
 
 The exit status is 0 when nothing needs a hand and 1 otherwise.
+
+--verify checks that COMMIT is this script's output: it extracts PARENT into
+a scratch tree (with a throwaway repository of its own, so the library's
+`.git` condition holds there), stages BIN, which must be built from COMMIT,
+into the scratch tree's build/, runs the category there, and compares every
+file with COMMIT's. It prints the files that differ and passes when they
+are exactly the files given with --hand, those COMMIT changed by hand. The
+dry-run report cannot serve for this: its positions after the first round
+are in the text of the earlier rounds.
 """
 
 from __future__ import annotations
@@ -59,6 +74,9 @@ class Category:
     skip: tuple[str, ...] = ()
     # Running text that mentions the retired form, listed for the docs.
     prose: str | None = None
+    # The retired spelling, for listing literals and lines of test files
+    # that hold it but are not edited.
+    spelling: str | None = None
 
 
 HISTORY = ("CHANGELOG.md", "docs/design/*030.md", "docs/design/*031.md")
@@ -90,6 +108,10 @@ class Report:
     hands: list[str] = dataclasses.field(default_factory=list)
     refused: set[str] = dataclasses.field(default_factory=set)
     prose: list[str] = dataclasses.field(default_factory=list)
+    # Each edit of a literal outside .nra, .fixed and Markdown files.
+    literal_edits: list[str] = dataclasses.field(default_factory=list)
+    # Literals and lines that hold the retired spelling and are left alone.
+    left_alone: list[str] = dataclasses.field(default_factory=list)
 
     def read(self, where: str, output: str, count_edits: bool = True) -> None:
         """Takes in one `check --fix --dry-run` report."""
@@ -98,10 +120,22 @@ class Report:
             if kind == "edit" and count_edits:
                 code = rest.split(" ", 1)[0]
                 self.edits[code] = self.edits.get(code, 0) + 1
-            elif kind == "nofix":
+            elif kind in ("nofix", "conflict"):
                 self.hands.append(f"{where}: {rest}")
             elif kind == "refused":
                 self.refused.add(f"{where}: {rest}")
+
+
+def load_script(path: Path):
+    """Imports a script whose file name has a hyphen, once."""
+    name = path.stem.replace("-", "_")
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        # Data classes look their module up while it loads.
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
 
 
 def neura_command(neura: Path, arguments: list[str], cwd: Path, stdin: str | None = None):
@@ -163,39 +197,103 @@ def has_edits(report: str) -> bool:
     return any(line.startswith("edit ") for line in report.splitlines())
 
 
-def embedded_blocks(path: str, text: str):
-    """The candidate blocks of a test file as (start, end, content, raw)."""
+def records(report: str, *kinds: str) -> list[str]:
+    return [line for line in report.splitlines() if line.partition(" ")[0] in kinds]
+
+
+def syntax_report(neura: Path, text: str, codes: str | None) -> str:
+    """The --syntax-only dry-run report of a literal; every code when `codes` is None."""
+    only = [f"--fix-only={codes}"] if codes else []
+    return neura_command(neura, ["check", "--fix", "--syntax-only", *only, "--dry-run", "--stdin-filepath",
+                                 "literal.nra"], ROOT, text).stdout
+
+
+def literal_verdict(before: str, found: str, after: str | None) -> str | None:
+    """Why a literal may not be edited, from the reports of the rule, or None.
+
+    `before` is the literal's --syntax-only report with --fix-only=<codes>,
+    in which a diagnostic of another code is an `error` record; `found` the
+    report of the fix (as a program when it checks as one, so it can hold
+    typed sites); `after` the --syntax-only report of the fixed text with
+    every code, which must hold no record at all.
+    """
+    if records(before, "error"):
+        return "it does not lex and parse as Neura apart from the category's sites"
+    if not records(before, "edit", "nofix", "conflict") and not records(found, "edit", "nofix", "conflict"):
+        return "it holds no site of the category"
+    if after is not None and records(after, "edit", "nofix", "conflict", "error"):
+        return "its fixed text does not lex and parse cleanly"
+    return None
+
+
+def literal_changes(path: str, first_line: int, old: str, new: str) -> list[str]:
+    """The changed lines of a literal, each with its file, line, and both texts."""
+    import difflib
+    changes = []
+    old_lines = old.split("\n")
+    new_lines = new.split("\n")
+    matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
+    for tag, a1, a2, b1, b2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        changes.append(f"{path}:{first_line + a1}: - " + "\n    - ".join(old_lines[a1:a2]) + "\n    + "
+                       + "\n    + ".join(new_lines[b1:b2]))
+    return changes
+
+
+def embedded_blocks(path: str, text: str, spelling: re.Pattern | None = None):
+    """The candidate literals of a test file as (start, end, content, raw).
+
+    A literal is a candidate when it looks like Neura or holds the retired
+    spelling; whether it is Neura is decided by literal_verdict.
+    """
     for pattern in EMBEDDED.get(Path(path).suffix, []):
         for match in pattern.finditer(text):
             content = match.group(2)
-            if not NEURA_HINT.search(content):
+            if not NEURA_HINT.search(content) and not (spelling and spelling.search(content)):
                 continue
             raw = path.endswith((".cmake", ".cpp", ".hpp")) or match.group(1) == "r" or "\\" not in content
             yield match.start(2), match.end(2), content, raw
 
 
-def fix_embedded(neura: Path, path: str, codes: str, dry_run: bool, report: Report) -> None:
+def fix_embedded(neura: Path, path: str, category: Category, dry_run: bool, report: Report) -> None:
+    codes = ",".join(category.codes)
+    spelling = re.compile(category.spelling) if category.spelling else None
     source = ROOT / path
     text = source.read_text(encoding="utf-8")
     pieces = []
     last = 0
-    for start, end, content, raw in embedded_blocks(path, text):
+    # The lines of the literals edited, which the spelling scan skips.
+    edited_lines: set[int] = set()
+    for start, end, content, raw in embedded_blocks(path, text, spelling):
         line = text.count("\n", 0, start) + 1
-        where = f"{path}:{line} (embedded)"
-        fixed, found = fix_text(neura, content, "embedded.nra", codes, whole=True)
-        # A block whose errors are not the category's is not Neura source
-        # the fix can be trusted with, unless it holds no site at all.
-        foreign = any(entry.startswith("error ") for entry in found.splitlines())
-        if not has_edits(found) and not any(entry.startswith("nofix ") for entry in found.splitlines()):
-            continue
-        if foreign or not raw:
-            report.hands.append(f"{where}: holds sites of the category but "
-                                f"{'has other errors' if foreign else 'is written with escapes'}; edit it by hand")
+        where = f"{path}:{line} (literal)"
+        spelled = bool(spelling and spelling.search(content))
+        before = syntax_report(neura, content, codes)
+        fixed, found = None, ""
+        refusal = literal_verdict(before, "", None) if records(before, "error") else None
+        if refusal is None:
+            fixed, found = fix_text(neura, content, "literal.nra", codes, whole=True)
+            refusal = literal_verdict(before, found, None)
+        if refusal is None and not raw:
+            refusal = "it is written with escapes"
+        if refusal is None:
+            refusal = literal_verdict(before, found, syntax_report(neura, fixed or "", None))
+        if refusal is not None:
+            sited = records(before, "edit", "nofix", "conflict") or records(found, "edit", "nofix", "conflict")
+            if spelled or sited:
+                report.left_alone.append(f"{where}: left alone: {refusal}")
             continue
         report.read(where, found)
         if fixed is not None and fixed != content:
+            report.literal_edits.extend(literal_changes(path, line, content, fixed))
+            edited_lines.update(range(line, line + content.count("\n") + 1))
             pieces.append(text[last:start] + fixed)
             last = end
+    if spelling:
+        for number, entry in enumerate(text.split("\n"), start=1):
+            if number not in edited_lines and spelling.search(entry):
+                report.left_alone.append(f"{path}:{number}: holds the retired spelling: {entry.strip()[:120]}")
     if pieces:
         report.changed.add(path)
         if not dry_run:
@@ -203,9 +301,7 @@ def fix_embedded(neura: Path, path: str, codes: str, dry_run: bool, report: Repo
 
 
 def fix_markdown(neura: Path, path: str, codes: str, dry_run: bool, report: Report, prose: str | None) -> None:
-    spec = importlib.util.spec_from_file_location("check_doc_examples", ROOT / "scripts" / "check-doc-examples.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = load_script(ROOT / "scripts" / "check-doc-examples.py")
     source = ROOT / path
     text = source.read_text(encoding="utf-8")
     lines = text.split("\n")
@@ -243,14 +339,89 @@ def fix_markdown(neura: Path, path: str, codes: str, dry_run: bool, report: Repo
             source.write_text("\n".join(lines), encoding="utf-8")
 
 
+def tree_blobs(lines: str) -> dict[str, str]:
+    """Path to blob hash, from `git ls-tree -r` or `git ls-files -s` output; gitlinks left out."""
+    blobs = {}
+    for line in lines.splitlines():
+        meta, _, path = line.partition("\t")
+        fields = meta.split()
+        if fields and fields[0] != "160000":
+            # ls-tree: mode, type, hash; ls-files -s: mode, hash, stage.
+            blobs[path] = fields[2] if fields[1] == "blob" else fields[1]
+    return blobs
+
+
+def differing(produced: dict[str, str], wanted: dict[str, str]) -> list[str]:
+    return sorted(path for path in produced.keys() | wanted.keys() if produced.get(path) != wanted.get(path))
+
+
+def verify(options, scratch: Path) -> int:
+    """--verify: run the category on PARENT and compare the result with COMMIT."""
+    parent, commit = options.verify
+    git = ["git", "-c", "user.name=migrate", "-c", "user.email=migrate@localhost", "-c", "commit.gpgsign=false"]
+    tree = scratch / "tree"
+    tree.mkdir(parents=True)
+    archive = subprocess.run(["git", "archive", "--format=tar", parent], cwd=ROOT, capture_output=True, check=True)
+    subprocess.run(["tar", "-x", "-C", str(tree)], input=archive.stdout, check=True)
+    subprocess.run([*git, "init", "-q"], cwd=tree, check=True)
+    # The staged binary is not part of the tree.
+    (tree / ".git" / "info").mkdir(parents=True, exist_ok=True)
+    (tree / ".git" / "info" / "exclude").write_text("/build/\n", encoding="utf-8")
+    subprocess.run([*git, "add", "-A"], cwd=tree, check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "parent"], cwd=tree, check=True)
+    images = load_script(Path(__file__).resolve().parent / "check-migration-images.py")
+    staged = images.stage(options.neura.resolve(), tree)
+    run = subprocess.run([sys.executable, str(Path(__file__).resolve()), options.category, "--neura", str(staged),
+                          "--root", str(tree), "--jobs", str(options.jobs), *(["--paths", *options.paths]
+                                                                          if options.paths else [])],
+                         capture_output=True, text=True)
+    print(run.stdout, end="")
+    subprocess.run([*git, "add", "-A"], cwd=tree, check=True)
+    produced = tree_blobs(subprocess.check_output(["git", "ls-files", "-s"], cwd=tree, text=True))
+    wanted = tree_blobs(subprocess.check_output(["git", "ls-tree", "-r", commit], cwd=ROOT, text=True))
+    files = differing(produced, wanted)
+    for path in files:
+        print(f"differs: {path}")
+    hand = sorted(set(options.hand))
+    if files == hand:
+        print(f"verified: {commit} is the output of {options.category} on {parent}"
+              + (f", apart from {len(hand)} files changed by hand" if hand else ""))
+        return 0
+    for path in sorted(set(files) - set(hand)):
+        print(f"not explained: {path} differs and is not given with --hand")
+    for path in sorted(set(hand) - set(files)):
+        print(f"not explained: {path} is given with --hand but does not differ")
+    return 1
+
+
 def main() -> int:
+    global ROOT
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("category", choices=sorted(CATEGORIES))
     parser.add_argument("--neura", required=True, type=Path)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--paths", nargs="*", default=[])
+    parser.add_argument("--verify", nargs=2, metavar=("PARENT", "COMMIT"))
+    parser.add_argument("--hand", nargs="*", default=[])
+    parser.add_argument("--scratch", type=Path, help="where --verify makes its scratch tree")
+    # The tree to rewrite instead of this script's own (used by --verify).
+    parser.add_argument("--root", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
+    if options.root:
+        ROOT = options.root.resolve()
+    if options.verify:
+        if options.dry_run:
+            parser.error("--verify writes only to its scratch tree; --dry-run does not apply")
+        if options.scratch:
+            options.scratch.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix="neura-migrate-verify-", dir=options.scratch))
+        try:
+            return verify(options, scratch)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+    if options.hand:
+        parser.error("--hand applies only with --verify")
     category = CATEGORIES[options.category]
     codes = ",".join(category.codes)
     neura = options.neura.resolve()
@@ -283,7 +454,7 @@ def main() -> int:
 
     for path in files:
         if path.startswith("tests/") and Path(path).suffix in EMBEDDED:
-            fix_embedded(neura, path, codes, options.dry_run, report)
+            fix_embedded(neura, path, category, options.dry_run, report)
     for path in files:
         if path.endswith(".md") and not path.startswith("wiki/"):
             fix_markdown(neura, path, codes, options.dry_run, report, category.prose)
@@ -301,15 +472,23 @@ def main() -> int:
 
     for code, count in sorted(report.edits.items()):
         print(f"{code}: {count} edits")
+    for path in sorted(report.changed):
+        print(f"{'would change' if options.dry_run else 'changed'}: {path}")
     print(f"{len(report.changed)} files {'would change' if options.dry_run else 'changed'}")
     for line in sorted(report.refused):
         print(f"refused: {line}")
     for line in report.hands:
         print(f"needs a hand: {line}")
+    for line in report.literal_edits:
+        print(f"literal edit: {line}")
+    for line in report.left_alone:
+        print(f"literal: {line}")
     for line in report.prose:
         print(f"prose: {line}")
     needs = bool(report.hands or report.refused)
     print(f"{len(report.hands)} sites or blocks need a hand; {len(report.refused)} refusals; "
+          f"{len(report.literal_edits)} literal edits to read; {len(report.left_alone)} literals or lines "
+          f"left alone that hold the retired form; "
           f"{len(report.prose)} prose lines to edit in the documentation phase.")
     return 1 if needs else 0
 

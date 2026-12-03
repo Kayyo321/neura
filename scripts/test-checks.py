@@ -793,6 +793,34 @@ def migrate_reading() -> None:
     same("migrate: skipped paths", str([module.skipped(module.CATEGORIES["missing-semicolon"], path)
                                          for path in ("tests/ui/parser/a.nra", "tests/b.nra", "CHANGELOG.md")]),
          "[True, False, True]")
+    report = module.Report()
+    report.read("b.nra", "conflict E0201 b.nra:4:2 needs a hand: its fixes differ, one is \"x\"\n")
+    same("migrate: a conflict needs a hand", str(report.hands),
+         "['b.nra: E0201 b.nra:4:2 needs a hand: its fixes differ, one is \"x\"']")
+
+    # The literal rule: no diagnostic but the category's before the fix,
+    # none at all after it.
+    site = 'edit E0201 literal.nra:1:10 9+0 ";"\nsummary: ...\n'
+    other = "error E0202 literal.nra:1:1 expected 'let'\nsummary: ...\n"
+    clean = "summary: 0 edits ...\n"
+    verdicts = [module.literal_verdict(site, site, clean), module.literal_verdict(other, "", None),
+                module.literal_verdict(clean, clean, clean), module.literal_verdict(clean, site, clean),
+                module.literal_verdict(site, site, other)]
+    same("migrate: the literal rule", str([v and v.split(" ")[0:3] for v in verdicts]),
+         "[None, ['it', 'does', 'not'], ['it', 'holds', 'no'], None, ['its', 'fixed', 'text']]")
+    same("migrate: a literal edit, with its file, line and both texts",
+         str(module.literal_changes("tests/a.cmake", 10, "let a = 1\nlet b = 2;\n", "let a = 1;\nlet b = 2;\n")),
+         "['tests/a.cmake:10: - let a = 1\\n    + let a = 1;']")
+    spelling = __import__("re").compile(r"#[A-Z]")
+    cmake = "#[[ a #Deprecated note ]]\nset(X [[plain]])\n"
+    same("migrate: a literal that holds only the spelling is a candidate",
+         str([b[2] for b in module.embedded_blocks("tests/a.cmake", cmake, spelling)]), "[' a #Deprecated note ']")
+
+    # --verify compares blobs of the produced tree and of the commit.
+    produced = module.tree_blobs("100644 aaa 0\ta.nra\n100644 bbb 0\tb.nra\n160000 ccc 0\tthird_party/x\n")
+    wanted = module.tree_blobs("100644 blob aaa\ta.nra\n100644 blob ddd\tb.nra\n100644 blob eee\tc.nra\n"
+                               "160000 commit fff\tthird_party/x\n")
+    same("migrate: files that differ from the commit", str(module.differing(produced, wanted)), "['b.nra', 'c.nra']")
 
 
 def main() -> int:
