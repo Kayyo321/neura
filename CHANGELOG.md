@@ -126,6 +126,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Fixed
 
+- `ui.KeyEvent.hash_code` hashes the event's physical `code`. A local variable named `code` hid the field, so two key events that differ only in `code` had the same hash (they were still unequal).
 - `neura emit-ir -o` no longer writes a `.nir` file that its reader refuses: NeuraIR that nests more than 1,024 levels, nodes and types counted together as the reader counts them, is refused with E0811 and no file is written. Before, such a valid program, for example a constant of 1,100 nested `!`, was written and then refused by `neura build` and imports. [Limits](docs/lang/CoreLanguage.md#limits)
 - The language server answers a message that is not JSON, or that nests more than 128 levels, with the JSON-RPC parse error (-32700) and a null id, and reads on; before, it ended with status 1.
 - `neura check`, `build`, `fmt`, `test` and the language server no longer crash with a host stack overflow on deeply nested or long-chained input (about 500 nested lambdas or right-nested operators, 1,000 nested calls, parentheses, arrays or modules, a 1,000-term `1 + 1 + ...` chain, 2,000 chained aliases, a `match` with about 3,000 arms, or a chain or cycle of a few thousand enums); past a nesting limit they report E0809 or E0810.

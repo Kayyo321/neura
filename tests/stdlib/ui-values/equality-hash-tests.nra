@@ -99,6 +99,7 @@ let EqualityHashTests = module (
         session.host.key(1, session.top, press, "a", "KeyA", ctrl);
         session.host.key(1, session.top, press, "b", "KeyA", ctrl);
         session.host.key(1, session.top, press, "a", "KeyA", ctrl, true);
+        session.host.key(1, session.top, press, "a", "KeyB", ctrl);
         // A root coalesces scrolls and pointer moves per listener, so each is on a listener of its own.
         session.host.scroll(4, session.top, scroll, 0.0, -0.0);
         session.host.scroll(5, session.top, scroll, -0.0, 0.0);
@@ -126,10 +127,13 @@ let EqualityHashTests = module (
         test.assert_equal_int64(3, inputs.length as int64);
         agree(inputs[0], inputs[1]);
         test.assert(not inputs[0].equals(inputs[2]));
-        test.assert_equal_int64(4, keys_pressed.length as int64);
+        test.assert_equal_int64(5, keys_pressed.length as int64);
         agree(keys_pressed[0], keys_pressed[1]);
         test.assert(not keys_pressed[0].equals(keys_pressed[2]));
         test.assert(not keys_pressed[0].equals(keys_pressed[3]));
+        // The physical code is part of the hash: these two differ only in it.
+        test.assert(not keys_pressed[0].equals(keys_pressed[4]));
+        test.assert(keys_pressed[0].hash_code() != keys_pressed[4].hash_code());
         test.assert_equal_int64(3, scrolls.length as int64);
         agree(scrolls[0], scrolls[1]);
         test.assert(not scrolls[0].equals(scrolls[2]));
