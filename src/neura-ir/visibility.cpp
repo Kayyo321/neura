@@ -144,6 +144,14 @@ private:
                                      library_file(target) + " outside the standard library"});
     }
 
+    // For a rule about a library declaration that may be visible (a base
+    // class, a constructor's class, a fixed field): names it without
+    // calling it library-internal.
+    void report_library(const Span& span, SymbolId target, std::string_view what) {
+        issues_.push_back({span, std::string(what) + " '" + qualified(target) + "' of " + library_file(target) +
+                                     " outside the standard library"});
+    }
+
     // A non-static field or method of a class or interface.
     bool member(SymbolId id) const {
         const auto& item = symbol(id);
@@ -413,13 +421,14 @@ private:
         const auto cls = node.type.symbol;
         if (node.type.kind != TypeKind::Object || !valid(cls) || !library_declaration(program_, cls)) return;
         if (valid(node.symbol)) {
-            if (symbol(node.symbol).owner != cls) report(node.span, cls, "an allocation runs another constructor than");
+            if (symbol(node.symbol).owner != cls)
+                report_library(node.span, cls, "an allocation runs a constructor of another class than the library's");
             return;
         }
         const bool constructed = std::ranges::any_of(program_.symbols, [&](const IrSymbol& item) {
             return item.owner == cls && item.kind == SymbolKind::Function && item.name == "init";
         });
-        if (constructed) report(node.span, cls, "an allocation skips every constructor of");
+        if (constructed) report_library(node.span, cls, "an allocation skips every constructor of the library's");
     }
 
     // A program body is never the constructor of a library class, so it
@@ -429,7 +438,7 @@ private:
         const auto& field = symbol(destination.symbol);
         if (!library_declaration(program_, destination.symbol)) return;
         if (field.constant || find_attribute(field, AttributeId::BindingLast))
-            report(destination.span, destination.symbol, "a program writes the fixed field");
+            report_library(destination.span, destination.symbol, "a program writes the library's fixed field");
     }
 
     bool mentions(const IrType& type, SymbolId target) const {
@@ -465,7 +474,7 @@ private:
     void check_library_base(SymbolId cls, SymbolId base) {
         const auto& parent = symbol(base);
         if (has_tag(parent, TagId::Final) || has_tag(parent, TagId::Sealed)) {
-            report(symbol(cls).span, base, "a program class extends the final or sealed");
+            report_library(symbol(cls).span, base, "a program class extends the library's final or sealed");
             return;
         }
         std::vector<SymbolId> inits;
@@ -477,7 +486,8 @@ private:
             if (item.owner == cls) inits.push_back(id);
         }
         if (!base_constructed) return;
-        if (inits.empty()) report(symbol(cls).span, base, "a program class never runs a constructor of");
+        if (inits.empty())
+            report_library(symbol(cls).span, base, "a program class never runs a constructor of the library's");
         // As E0506 requires in source: the base constructor runs as the
         // first statement of each constructor, nested in nothing.
         for (const auto init : inits) {
@@ -490,7 +500,8 @@ private:
                 first = statement->op == IrOp::BaseInitialize && valid(statement->symbol) &&
                         symbol(statement->symbol).owner == base;
             }
-            if (!first) report(symbol(init).span, base, "a program constructor does not first run a constructor of");
+            if (!first) report_library(symbol(init).span, base,
+                                       "a program constructor does not first run a constructor of the library's");
         }
     }
 

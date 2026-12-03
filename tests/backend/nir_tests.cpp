@@ -1902,8 +1902,9 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
             backend::build(read_nir(bytes, file));
             problems.push_back(name + ": the forged .nir was built");
         } catch (const Diagnostic& error) {
+            // The build stops on the rule's own first issue.
             if (std::string(error.code()) != "E0899" ||
-                std::string(error.what()).find("library-internal") == std::string::npos)
+                std::string(error.what()).find(visibility.front().message) == std::string::npos)
                 problems.push_back(name + ": unexpected " + std::string(error.code()) + ": " + error.what());
         }
     };
