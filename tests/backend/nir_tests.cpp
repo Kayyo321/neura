@@ -2341,6 +2341,63 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
                 return issue.message.find("projection") != std::string::npos;
             }))
             problems.push_back("a projection under its own test was refused");
+        const auto projection_refused = [&](const IrProgram& edited) {
+            return std::ranges::any_of(verify_library_visibility(edited), [](const VerificationIssue& issue) {
+                return issue.message.find("projection") != std::string::npos;
+            });
+        };
+        // A `match` expression saves the tag in a constant local and tests
+        // that: the same guard.
+        {
+            auto saved = guarded;
+            IrSymbol tag_local{};
+            tag_local.kind = SymbolKind::Local;
+            tag_local.name = "tag";
+            tag_local.owner = fixture.main;
+            tag_local.span = span;
+            tag_local.constant = true;
+            tag_local.type = IrType{TypeKind::Integer, "uint32", no_symbol, {}};
+            saved.symbols.push_back(tag_local);
+            const auto tag_id = static_cast<SymbolId>(saved.symbols.size() - 1);
+            for (auto& body : saved.bodies) {
+                if (body.owner != fixture.main) continue;
+                auto& test = body.instructions[1].operands.front();
+                IrNode keep = literal(IrOp::Initialize, IrType{TypeKind::Void, "void", no_symbol, {}}, "", span);
+                keep.symbol = tag_id;
+                keep.operands.push_back(test.operands.front());
+                IrNode read = literal(IrOp::Load, tag_local.type, "", span);
+                read.symbol = tag_id;
+                test.operands.front() = std::move(read);
+                body.instructions.insert(body.instructions.begin() + 1, std::move(keep));
+            }
+            if (const auto structural = verify_ir(saved); !structural.empty())
+                problems.push_back("a saved tag test: not valid NeuraIR: " + structural.front().message);
+            else if (projection_refused(saved))
+                problems.push_back("a projection under a test of its saved tag was refused");
+        }
+        // A deferred `last` local is constant but receives its value by
+        // stores, which the verifier does not count: a store inside the
+        // tested region replaces the variant the test saw, so a test of it
+        // guards nothing.
+        {
+            auto restored = guarded;
+            set_attribute(restored.symbols[box_id], AttributeId::BindingLast, attribute_bool(true));
+            for (auto& body : restored.bodies) {
+                if (body.owner != fixture.main) continue;
+                auto& declare = body.instructions[0];
+                IrNode store = literal(IrOp::Store, IrType{TypeKind::Void, "void", no_symbol, {}}, "", span);
+                store.operands.push_back(load);
+                store.operands.push_back(std::move(declare.operands.front()));
+                declare.operands.clear();
+                body.instructions.insert(body.instructions.begin() + 1, store);
+                // The tested region first stores the payload-less variant again.
+                body.instructions[2].body.insert(body.instructions[2].body.begin(), store);
+            }
+            if (const auto structural = verify_ir(restored); !structural.empty())
+                problems.push_back("a deferred local stored again: not valid NeuraIR: " + structural.front().message);
+            else if (!projection_refused(restored))
+                problems.push_back("a projection under a test of a deferred local that is stored again was not refused");
+        }
     }
     {
         auto program = honest;

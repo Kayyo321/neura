@@ -9,6 +9,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 namespace neura {
 
@@ -317,26 +318,54 @@ private:
         if (!guarded) report(node.span, found, "a projection that no test of its variant guards yields a value of the");
     }
 
+    // A local that holds one value for as long as it is in scope: constant,
+    // and not a deferred `last` binding, which receives its value by stores
+    // that the verifier does not count. The verifier admits one Initialize
+    // of such a local and no store to it, and refuses a load of it outside
+    // the scope that Initialize opens.
     bool constant_local(SymbolId id) const {
-        return valid(id) && symbol(id).kind == SymbolKind::Local && symbol(id).constant;
+        return valid(id) && symbol(id).kind == SymbolKind::Local && symbol(id).constant &&
+               !deferred_binding(symbol(id));
     }
 
-    // `EnumTag(Load L) == k` (in either order): (L, k).
+    // Constant locals that hold the tag of a constant local's value, as a
+    // `match` expression saves it: `Initialize T (EnumTag(Load L))`, T -> L.
+    std::unordered_map<SymbolId, SymbolId> saved_tags_;
+
+    void note_saved_tag(const IrNode& node) {
+        if (node.op != IrOp::Initialize || node.operands.size() != 1 || !constant_local(node.symbol)) return;
+        const auto& tag = node.operands.front();
+        if (tag.op == IrOp::EnumTag && tag.operands.size() == 1 && tag.operands.front().op == IrOp::Load &&
+            constant_local(tag.operands.front().symbol))
+            saved_tags_[node.symbol] = tag.operands.front().symbol;
+    }
+
+    // The constant local whose tag `value` is: EnumTag(Load L), or the Load
+    // of a local that saved it.
+    std::optional<SymbolId> tag_of(const IrNode& value) const {
+        if (value.op == IrOp::EnumTag && value.operands.size() == 1 && value.operands.front().op == IrOp::Load &&
+            constant_local(value.operands.front().symbol))
+            return value.operands.front().symbol;
+        if (value.op == IrOp::Load && value.operands.empty())
+            if (const auto found = saved_tags_.find(value.symbol); found != saved_tags_.end()) return found->second;
+        return std::nullopt;
+    }
+
+    // `EnumTag(Load L) == k`, or a saved tag of L compared with k (in either
+    // order): (L, k).
     std::optional<std::pair<SymbolId, std::size_t>> tag_test(const IrNode& test) const {
         if (test.op != IrOp::Binary || test.text != "==" || test.operands.size() != 2) return std::nullopt;
         for (int side = 0; side < 2; ++side) {
-            const auto& tag = test.operands[side];
+            const auto subject = tag_of(test.operands[side]);
             const auto& number = test.operands[1 - side];
-            if (tag.op != IrOp::EnumTag || tag.operands.size() != 1 || tag.operands.front().op != IrOp::Load ||
-                !constant_local(tag.operands.front().symbol) || number.op != IrOp::Integer)
-                continue;
+            if (!subject || number.op != IrOp::Integer) continue;
             std::size_t ordinal = 0;
             try {
                 ordinal = static_cast<std::size_t>(std::stoull(number.text));
             } catch (...) {
                 return std::nullopt;
             }
-            return std::pair{tag.operands.front().symbol, ordinal};
+            return std::pair{*subject, ordinal};
         }
         return std::nullopt;
     }
@@ -447,6 +476,7 @@ private:
     }
 
     void visit(const IrNode& node) {
+        note_saved_tag(node);
         check_target(node);
         check_value_type(node);
         const bool scope = node.op == IrOp::TaskScope && valid(node.symbol);
