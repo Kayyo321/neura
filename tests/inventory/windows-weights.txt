@@ -181,6 +181,7 @@ c-import-windows-coff 29  # measured: Tier 1 Windows shards, run 46216583896 (a6
 nir-link 29  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 nir-library-identity 5  # estimate: not yet measured on Windows (about 0.5 s on Linux, 14 neura runs)
 nir-core-roundtrip 20  # estimate: not yet measured on Windows (24 neura runs)
+nir-visibility-routes 30  # estimate: not yet measured on Windows (one backend-test forge run and 54 neura runs, about 20 s on Linux)
 stdlib-bit-set 29  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-hash-set 29  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-net-quic 29  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)

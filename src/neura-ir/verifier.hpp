@@ -34,7 +34,8 @@ std::vector<VerificationIssue> verify_started_requests(const IrProgram& program)
 void require_valid_ir(const IrProgram& program, std::string_view stage);
 
 // require_valid_ir for lowered NeuraIR (lowering's output or a .nir file,
-// before specialization), with the started-request rules as well. The caller
+// before specialization), with the started-request rules and the visibility
+// rule of library-internal declarations (visibility.hpp) as well. The caller
 // states the boundary by calling this function; no label decides it.
 void require_valid_lowered_ir(const IrProgram& program, std::string_view stage);
 

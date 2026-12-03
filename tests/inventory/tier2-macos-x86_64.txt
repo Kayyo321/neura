@@ -177,6 +177,7 @@ nil-conditions
 nir-link
 nir-library-identity
 nir-core-roundtrip
+nir-visibility-routes
 nvm-wait-source
 parameters-equivalence
 parser-css-stylesheets

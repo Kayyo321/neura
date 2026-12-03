@@ -10,6 +10,7 @@
 #include "host_binding.hpp"
 #include "reference_storage.hpp"
 #include "value_layout.hpp"
+#include "visibility.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -98,6 +99,7 @@ public:
         if (module_ == no_symbol) throw Diagnostic(sites.front()->span, "reflection needs Std.Reflect.Internal.Intrinsics")
             .with_code("E0899");
         span_ = symbol(module_).span;
+        visibility_.emplace(program_);
         setup();
         for (auto* site : sites) {
             const bool holds = site->text == "pack" || site->text == "unpack";
@@ -153,6 +155,7 @@ private:
     };
 
     IrProgram& program_;
+    std::optional<LibraryVisibility> visibility_;
     std::set<SymbolId> intrinsics_;
     SymbolId module_ = no_symbol;
     SymbolId root_ = no_symbol;
@@ -278,8 +281,15 @@ private:
                 .help("copy the elements into a list and reflect the list");
     }
 
+    // A library-internal type (visibility.hpp) is never in the universe: a
+    // program could not name it, so reflection must not construct it, list
+    // its members or call them. A generic instance with such a type argument
+    // (ArrayList<Seal>) is left out the same way, since its members could
+    // hand out or take the argument's values.
+    bool hidden(const IrType& type) const { return visibility_ && visibility_->internal(type); }
+
     bool reflectable(const IrType& type) const {
-        if (!concrete(type) || scope_bound(type)) return false;
+        if (!concrete(type) || scope_bound(type) || hidden(type)) return false;
         switch (type.kind) {
         case TypeKind::Bool: case TypeKind::Integer: case TypeKind::Float: case TypeKind::String:
         case TypeKind::Array: case TypeKind::List: case TypeKind::Tuple:
@@ -609,7 +619,10 @@ private:
             if (type.kind == TypeKind::Object && valid(type.symbol)) {
                 const auto id = type.symbol;
                 if (symbol(id).name.starts_with("$signature")) continue;
-                if (valid(symbol(id).base) && symbol(id).base != root_) ordinal(symbol(symbol(id).base).type);
+                // Up to the first base in the universe, past library-internal
+                // ones, which the descriptor skips.
+                for (auto above = symbol(id).base; valid(above) && above != root_; above = symbol(above).base)
+                    if (ordinal(symbol(above).type) >= 0) break;
                 for (const auto& face : symbol(id).interfaces) ordinal(face);
                 if (policy_of(type) == Policy::Strip) continue;
                 for (const auto& field : fields(id)) ordinal(field.type);
@@ -852,7 +865,10 @@ private:
         std::string origin;
         if (type.kind == TypeKind::Object && valid(type.symbol)) {
             const auto& item = symbol(type.symbol);
-            if (valid(item.base) && item.base != root_) base = ord_or_any(symbol(item.base).type);
+            // The nearest base in the universe: a library-internal base is
+            // skipped, as if the class derived from the next one up.
+            for (auto above = item.base; valid(above) && above != root_ && base <= 0; above = symbol(above).base)
+                base = std::max(0, ord_or_any(symbol(above).type));
             const auto open = item.name.find('<');
             if (open != std::string::npos) origin = item.name.substr(0, open);
         }
@@ -898,7 +914,8 @@ private:
         }
         if (type.kind == TypeKind::Object && valid(type.symbol)) {
             const auto id = type.symbol;
-            for (const auto& face : symbol(id).interfaces) result += "I\t" + std::to_string(ord_or_any(face)) + "\n";
+            for (const auto& face : symbol(id).interfaces)
+                if (const auto at = ord_or_any(face); at >= 0) result += "I\t" + std::to_string(at) + "\n";
             if (pol != Policy::Strip && !symbol(id).name.starts_with("$signature")) {
                 for (const auto& field : fields(id)) {
                     std::string flags;
