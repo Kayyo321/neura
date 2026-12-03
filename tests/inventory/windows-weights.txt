@@ -126,7 +126,7 @@ stdlib-array-list 52  # measured: Tier 1 Windows shards, run 46216583896 (a664b7
 tools-install 52  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lifetime-programs-events-order 51  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lifetime-programs-defer-statements 50  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
-nesting-limits 50  # estimate: Linux x86-64 Release took 25.4 s in the lang lane on 2026-12-02; not yet measured on Windows
+nesting-limits 70  # estimate: Linux x86-64 Release took 34.0 s with the guaranteed depths on 2026-12-02; not yet measured on Windows
 stdlib-tree-map 50  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lifetime-programs-using-nil 49  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-net-ws 49  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)

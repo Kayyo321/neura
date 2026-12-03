@@ -3,6 +3,9 @@
 
 Generates each program here, so no large input is checked in, and checks:
 
+  * for each shape with a documented guarantee (CoreLanguage.md,
+    "Guaranteed nesting"), that `neura check` accepts it at that depth and
+    that the exact boundary is not below it;
   * for each limit and shape with an exact boundary, that `neura check`
     accepts the largest program and rejects the next one with the limit's
     code, at the expected line and column, with a message naming the limit;
@@ -240,6 +243,25 @@ BOUNDARIES = {
     "enum-cycle": (3071, (3074, 35)),
 }
 
+# The depth each shape is guaranteed to reach, from the table in docs/lang/CoreLanguage.md ("Guaranteed
+# nesting"): each shape's boundary rounded down. The test accepts a program at each of these depths and requires
+# the boundary above to be no smaller, so a change that lowers a boundary below its documented guarantee fails here
+# even if BOUNDARIES is updated with it. A guarantee changes only with that table.
+GUARANTEED = {
+    "parens": 4000, "flat-chain": 4000, "calls": 4000, "not": 4000, "tuple-type": 4000, "pattern": 4000,
+    "modules": 4000, "interpolation": 4000, "test-module": 4000, "while-loops": 4000, "cast-chain": 4000,
+    "deferred-blocks": 4000,
+    "blocks": 3000, "for-loops": 3000, "for-each-loops": 3000, "optional-chain": 3000, "coalesce-chain": 3000,
+    "alias-chain": 3000, "enum-chain": 3000, "enum-cycle": 3000,
+    "members": 2000, "matches": 2000,
+    "lambdas": 1000,
+    "wide-match": 6000, "comparison-chain": 6000,
+}
+# Shapes with a boundary but no guarantee of their own: each combines constructs whose levels add up.
+COMPOSED = {"deep-types"}
+# Every construct nests at least this deep (the table's floor).
+FLOOR = 1000
+
 LIMIT_TEXT = {"E0809": "4,096 levels", "E0810": "6,144 levels"}
 
 
@@ -326,7 +348,7 @@ def main():
     neura = str(Path(arguments[0]).resolve())
     tools = "--tools" in arguments
     only = arguments[arguments.index("--only") + 1:] if "--only" in arguments else None
-    problems = []
+    problems = [f"{name}: a guarantee for a shape without a boundary" for name in GUARANTEED if name not in BOUNDARIES]
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
         for name, (generate, code, _, far) in SHAPES.items():
@@ -335,6 +357,21 @@ def main():
             boundary = BOUNDARIES.get(name)
             if boundary:
                 largest, (line, column) = boundary[0], boundary[-1]
+                guaranteed = GUARANTEED.get(name)
+                if guaranteed is None and name not in COMPOSED:
+                    problems.append(f"{name}: has a boundary but no documented guarantee")
+                if guaranteed is not None:
+                    if guaranteed < FLOOR or guaranteed > largest:
+                        problems.append(f"{name}: the guarantee {guaranteed} is not between the floor {FLOOR} "
+                                        f"and the boundary {largest}")
+                    path = directory / f"{name}.nra"
+                    path.write_text(generate(guaranteed))
+                    status, _, stderr, seconds = run([neura, "check", "--color=never", path.name], directory)
+                    print(f"{name} at its guarantee {guaranteed}: status {status}, {seconds:.1f} s")
+                    if status != 0:
+                        problems.append(f"{name}: the guaranteed depth ({guaranteed}) is not accepted: "
+                                        f"{first_error(stderr)[:200]}")
+                    path.unlink()
                 # A shape that lowering nests more deeply than the parser does reaches lowering's limit first.
                 at_limit = boundary[1] if len(boundary) == 3 else code
                 path = directory / f"{name}.nra"
