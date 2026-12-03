@@ -422,7 +422,7 @@ jobs:
           Write-Output "::error::desktop-native-child, desktop-shell, desktop-app and desktop-package did not run: $env:REASON"
           exit 1
 
-  # B7 (RULINGS-21 Q2): Windows with TLS and HTTP/2 over the pinned server
+  # Windows with TLS and HTTP/2 over the pinned server
   # components, a separate job while the Winsock TLS branches are qualified,
   # so build-and-test-windows above stays green. Not in tier1.needs yet; it
   # is folded into build-and-test-windows (windows-msvc with the cached
@@ -445,7 +445,7 @@ jobs:
       - name: Select the Windows build environment
         uses: ./.github/actions/windows
       # The pinned archives and their signatures, fetched and verified in a
-      # step of their own: the build below never downloads (RULINGS-21 Q1).
+      # step of their own: the build below never downloads.
       - name: Restore the server component sources
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -537,7 +537,7 @@ jobs:
           if ($curl -and $http2 -eq 'ON') {
             "Server host test curl cases: all run (curl with HTTP/2: $curl)" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           } else {
-            $skipped = 'SKIPPED on this runner (no curl has HTTP/2): test_http2_curl of server-host and server-host-h2c, the "curl --http2 negotiates" check of test_tls and the curl check of test_http2_reload. The HTTPS curl checks that need no HTTP/2 run with: ' + $(if ($curl) { $curl } else { 'no curl (all curl checks skipped)' })
+            $skipped = 'SKIPPED on this runner (no curl has HTTP/2): test_http2_curl of server-host and server-host-h2c, the "curl --http2 negotiates" check of test_tls and the curl check of test_http2_reload, and the two curl cases of stdlib-net-http-h2-interop. The HTTPS curl checks that need no HTTP/2 run with: ' + $(if ($curl) { $curl } else { 'no curl (all curl checks skipped)' })
             "::warning::$skipped"
             $skipped | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           }
@@ -564,12 +564,14 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/check-msvc-warnings.ps1 build-windows-msvc-tls/build.log
       # The TLS and HTTP/2 entries, and the Windows crypto host test; the
-      # rest of the suite runs in build-and-test-windows above.
+      # rest of the suite runs in build-and-test-windows above. With nghttp2,
+      # stdlib-net-http-proto leaves hpack-tests to an entry of its own,
+      # stdlib-net-http-proto-hpack, which no other Windows job registers.
       - name: Test the TLS and HTTP/2 entries
         run: >
           ctest --test-dir build-windows-msvc-tls --parallel 6 --no-tests=error
           --output-on-failure --output-junit ctest-junit.xml
-          -R "^(tls-material|stdlib-net-tls|stdlib-net-tls-loopback|stdlib-net-dtls-loopback|server-http-tls|server-http-listeners|server-host|server-host-h2c|hpack-codec|stdlib-net-http-h2-loopback|stdlib-net-http-h2-interop|stdlib-net-http-native-fetch|stdlib-net-http-proto|stdlib-net-rpc|host-windows-secret-memory)$"
+          -R "^(tls-material|stdlib-net-tls|stdlib-net-tls-loopback|stdlib-net-dtls-loopback|server-http-tls|server-http-listeners|server-host|server-host-h2c|hpack-codec|stdlib-net-http-h2-loopback|stdlib-net-http-h2-interop|stdlib-net-http-native-fetch|stdlib-net-http-proto|stdlib-net-http-proto-hpack|stdlib-net-rpc|host-windows-secret-memory)$"
       # stdlib-net-dtls-loopback skips its interactive OpenSSL-tool cases on
       # Windows (OpenSSL's s_server and s_client read a piped standard input
       # before they look at the socket) and prints the result of a reduced
@@ -588,9 +590,11 @@ jobs:
           "DTLS interop with OpenSSL's tool skipped on Windows: $($skipped.Count) cases" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           foreach ($line in $probe) { $line; "Reduced interop probe: $line" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
           if (-not $probe) { "No probe line in $log" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
+      # The 16 selected entries and stdlib-install, the fixture the stdlib
+      # areas need: a selected entry that is not registered fails here.
       - name: Require every selected test to have run
         if: ${{ !cancelled() }}
-        run: python scripts/check-test-report.py build-windows-msvc-tls/ctest-junit.xml --minimum 15
+        run: python scripts/check-test-report.py build-windows-msvc-tls/ctest-junit.xml --minimum 17
       - name: Upload the build and test evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
