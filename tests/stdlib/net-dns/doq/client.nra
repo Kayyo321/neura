@@ -1,7 +1,8 @@
 // One DNS-over-QUIC exchange with Std.Net.Dns.DoqTransport (doq-loopback.py):
 // an A query for www.example.com with ID 4660 to 127.0.0.1 at the port of the
 // first argument, verifying the server name of the second, with the CA file of
-// the optional third (otherwise the system trust, which SSL_CERT_FILE sets).
+// the optional third (otherwise the system trust, which SSL_CERT_FILE sets on
+// POSIX systems).
 // Prints the decoded reply, or the error with its kind.
 let console = import:Std.Io.Console;
 let doq = import:Std.Net.Dns.DoqTransport;

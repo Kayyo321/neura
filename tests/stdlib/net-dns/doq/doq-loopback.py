@@ -2,13 +2,18 @@
 """DNS over QUIC on the loopback interface: Std.Net.Dns.DoqTransport on the
 general QUIC provider (doq/client.nra) against doq/responder.nra.
 
-1. For every responder mode, and for a name or a trust store the client
+Every exchange is given its CA bundle explicitly, so the requests are the
+same on every system, except one case on POSIX systems that leaves it out
+and verifies with the system trust that SSL_CERT_FILE sets.
+
+1. For every responder mode, and for a name or a CA bundle the client
    rejects, the client sends the RFC 8484 example query with ID 0 behind its
    length, which the responder prints, and reports the reply or the error
    kind CASES lists. Where the server closes the connection, the message
    carries the QUIC error's code.
-2. An explicit CA bundle verifies with the file capability; without it, or
-   without the network capability, the exchange reports CapabilityDenied. A
+2. The system trust (POSIX only). The explicit CA bundle wins over
+   SSL_CERT_FILE; without the file capability, or without the network
+   capability, the exchange reports CapabilityDenied. A
    CA bundle that does not exist gives NotFound, one that is not PEM
    PermissionDenied, a port nothing listens on TimedOut (after the 5 s
    handshake limit), and a server that offers only ALPN "h3"
@@ -27,9 +32,9 @@ general QUIC provider (doq/client.nra) against doq/responder.nra.
    with every capability denied in the same setting, and the valid exchange
    under the shadow oracle (NEURA_TIER_CHECK=2).
 
-Windows: skipped. The client is given its trust through SSL_CERT_FILE, and
-on Windows the provider's system trust is the Windows certificate store, which
-that variable does not reach, so every case that should verify would fail.
+On Windows the system-trust case is left out: the provider's system trust
+there is the Windows certificate store, which SSL_CERT_FILE does not reach,
+and no test installs anything in a machine's store.
 """
 
 import argparse
@@ -44,7 +49,7 @@ import tempfile
 QUERY_HEX = "002100000100000100000000000003777777076578616d706c6503636f6d0000010001"
 REPLY = "reply id 4660, response true, questions 1, answers 0, rcode 0"
 
-# Responder mode, server name, trust ("good" or "bad" SSL_CERT_FILE), what the
+# Responder mode, server name, trust ("good" or "bad" CA bundle), what the
 # client reports (a reply line or an error kind), and whether the responder
 # receives the query.
 CASES = (
@@ -117,7 +122,7 @@ def exchange(neura, image, responder_image, cert, key, trust, mode, name, record
     command = [str(neura), "run", "--allow-net", *options]
     if record:
         command += ["--record", str(record)]
-    result = run(command + [str(image), "--", responder.port, name], {"SSL_CERT_FILE": str(trust)})
+    result = run(command + [str(image), "--", responder.port, name, str(trust)])
     return outcome(result.stdout), responder.finish(), responder.port
 
 
@@ -131,9 +136,6 @@ def main():
     parser.add_argument("--neura", type=pathlib.Path, required=True)
     parser.add_argument("--openssl", type=pathlib.Path, required=True)
     args = parser.parse_args()
-    if os.name == "nt":
-        print("SKIP: the test's trust is SSL_CERT_FILE, and Windows system trust is the certificate store")
-        return 77
     assert re.match(r"OpenSSL 4\.1\.0\b", run([str(args.openssl), "version"]).stdout), "requires pinned OpenSSL 4.1.0"
     here = pathlib.Path(__file__).parent
     with tempfile.TemporaryDirectory(prefix="neura-doq-loopback-") as directory:
@@ -160,7 +162,16 @@ def main():
             print(f"  {mode}, {name}, {trust} trust: {expected}; {message}", flush=True)
         print("PASS the query's bytes and the outcome of every case", flush=True)
 
-        # 2. An explicit CA bundle, the capabilities, and failures at or before the handshake.
+        # 2. The system trust, an explicit CA bundle, the capabilities, and failures at or before the
+        # handshake.
+        if os.name == "nt":
+            print("  the system trust: not on Windows, whose system trust is the certificate store", flush=True)
+        else:
+            responder_process = Responder(args.neura, responder, cert, key, "valid")
+            result = run([str(args.neura), "run", "--allow-net", str(new), "--", responder_process.port,
+                          "localhost"], {"SSL_CERT_FILE": str(cert)})
+            assert outcome(result.stdout) == (REPLY, ""), result.stdout
+            assert responder_process.finish() == QUERY_HEX
         responder_process = Responder(args.neura, responder, cert, key, "valid")
         result = run([str(args.neura), "run", "--allow-net", "--allow-fs", str(new), "--", responder_process.port,
                       "localhost", str(cert)], {"SSL_CERT_FILE": str(other_cert)})
@@ -177,18 +188,17 @@ def main():
         not_pem = root / "not-pem.pem"
         not_pem.write_text("not a certificate\n")
         kinds = []
-        for extra in ([], [str(root / "missing.pem")], [str(not_pem)]):
+        for bundle in (cert, root / "missing.pem", not_pem):
             result = run([str(args.neura), "run", "--allow-net", "--allow-fs", str(new), "--", closed_port,
-                          "localhost", *extra], {"SSL_CERT_FILE": str(cert)})
+                          "localhost", str(bundle)])
             kinds.append(outcome(result.stdout)[0])
         assert kinds == ["TimedOut", "NotFound", "PermissionDenied"], kinds
         other = Responder(args.neura, responder, cert, key, "valid", "h3")
-        result = run([str(args.neura), "run", "--allow-net", str(new), "--", other.port, "localhost"],
-                     {"SSL_CERT_FILE": str(cert)})
+        result = run([str(args.neura), "run", "--allow-net", str(new), "--", other.port, "localhost", str(cert)])
         assert outcome(result.stdout)[0] == "ConnectionReset", result.stdout
         assert other.finish() is None
-        print("PASS an explicit CA bundle, the capabilities, a closed port, a missing or unreadable CA bundle and "
-              "a server without doq", flush=True)
+        print("PASS the system trust, an explicit CA bundle, the capabilities, a closed port, a missing or "
+              "unreadable CA bundle and a server without doq", flush=True)
 
         # 3. The requests of one exchange.
         trace = root / "exchange.trace"
@@ -204,18 +214,17 @@ def main():
                 trace = root / f"tier-{mode}.trace"
                 responder_process = Responder(args.neura, responder, cert, key, mode)
                 live = run([str(args.neura), "run", "--allow-net", *options, "--record", str(trace), str(new), "--",
-                            responder_process.port, "localhost"], {**environment, "SSL_CERT_FILE": str(cert)})
+                            responder_process.port, "localhost", str(cert)], environment)
                 assert responder_process.finish() == QUERY_HEX, (label, mode)
                 assert outcome(live.stdout)[0] == expected, (label, mode, live.stdout)
                 replayed = run([str(args.neura), "run", "--deny-all", *options, "--replay", str(trace), str(new),
-                                "--", responder_process.port, "localhost"], environment)
+                                "--", responder_process.port, "localhost", str(cert)], environment)
                 assert replayed.stdout == live.stdout, (label, mode, live.stdout, replayed.stdout)
             for variant, mode in (("plain", "valid"), ("cancel", "silent"), ("late", "silent"), ("late", "nofin")):
                 trace = root / f"tier-tasks-{variant}-{mode}.trace"
                 responder_process = Responder(args.neura, responder, cert, key, mode)
                 live = run([str(args.neura), "run", "--allow-net", *options, "--record", str(trace), str(tasks),
-                            "--", responder_process.port, "localhost", variant],
-                           {**environment, "SSL_CERT_FILE": str(cert)})
+                            "--", responder_process.port, "localhost", str(cert), variant], environment)
                 responder_process.finish()
                 lines = live.stdout.splitlines()
                 assert lines[0] == "main runs while the asker is asking", (label, variant, lines)
@@ -238,13 +247,13 @@ def main():
                     else:
                         assert answer.startswith("ok [") and answer.endswith(", 5, 15]"), (label, mode, answer)
                 replayed = run([str(args.neura), "run", "--deny-all", *options, "--replay", str(trace), str(tasks),
-                                "--", responder_process.port, "localhost", variant], environment)
+                                "--", responder_process.port, "localhost", str(cert), variant], environment)
                 assert replayed.stdout == live.stdout, (label, variant, live.stdout, replayed.stdout)
             print(f"  {label}: valid, truncated, a query in a task, and cancels at the connect and at the reply, "
                   f"each replayed", flush=True)
         responder_process = Responder(args.neura, responder, cert, key, "valid")
-        shadow = run([str(args.neura), "run", "--allow-net", str(new), "--", responder_process.port, "localhost"],
-                     {"NEURA_TIER_CHECK": "2", "SSL_CERT_FILE": str(cert)})
+        shadow = run([str(args.neura), "run", "--allow-net", str(new), "--", responder_process.port, "localhost",
+                      str(cert)], {"NEURA_TIER_CHECK": "2"})
         responder_process.finish()
         assert outcome(shadow.stdout) == (REPLY, ""), shadow.stdout
         print("PASS every tier setting with replay, tasks and cancellation, and the shadow oracle", flush=True)
