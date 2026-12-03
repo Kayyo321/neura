@@ -20,8 +20,8 @@ namespace neura::cli {
 // Where an SDK tool runs its command. A tool that parses or lowers source
 // runs it on the compiler's thread (tool::run_on_compiler_stack), and fails
 // when that thread's stack cannot be reserved; a tool that never does (one
-// that disassembles, decompiles or assembles an image, explains a code, or
-// translates a C header) runs it on the calling thread.
+// that disassembles, decompiles or assembles an image, explains a code or a
+// tag, or translates a C header) runs it on the calling thread.
 enum class CommandThread { compiler, caller };
 
 // `arguments[1]` is the command word; the rest are the command's options.

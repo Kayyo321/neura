@@ -5,7 +5,7 @@ A tool that parses or lowers source runs that work on a thread with a 2 GiB stac
 of 1.5 GiB (RLIMIT_AS) the reservation fails. Then:
 
   * every command that compiles ends with status 1 and a message that names the size and what to raise;
-  * every other command (an image's disassembly, decompilation, assembly, `explain`, `c-bindings`, and the core
+  * every other command (an image's disassembly, decompilation, assembly, `explain`, `tags`, `c-bindings`, and the core
     tools' `run` and `inspect-image`) runs on the calling thread and ends as it does without the limit.
 
 Each command also runs without the limit, where it must succeed. Linux only: other systems do not enforce
@@ -54,7 +54,6 @@ COMPILING = [
     (["test", "tests.nra"], None),
     (["fmt", "--check", "hello.nra"], None),
     (["docs", "hello.nra"], None),
-    (["tags"], None),
     (["lsp"], LSP),
     (["rename", "renamed.nra", "1:5", "io"], None),
     (["debug", "--stdio"], b""),
@@ -63,6 +62,8 @@ COMPILING = [
 NOT_COMPILING = [
     (["explain", "E0809"], None),
     (["explain", "--list"], None),
+    (["tags"], None),
+    (["tags", "Internal"], None),
     (["disassemble", "hello.nvr"], None),
     (["decompile", "hello.nvr"], None),
     (["assemble", "hello.nasm", "-o", "assembled.nvr"], None),
