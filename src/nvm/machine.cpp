@@ -1223,7 +1223,12 @@ private:
         }
         const auto type = completion.success ? import.success_type : import.error_type;
         const auto slot = completion.success ? pending.success_slot : pending.error_slot;
-        if (image_.types[type].kind != nvr::TypeKind::Void) {
+        if (image_.types[type].kind == nvr::TypeKind::Void) {
+            // A void result is the empty value, so a replayed trace cannot
+            // pass a value where the program receives none.
+            if (const auto held = host_value_holds(completion.value); !held.empty())
+                fault(TrapKind::InvalidCompletion, "host completion for void holds " + held);
+        } else {
             std::vector<std::uint64_t> temporary_roots;
             auto remaining = limits_.max_heap_cells;
             const auto value = host_to_value(completion.value, type, temporary_roots, remaining, 0);
@@ -4025,11 +4030,78 @@ private:
         return value;
     }
 
+    // What a host value holds besides the empty value: "a number", "text"
+    // (bytes) or "a list" (elements), the first that is present; empty for
+    // the empty value (a trace writes it as `0`), which every type but a
+    // tuple accepts.
+    static std::string host_value_holds(const HostValue& value) {
+        if (value.bits != 0) return "a number";
+        if (!value.bytes.empty()) return "text";
+        if (!value.elements.empty()) return "a list";
+        return {};
+    }
+
+    // The name of a host value's type in a completion's message.
+    std::string host_type_name(std::uint32_t type_index) const {
+        const auto& t = type(type_index);
+        switch (t.kind) {
+        case nvr::TypeKind::Void: return "void";
+        case nvr::TypeKind::Bool: return "bool";
+        case nvr::TypeKind::Unsigned: return "uint" + std::to_string(t.width);
+        case nvr::TypeKind::Signed: return "int" + std::to_string(t.width);
+        case nvr::TypeKind::Float: return "float" + std::to_string(t.width);
+        case nvr::TypeKind::BFloat: return "bfloat16";
+        case nvr::TypeKind::Text: return "text";
+        case nvr::TypeKind::Bytes: return "bytes";
+        case nvr::TypeKind::Object: return "a tuple";
+        case nvr::TypeKind::Array: return host_type_name(t.reference) + "[]";
+        case nvr::TypeKind::List: return host_type_name(t.reference) + "[list]";
+        default: return "type " + std::to_string(type_index);
+        }
+    }
+
+    // Converts a host value to a value of the image's type `type_index`. The
+    // value must use exactly the representation of its type (NVM.md, Host
+    // services): bits for a Boolean or a number, bytes for text and a byte
+    // list, elements for a tuple and any other list or array. The empty
+    // value is valid for every type but a tuple, which holds one element per
+    // field.
     std::uint64_t host_to_value(const HostValue& value, std::uint32_t type_index,
                                 std::vector<std::uint64_t>& temporary_roots, std::uint64_t& remaining,
                                 unsigned depth) {
         if (depth > 128) fault(TrapKind::InvalidCompletion, "host value nesting exceeds 128");
         const auto& t = type(type_index);
+        // Refuses the parts of the value that the type does not use.
+        const auto refuse = [&](bool bits, bool bytes, bool elements) {
+            const char* held = bits && value.bits != 0             ? "a number"
+                               : bytes && !value.bytes.empty()       ? "text"
+                               : elements && !value.elements.empty() ? "a list"
+                                                                     : nullptr;
+            if (held)
+                fault(TrapKind::InvalidCompletion, "host completion for " + host_type_name(type_index) + " holds " + held);
+        };
+        switch (t.kind) {
+        case nvr::TypeKind::Bool:
+        case nvr::TypeKind::Unsigned:
+        case nvr::TypeKind::Signed:
+        case nvr::TypeKind::Float:
+        case nvr::TypeKind::BFloat:
+            refuse(false, true, true);
+            break;
+        case nvr::TypeKind::Text:
+        case nvr::TypeKind::Bytes:
+            refuse(true, false, true);
+            break;
+        case nvr::TypeKind::Object:
+        case nvr::TypeKind::Array:
+        case nvr::TypeKind::List:
+            // The collection checks below refuse bytes where elements belong
+            // and elements where bytes belong.
+            refuse(true, false, false);
+            break;
+        default:
+            break;
+        }
         switch (t.kind) {
         case nvr::TypeKind::Bool:
             if (value.bits > 1) {

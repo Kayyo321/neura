@@ -6,10 +6,12 @@
 #include "decompiler/assembly.hpp"
 #include "nvm/tier1.hpp"
 #include "nvm/trace.hpp"
+#include "nvm/trace_file.hpp"
 #include "platform/host_memory.hpp"
 
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <optional>
 #include <limits>
@@ -885,6 +887,177 @@ NEURA_TEST(vm, host_completions_are_checked_before_they_become_values) {
         } else {
             rejected(nested, value, "host value nesting exceeds 128");
         }
+    }
+}
+
+// A host answer must use exactly the representation of its type: bits for a
+// Boolean or a number, bytes for text and a byte list, elements for a tuple
+// and any other list or array, nothing for void; the empty value (`0` in a
+// trace) is valid for every type but a tuple (machine.cpp, host_to_value and
+// apply_completion; docs/runtime/NVM.md, "Determinism, limits, and
+// observability"). A tuple is the exception: it must hold one element per
+// field. Each kind is answered with each representation it does not
+// use, live through a stub service and replayed from an edited trace, at every
+// tier: the run ends with the invalid completion trap (status 132) naming the
+// type and what it held, and the replay reports that trap. The right
+// representation and the empty value still complete and replay.
+NEURA_TEST(vm, a_host_answer_must_use_exactly_its_types_representation) {
+    using Kind = nvr::TypeKind;
+    using nvm::HostValue;
+    // An image whose entry makes one request of neura.test.get and returns 0.
+    // Its success type is the last of `extra` (types after
+    // garbage_collection_image's eight; layout 1 is the tuple (int32, text)),
+    // or void when `extra` is empty. Function 2 is the callback
+    // neura.test.callback, which takes one argument of that type.
+    const auto image_for = [](const std::vector<nvr::Type>& extra) {
+        auto image = garbage_collection_image();
+        for (const auto& t : extra) image.types.push_back(t);
+        image.layouts.push_back({nvr::absent, {1, 2}});
+        const bool none = extra.empty();
+        const auto result = none ? 0U : static_cast<std::uint32_t>(image.types.size() - 1);
+        image.imports = {{"neura.test.get", 1, {}, result, 7}};
+        auto& function = image.functions.front();
+        function.frame_types = {3, none ? 1U : result, 7};
+        nvr::Exit get;
+        get.kind = nvr::ExitKind::Host;
+        get.result_slot = none ? nvr::absent : 1;
+        get.resume = 1;
+        get.error_slot = 2;
+        get.error_resume = 1;
+        const auto done = function.blocks.back();
+        function.blocks = {one_exit(get), done};
+        if (!none) {
+            nvr::Function callback;
+            callback.parameter_count = 1;
+            callback.frame_types = {result};
+            nvr::Exit back;
+            back.kind = nvr::ExitKind::Return;
+            callback.blocks = {one_exit(back)};
+            image.functions.push_back(std::move(callback));
+            image.callbacks = {{"neura.test.callback", 1, 2}};
+        }
+        return nvr::load(nvr::encode(image));
+    };
+    const std::function<nvm::HostType(const nvr::Image&, std::uint32_t)> host_type =
+        [&](const nvr::Image& image, std::uint32_t index) {
+            const auto& t = image.types[index];
+            if (t.kind == Kind::Object) {
+                std::vector<nvm::HostType> fields;
+                for (const auto field : image.layouts[t.reference].fields) fields.push_back(host_type(image, field));
+                return nvm::HostType(t.kind, std::move(fields));
+            }
+            if (t.kind == Kind::Array || t.kind == Kind::List)
+                return nvm::HostType(t.kind, std::vector<nvm::HostType>{host_type(image, t.reference)});
+            return nvm::HostType(t);
+        };
+    // Answers with `value`, after calling the callback with `argument` when
+    // that is set.
+    class Stub final : public nvm::HostService {
+    public:
+        Stub(nvm::HostType success, HostValue value, std::optional<HostValue> argument)
+            : value_(std::move(value)), argument_(std::move(argument)) {
+            signature_ = {"neura.test.get", 1, {}, std::move(success), nvm::HostType(Kind::Unsigned, 32)};
+        }
+        const nvm::HostSignature& signature() const override { return signature_; }
+        nvm::HostCompletion invoke(const nvm::HostRequest& request) override {
+            if (argument_ && request.callbacks) request.callbacks->call("neura.test.callback", 1, {*argument_});
+            return nvm::HostCompletion::ok(value_);
+        }
+
+    private:
+        nvm::HostSignature signature_;
+        HostValue value_;
+        std::optional<HostValue> argument_;
+    };
+    const auto record = [&](const nvr::Image& image, const nvm::RunLimits& limits, const HostValue& value,
+                            std::optional<HostValue> argument = std::nullopt) {
+        Stub stub(host_type(image, image.imports.front().success_type), value, std::move(argument));
+        nvm::HostRegistry registry;
+        registry.add(stub);
+        return nvm::record(image, nvm::bind(image, registry), {}, limits);
+    };
+    const HostValue number{5, {}, {}};
+    const HostValue text{0, "x", {}};
+    const HostValue list{0, {}, {HostValue{1, {}, {}}}};
+    struct Case {
+        std::string type;
+        std::vector<nvr::Type> extra;
+        HostValue right;
+        std::vector<std::pair<HostValue, std::string>> wrong;
+    };
+    std::vector<Case> cases;
+    for (const auto& [name, t] : std::vector<std::pair<std::string, nvr::Type>>{
+             {"bool", {Kind::Bool}}, {"uint8", {Kind::Unsigned, 8}}, {"uint16", {Kind::Unsigned, 16}},
+             {"uint64", {Kind::Unsigned, 64}}, {"int8", {Kind::Signed, 8}}, {"int16", {Kind::Signed, 16}},
+             {"int32", {Kind::Signed, 32}}, {"int64", {Kind::Signed, 64}}, {"float32", {Kind::Float, 32}},
+             {"float64", {Kind::Float, 64}}, {"bfloat16", {Kind::BFloat, 16}}})
+        cases.push_back({name, {t}, HostValue{1, {}, {}}, {{text, "text"}, {list, "a list"}}});
+    cases.push_back({"text", {{Kind::Text}}, HostValue{0, "ok", {}}, {{number, "a number"}, {list, "a list"}}});
+    cases.push_back({"bytes", {{Kind::Bytes}}, HostValue{0, "ab", {}}, {{number, "a number"}, {list, "a list"}}});
+    cases.push_back({"uint8[list]", {{Kind::Unsigned, 8}, {Kind::List, 0, 8}}, HostValue{0, "ab", {}},
+                     {{number, "a number"}}});
+    cases.push_back({"int32[list]", {{Kind::List, 0, 1}}, HostValue{0, {}, {HostValue{1, {}, {}}, HostValue{2, {}, {}}}},
+                     {{number, "a number"}}});
+    cases.push_back({"text[]", {{Kind::Array, 0, 2}}, HostValue{0, {}, {HostValue{0, "a", {}}}}, {{number, "a number"}}});
+    const HostValue tuple{0, {}, {HostValue{7, {}, {}}, HostValue{0, "a", {}}}};
+    cases.push_back({"a tuple", {{Kind::Object, 0, 1}}, tuple, {{number, "a number"}}});
+    // A list of tuples whose second field, text, holds a number.
+    cases.push_back({"text", {{Kind::Object, 0, 1}, {Kind::List, 0, 8}}, HostValue{0, {}, {tuple}},
+                     {{HostValue{0, {}, {HostValue{0, {}, {HostValue{7, {}, {}}, number}}}}, "a number"}}});
+    cases.push_back({"void", {}, HostValue{}, {{number, "a number"}, {text, "text"}, {list, "a list"}}});
+
+    for (const auto& item : cases) {
+        const auto image = image_for(item.extra);
+        const bool callbacks = !item.extra.empty();
+        at_every_tier(image, {}, [&](const nvm::RunLimits& limits, const std::string& tier) {
+            const auto where = item.type + " at " + tier;
+            // The empty value is valid for every type but a tuple, which must
+            // hold one element per field.
+            std::vector<HostValue> right{item.right};
+            if (item.type != "a tuple") right.push_back(HostValue{});
+            for (const auto& value : right) {
+                const auto answered = record(image, limits, value);
+                check(answered.outcome.completed && answered.outcome.status == 0,
+                      where + ": the right representation completes: " + answered.trap.detail);
+                const auto replayed = nvm::replay(image, nvm::read_trace(nvm::write_trace(answered)), {}, limits);
+                check(replayed.matches, where + ": its trace replays: " + replayed.difference);
+                if (!callbacks) continue;
+                const auto called = record(image, limits, item.right, value);
+                check(called.outcome.completed && called.outcome.status == 0,
+                      where + ": a callback argument of the right representation completes: " + called.trap.detail);
+            }
+            for (const auto& [value, held] : item.wrong) {
+                const auto detail = "host completion for " + item.type + " holds " + held;
+                const auto ends = [&](const nvm::Trace& trace, const std::string& what) {
+                    check(!trace.outcome.completed && trace.outcome.trap == nvm::TrapKind::InvalidCompletion &&
+                              trace.trap.detail == detail && nvm::exit_status(trace.trap) == 132,
+                          where + ": " + what + " holding " + held + " ends with '" + detail + "', got '" +
+                              trace.trap.detail + "'");
+                };
+                const auto replays = [&](nvm::Trace edited, const std::string& what) {
+                    const auto replayed = nvm::replay(image, nvm::read_trace(nvm::write_trace(edited)), {}, limits);
+                    check_equal(replayed.difference,
+                                "the run ended with ill-typed host completion: " + detail +
+                                    " instead of completion with status 0",
+                                where + ": " + what + " holding " + held + " replayed");
+                };
+                // Live, through the stub.
+                ends(record(image, limits, value), "an answer");
+                // Replayed: the honest trace with the answer edited.
+                auto edited = record(image, limits, item.right);
+                edited.entries.front().completion.value = value;
+                replays(edited, "a recorded answer");
+                if (!callbacks) continue;
+                // A callback argument, live and from an edited trace.
+                ends(record(image, limits, item.right, value), "a callback argument");
+                auto called = record(image, limits, item.right, item.right);
+                check(called.entries.size() == 1 && called.entries.front().callbacks.size() == 1,
+                      where + ": the trace records the callback");
+                if (called.entries.size() != 1 || called.entries.front().callbacks.size() != 1) continue;
+                called.entries.front().callbacks.front().arguments.front() = value;
+                replays(called, "a recorded callback argument");
+            }
+        });
     }
 }
 
