@@ -73,6 +73,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
   - `open` inflates only after the tag check, to at most the new `Jwe.MaxDecompressedSize` (4 MiB).
   - `open_json` inflates the same way when `zip` is in the protected header; elsewhere in JWE JSON it is refused.
   - Other `zip` values are still refused.
+- `Std.Ui.ModelHost` scripts every event value a program's handlers take, since a program cannot construct the `#Internal` events itself: `key(listener, target, handler, key, code, keys, repeat)` and `scroll(listener, target, handler, top, left)` are new, `click` takes an optional button, position, modifier keys and detail, `pointer_move` optional modifier keys, `submit` an optional submitter, and `ModelHost.modifiers(alt, ctrl, meta, shift)` makes the modifier keys. [State and components](docs/apps/Components.md)
 
 ### Changed
 
