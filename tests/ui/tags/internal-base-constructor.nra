@@ -2,7 +2,7 @@
 // (E0911). The library is acme/ (in internal-base-constructor.files).
 let shapes = import:Acme.Shapes;
 
-let Named = class : shapes.Point (
+let Named = class:shapes.Point (
     export let init = func(x: int32) {
         super.init(x);
     };

@@ -72,8 +72,12 @@ let take_events = func {
         tap(new func(event: ui.ClickEvent) {}));
     match (ui.mount(host, "#app", top)) {
         result.Result.Ok(root) => {
-            host.click(1, top, new func(event: ui.ClickEvent) { clicked.append(event); });
-            host.input(1, top, new func(event: ui.InputEvent) { typed_in.append(event); }, "");
+            host.click(1, top, new func(event: ui.ClickEvent) {
+                clicked.append(event);
+            });
+            host.input(1, top, new func(event: ui.InputEvent) {
+                typed_in.append(event);
+            }, "");
             host.end_batch();
             root.run();
             root.close();

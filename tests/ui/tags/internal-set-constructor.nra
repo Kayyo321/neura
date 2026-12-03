@@ -2,7 +2,7 @@
 // library (E0911). The library is acme/ (in internal-set-constructor.files).
 let shapes = import:Acme.Shapes;
 
-let Labelled = class : shapes.Origin (
+let Labelled = class:shapes.Origin (
     export last label: string;
 
     export let init = func(label: string) => set;

@@ -3,5 +3,5 @@
 // internal-implicit-constructor.files).
 let shapes = import:Acme.Shapes;
 
-let Zero = class : shapes.Origin ();
+let Zero = class:shapes.Origin ();
 let zero = new Zero();
