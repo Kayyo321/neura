@@ -236,19 +236,19 @@ class Server {
     std::set<std::string> unopened_published_;
     // The languageId each document was opened with, by path (by URI for a
     // document without a file, such as `untitled:`). A document is a root,
-    // analyzed as a program of its own, when it was opened as "neura"; a
-    // document the server learns of in another way is a root when its path
-    // ends in `.nra`. Any other file reaches analysis through the programs
-    // that import it.
+    // analyzed as a program of its own, when its path ends in `.nra`, whatever
+    // languageId a client sent, or when it was opened as "neura". Any other
+    // file reaches analysis through the programs that import it.
     std::map<std::string, std::string> language_ids_;
     static std::string document_key(const std::string &uri) {
         auto path = uri_path(uri);
         return path.empty() ? uri : path;
     }
     bool root(const std::string &uri) const {
-        if (const auto found = language_ids_.find(document_key(uri)); found != language_ids_.end())
-            return found->second == "neura";
-        return fs::path(uri_path(uri)).extension() == ".nra";
+        if (fs::path(uri_path(uri)).extension() == ".nra")
+            return true;
+        const auto found = language_ids_.find(document_key(uri));
+        return found != language_ids_.end() && found->second == "neura";
     }
     // A user file a program depends on that the editor has not opened: an
     // imported `.nra` file, an external template (`html() from "./t.html"`)

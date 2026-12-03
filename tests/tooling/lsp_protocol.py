@@ -258,9 +258,10 @@ class LanguageServerTests(unittest.TestCase):
         self.client.notify('textDocument/didClose', {'textDocument': {'uri': template.as_uri()}})
         self.assertEqual(self.template_diagnostics(template)[-1], [])
 
-    # Which documents are roots, analyzed as programs of their own: one the client opened as languageId "neura",
-    # and one the server learns of in another way whose path ends in .nra. Any other file is analyzed only through
-    # the programs that import it, whatever its extension.
+    # Which documents are roots, analyzed as programs of their own: one whose path ends in .nra, whatever
+    # languageId the client opened it with or if the server learns of it in another way, and one of another
+    # extension that the client opened as languageId "neura". Any other file is analyzed only through the programs
+    # that import it.
     def test_a_template_with_another_extension_opened_first_waits_for_its_importer(self):
         template = self.root / 't.view'
         template.write_text('<p>{missing}</p>\n')
@@ -272,6 +273,23 @@ class LanguageServerTests(unittest.TestCase):
         path.write_text(source)
         self.client.open(path, source)
         [diagnostic] = self.template_diagnostics(template)[-1]
+        self.assertEqual(diagnostic['code'], 'E0304')
+
+    def test_a_nra_file_is_a_root_whatever_its_language_id(self):
+        # A generic client sends its own name for the language, or none.
+        for index, language in enumerate(('nra', 'plaintext', '')):
+            path = self.root / f'p{index}.nra'
+            path.write_text('let x: int32 = missing;\n')
+            self.client.notify('textDocument/didOpen', {'textDocument': {'uri': path.as_uri(), 'languageId': language,
+                               'version': 1, 'text': path.read_text()}})
+            [diagnostic] = self.template_diagnostics(path)[-1]
+            self.assertEqual(diagnostic['code'], 'E0304', language)
+        # Another extension is a root when it was opened as "neura".
+        other = self.root / 'script.txt'
+        other.write_text('let x: int32 = missing;\n')
+        self.client.notify('textDocument/didOpen', {'textDocument': {'uri': other.as_uri(), 'languageId': 'neura',
+                           'version': 1, 'text': other.read_text()}})
+        [diagnostic] = self.template_diagnostics(other)[-1]
         self.assertEqual(diagnostic['code'], 'E0304')
 
     def test_a_nra_file_learned_of_without_didopen_is_a_root(self):
