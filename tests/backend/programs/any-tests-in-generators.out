@@ -61,3 +61,17 @@ not an int
 0
 7
 107
+subject
+effect int 6
+subject
+effect again 6
+subject
+effect string y
+subject
+subject
+function int 6
+subject
+function again 6
+subject
+function other
+subject

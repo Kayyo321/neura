@@ -50,14 +50,14 @@ std::string article(const std::string& text) {
 
 // Whether a statement region holds a yield, where lower_generator_body looks
 // for one: in the bodies and alternatives of its statements.
-bool holds_yield(const std::vector<IrNode>& nodes) {
+bool holds_yield(std::span<const IrNode> nodes) {
     return std::ranges::any_of(nodes, [](const IrNode& item) {
         return item.op == IrOp::Yield || holds_yield(item.body) || holds_yield(item.alternative);
     });
 }
 
 // Whether `nodes` unpack the any that `local` holds.
-bool unpacks(const std::vector<IrNode>& nodes, SymbolId local) {
+bool unpacks(std::span<const IrNode> nodes, SymbolId local) {
     return std::ranges::any_of(nodes, [&](const IrNode& item) {
         return (item.op == IrOp::AnyUnpack && !item.operands.empty() && item.operands.front().op == IrOp::Load &&
                 item.operands.front().symbol == local) ||
@@ -69,16 +69,16 @@ bool unpacks(const std::vector<IrNode>& nodes, SymbolId local) {
 // unpacks read, in a block of its own when an arm yields: a generator keeps
 // a local whose scope holds a yield in its state, and an unpack reads only a
 // constant local. `body` is the statement's: `save` and the tests that read
-// the subject from `first`, then what follows from `rest`. Only a subject
+// the subject from `first`, then what follows from `rest`; each caller
+// passes the index at which it pushed the save. Only a subject
 // that is unpacked and followed by a yield is moved, so a statement that
 // built before builds to the same image.
 void scope_any_subject(std::vector<IrNode>& body, std::size_t save, std::size_t first, std::size_t rest) {
     const auto local = body[save].symbol;
-    const std::vector<IrNode> tested(body.begin() + static_cast<std::ptrdiff_t>(first),
-                                     body.begin() + static_cast<std::ptrdiff_t>(rest));
-    const std::vector<IrNode> following(body.begin() + static_cast<std::ptrdiff_t>(rest), body.end());
-    if (body[save].operands.empty() || body[save].operands.front().type.kind != TypeKind::Any ||
-        !unpacks(tested, local) || !holds_yield(following))
+    const std::span<const IrNode> all(body);
+    if (body[save].op != IrOp::Initialize || body[save].operands.empty() ||
+        body[save].operands.front().type.kind != TypeKind::Any || !unpacks(all.subspan(first, rest - first), local) ||
+        !holds_yield(all.subspan(rest)))
         return;
     auto scoped = node(IrOp::Block, body[save].span);
     scoped.body.push_back(std::move(body[save]));
@@ -582,6 +582,7 @@ IrNode Lowering::general_match(const Statement& stmt, Context& context, bool pro
     auto save = node(IrOp::Initialize, subject.span);
     save.symbol = temporary;
     save.operands.push_back(std::move(subject));
+    const auto saved_at = result.body.size();
     result.body.push_back(std::move(save));
     auto unset = node(IrOp::Initialize, stmt.span);
     unset.symbol = selected;
@@ -712,7 +713,7 @@ IrNode Lowering::general_match(const Statement& stmt, Context& context, bool pro
         remaining = std::move(branch);
     }
     result.body.push_back(std::move(remaining));
-    scope_any_subject(result.body, 0, tests_at, tests_end);
+    scope_any_subject(result.body, saved_at, tests_at, tests_end);
     return result;
 }
 
@@ -831,6 +832,7 @@ IrNode Lowering::narrowing_if(const Statement& stmt, Context& context, std::vect
         region.clear();
         region.push_back(std::move(branch));
     }
+    const auto saved_at = result.body.size();
     for (auto& item : head) result.body.push_back(std::move(item));
     auto unset = node(IrOp::Initialize, stmt.span);
     unset.symbol = selected;
@@ -886,7 +888,7 @@ IrNode Lowering::narrowing_if(const Statement& stmt, Context& context, std::vect
     // before the `_` arm's branch.
     if (head_saved) {
         const auto steps_at = escapes ? declared_at : declared_at + declared;
-        scope_any_subject(result.body, 0, steps_at, steps_at + region_size);
+        scope_any_subject(result.body, saved_at, steps_at, steps_at + region_size);
     }
     return result;
 }

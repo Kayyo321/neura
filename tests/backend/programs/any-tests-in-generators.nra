@@ -95,6 +95,36 @@ let Main = module : program.Entry (
         }
     };
 
+    // A subject with an effect runs once, before the first test, in a
+    // generator and in a function.
+    let noted = func(item: any) -> any {
+        console.print_line("subject");
+        return item;
+    };
+
+    let effects = iterator(items: any[list]) -> string {
+        for (let item: any in items) {
+            match.is (noted(item)) {
+                number: int => { yield "effect int " .. number.to_string(); },
+                text: string => { yield "effect string " .. text; },
+                _ => { yield "effect other"; },
+            }
+            if (noted(item) is again: int) {
+                yield "effect again " .. again.to_string();
+            }
+        }
+    };
+
+    let effects_in_function = func(item: any) {
+        match.is (noted(item)) {
+            number: int => { console.print_line("function int " .. number.to_string()); },
+            _ => { console.print_line("function other"); },
+        }
+        if (noted(item) is again: int) {
+            console.print_line("function again " .. again.to_string());
+        }
+    };
+
     export let.override main = func(args: string[]) -> program.ExitCode {
         let items: any[list] = new([true as any, -8 as int8 as any, -16 as int16 as any, 32 as any, -64 as int64 as any,
                                     8 as uint8 as any, 16 as uint16 as any, 32 as uint32 as any, 64 as uint64 as any,
@@ -106,6 +136,10 @@ let Main = module : program.Entry (
         for (let value: int in counted(3)) { console.print_line(value.to_string()); }
         let few: any[list] = new([1 as any, "x" as any, 7 as any]);
         for (let value: int in kept(few, true)) { console.print_line(value.to_string()); }
+        let two: any[list] = new([6 as any, "y" as any]);
+        for (let line: string in effects(two)) { console.print_line(line); }
+        effects_in_function(6 as any);
+        effects_in_function("y" as any);
         return program.ExitCode.Ok;
     };
 );
