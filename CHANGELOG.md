@@ -122,6 +122,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Fixed
 
+- An image built from a program that has an `import:c(...)` of a header no longer holds the directory it was built in, by the source route or the `.nir` route. The module generated for a header is now named `<c-import>/<header path>.<Module>.nra`, a synthetic file name like `<anonymous class ...>`, which takes no part in the source map's common directory; its label is `<c-import>/<file name>` (such as `<c-import>/stdlib.h.Stdlib.nra`), never the header's directories. The same program built in two directories gives the same bytes ([Backend](docs/Backend.md#blocks-frames-and-exits)).
 - `new SharedPointer(new(0 .. n))` is accepted: a range literal is a new list whose bounds are read by value, so it is a fresh target (E0465). A range bound to a local that is used again, or a list parameter, is still rejected. [E0465](docs/diagnostics/E0465.md)
 - E0608 on a `#ThreadSafe` standard-library method, such as `Guarded.with`, points at the program's call of the method, with the library's tag as a second label, instead of at the tag in library code. [E0608](docs/diagnostics/E0608.md)
 - Building a program whose enums hold one another by value in a large group, such as twenty layers of two enums that each hold both enums of the next layer, no longer takes minutes: whether `to_string`, `hash_code` and `===` support an enum is decided once per enum and set of type-argument capabilities, not once per path through the group. The answers are unchanged.

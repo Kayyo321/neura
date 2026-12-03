@@ -811,6 +811,9 @@ elseif(NEURA_ENABLE_SERVER_HTTP2)
     # an ordinary -I directory ahead of any other nghttp2 (see neura_openssl).
     add_library(neura_nghttp2 INTERFACE)
     target_include_directories(neura_nghttp2 INTERFACE "${NEURA_NGHTTP2_INCLUDE_DIR}")
+    # Without nghttp2's deprecated ssize_t API: Neura calls only the *2 forms
+    # (the Windows build needs this, cmake/windows/server-components.cmake).
+    target_compile_definitions(neura_nghttp2 INTERFACE NGHTTP2_NO_SSIZE_T)
     target_link_libraries(neura_nghttp2 INTERFACE "${NEURA_NGHTTP2_LIBRARY}")
     target_link_libraries(neura_nvm PRIVATE neura_nghttp2)
     target_compile_definitions(neura_nvm PRIVATE NEURA_NVM_HTTP2)
@@ -1514,10 +1517,33 @@ if(BUILD_TESTING AND NEURA_SDK)
     if(TARGET neura_launcher AND NOT WIN32)
         add_executable(neura_native_container_tests tests/native/container_cases.cpp)
         neura_target_defaults(neura_native_container_tests)
+        # The launcher's host-memory exits (statuses 70 and 71, native-run): the
+        # server host test's operator new preload (tests/server/host_fault_preload.cpp)
+        # fails an allocation of one size on the main thread. The shipped launchers
+        # link libstdc++ statically, so the preload cannot reach their operator new;
+        # neura_launcher_fault is the same program linked to the shared libstdc++,
+        # which neura build --native --launcher can embed. Linux only and never in
+        # a sanitizer build, as the server host's test (below).
+        set(NEURA_NATIVE_FAULT_OPTIONS)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+            if(NOT TARGET neura_host_fault_preload)
+                add_library(neura_host_fault_preload MODULE tests/server/host_fault_preload.cpp)
+            endif()
+            add_executable(neura_launcher_fault src/launcher/main.cpp)
+            target_compile_definitions(neura_launcher_fault PRIVATE
+                NEURA_LAUNCHER_TRIPLE="${neura_launcher_triple}" NEURA_LAUNCHER_FLAVOR=0)
+            target_include_directories(neura_launcher_fault PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+            target_link_libraries(neura_launcher_fault PRIVATE neura_runner neura_nvm "${NEURA_STATIC_LIBFFI}")
+            neura_target_defaults(neura_launcher_fault)
+            add_dependencies(neura_native_container_tests neura_launcher_fault neura_host_fault_preload)
+            list(APPEND NEURA_NATIVE_FAULT_OPTIONS "-DFAULT_LAUNCHER=$<TARGET_FILE:neura_launcher_fault>"
+                "-DFAULT_PRELOAD=$<TARGET_FILE:neura_host_fault_preload>")
+        endif()
         foreach(suite IN ITEMS build run container)
             add_test(NAME native-${suite} COMMAND ${CMAKE_COMMAND}
                 "-DNEURA=$<TARGET_FILE:neura>"
                 "-DLAUNCHER=$<TARGET_FILE:neura_launcher>"
+                ${NEURA_NATIVE_FAULT_OPTIONS}
                 "-DCONTAINER_TESTS=$<TARGET_FILE:neura_native_container_tests>"
                 "-DSTRIP=${CMAKE_STRIP}"
                 "-DSUITE=${suite}"
@@ -1639,9 +1665,71 @@ if(BUILD_TESTING AND NEURA_SDK)
         if(NEURA_ENABLE_SERVER_TLS)
             list(APPEND NEURA_SERVER_HOST_TEST_OPTIONS --tls --openssl "${NEURA_SERVER_TEST_OPENSSL}")
         endif()
-        find_program(NEURA_SERVER_TEST_CURL NAMES curl)
+        # The curl of the HTTPS and HTTP/2 cases. A build with HTTP/2 wants a curl
+        # that has it (`curl --version` lists HTTP2 among its Features): the first
+        # curl on a PATH may not (Windows' own curl.exe is Schannel without
+        # nghttp2). Every curl on the PATH is tried in order, then (Windows) the
+        # curls of MSYS2 and Git for Windows; the first with HTTP2 is used.
+        # -DNEURA_SERVER_TEST_CURL=<path> names the only candidate. When no
+        # candidate has HTTP2, a build on Windows uses the first curl that runs
+        # and passes --curl-no-http2, so the test skips exactly the checks that
+        # need curl's HTTP/2 (docs/ContinuousIntegration.md); elsewhere the curl
+        # cases are skipped altogether, and Tier 1's Linux job requires a curl
+        # with HTTP/2. NEURA_SERVER_TEST_CURL_HTTP2 records which it is.
+        set(NEURA_SERVER_TEST_CURL "" CACHE FILEPATH "curl for the server host test (empty: search the PATH)")
+        set(neura_curl_candidates)
         if(NEURA_SERVER_TEST_CURL)
-            list(APPEND NEURA_SERVER_HOST_TEST_OPTIONS --curl "${NEURA_SERVER_TEST_CURL}")
+            list(APPEND neura_curl_candidates "${NEURA_SERVER_TEST_CURL}")
+        else()
+            file(TO_CMAKE_PATH "$ENV{PATH}" neura_curl_path)
+            foreach(directory IN LISTS neura_curl_path)
+                list(APPEND neura_curl_candidates "${directory}/curl" "${directory}/curl.exe")
+            endforeach()
+            if(WIN32)
+                file(TO_CMAKE_PATH "$ENV{ProgramFiles}" neura_program_files)
+                foreach(directory IN ITEMS C:/msys64/usr/bin C:/msys64/mingw64/bin C:/msys64/ucrt64/bin
+                        "${neura_program_files}/Git/ucrt64/bin" "${neura_program_files}/Git/mingw64/bin"
+                        "${neura_program_files}/Git/usr/bin")
+                    list(APPEND neura_curl_candidates "${directory}/curl.exe")
+                endforeach()
+            endif()
+        endif()
+        set(neura_server_test_curl)
+        set(neura_server_test_curl_http2 OFF)
+        set(neura_first_working_curl)
+        foreach(candidate IN LISTS neura_curl_candidates)
+            if(NOT EXISTS "${candidate}" OR IS_DIRECTORY "${candidate}")
+                continue()
+            endif()
+            execute_process(COMMAND "${candidate}" --version RESULT_VARIABLE neura_curl_status
+                OUTPUT_VARIABLE neura_curl_version ERROR_QUIET)
+            if(NOT neura_curl_status EQUAL 0)
+                continue()
+            endif()
+            if(NOT neura_first_working_curl)
+                set(neura_first_working_curl "${candidate}")
+            endif()
+            if(neura_curl_version MATCHES "Features:[^\n]* HTTP2")
+                set(neura_server_test_curl "${candidate}")
+                set(neura_server_test_curl_http2 ON)
+                break()
+            endif()
+        endforeach()
+        if(NOT neura_server_test_curl AND neura_first_working_curl AND (WIN32 OR NOT NEURA_ENABLE_SERVER_HTTP2))
+            set(neura_server_test_curl "${neura_first_working_curl}")
+        endif()
+        # The curl in use and whether it has HTTP/2, for the CI steps that report or require them.
+        set(NEURA_SERVER_TEST_CURL_USED "${neura_server_test_curl}" CACHE INTERNAL "The curl the server host test uses" FORCE)
+        set(NEURA_SERVER_TEST_CURL_HTTP2 "${neura_server_test_curl_http2}" CACHE INTERNAL "That curl has HTTP/2" FORCE)
+        if(neura_server_test_curl)
+            message(STATUS "Server host test curl: ${neura_server_test_curl} (HTTP/2: ${neura_server_test_curl_http2})")
+            list(APPEND NEURA_SERVER_HOST_TEST_OPTIONS --curl "${neura_server_test_curl}")
+            if(NEURA_ENABLE_SERVER_HTTP2 AND NOT neura_server_test_curl_http2)
+                list(APPEND NEURA_SERVER_HOST_TEST_OPTIONS --curl-no-http2)
+            endif()
+        else()
+            message(STATUS "Server host test curl: none usable, so the curl cases are skipped "
+                "(a build with HTTP/2 needs a curl whose Features list HTTP2)")
         endif()
         # A host-memory failure in the host's main thread (test_host_memory_failure).
         # The preload replaces operator new for the whole process, and a sanitizer
@@ -1649,7 +1737,9 @@ if(BUILD_TESTING AND NEURA_SDK)
         # the allocation and abort behaviour the test checks. So it is built only
         # on Linux and only without any -fsanitize flag; the test skips without it.
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
-            add_library(neura_host_fault_preload MODULE tests/server/host_fault_preload.cpp)
+            if(NOT TARGET neura_host_fault_preload)
+                add_library(neura_host_fault_preload MODULE tests/server/host_fault_preload.cpp)
+            endif()
             list(APPEND NEURA_SERVER_HOST_TEST_OPTIONS --fault-preload "$<TARGET_FILE:neura_host_fault_preload>")
         endif()
         if(TARGET neura_http2_test_client)
@@ -1667,8 +1757,8 @@ if(BUILD_TESTING AND NEURA_SDK)
             # replay on SQLite; the same against PostgreSQL 16, 17 and 18 in
             # Docker, skipped without Docker or the PostgreSQL provider.
             set(NEURA_SQL_TEST_OPTIONS)
-            if(NEURA_SERVER_TEST_CURL)
-                list(APPEND NEURA_SQL_TEST_OPTIONS --curl "${NEURA_SERVER_TEST_CURL}")
+            if(neura_server_test_curl)
+                list(APPEND NEURA_SQL_TEST_OPTIONS --curl "${neura_server_test_curl}")
             endif()
             if(NEURA_ENABLE_POSTGRES)
                 list(APPEND NEURA_SQL_TEST_OPTIONS --postgres-build --openssl "${NEURA_SERVER_TEST_OPENSSL}")

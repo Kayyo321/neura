@@ -636,7 +636,13 @@ class Connection {
             } else
 #endif
             {
+#ifdef _WIN32
+                // Winsock takes an int length; a read may return fewer bytes than asked.
+                count = static_cast<int>(::recv(socket_, buffer.data(),
+                                                static_cast<int>(std::min<std::size_t>(buffer.size(), INT_MAX)), 0));
+#else
                 count = static_cast<int>(::recv(socket_, buffer.data(), buffer.size(), 0));
+#endif
                 if (count == 0) return {};
                 if (count < 0) {
                     const auto error = platform::last_socket_error();
