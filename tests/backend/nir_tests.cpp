@@ -2500,6 +2500,47 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
                     code.front() = std::move(block);
                 }),
                 "base constructor nested in a block", "Stopwatch");
+        {
+            // The base constructor moved into the body of a closure that
+            // is never called: another body, which never counts as the
+            // constructor's first statement. The verifier refuses a base
+            // initialization outside the class's own constructor, and the
+            // rule refuses the constructor that does not run one first.
+            auto program = honest;
+            IrSymbol closure{};
+            closure.kind = SymbolKind::Class;
+            closure.name = "$closure@honest.nra::init$1";
+            const auto cls = fixture.add_declaration(program, std::move(closure));
+            program.symbols[cls].type = IrType{TypeKind::Object, program.symbols[cls].name, cls, {}};
+            IrSymbol invoke{};
+            invoke.kind = SymbolKind::Function;
+            invoke.name = "$invoke";
+            invoke.owner = cls;
+            invoke.span = span;
+            invoke.type = void_type;
+            program.symbols.push_back(std::move(invoke));
+            const auto invoked = program.symbols.size() - 1;
+            std::vector<IrNode> moved;
+            for (auto& body : program.bodies)
+                if (body.owner == init && !body.instructions.empty()) {
+                    moved.push_back(std::move(body.instructions.front()));
+                    body.instructions.erase(body.instructions.begin());
+                    break;
+                }
+            check(moved.size() == 1, "Timed's constructor has a first statement");
+            program.bodies.push_back({invoked, std::move(moved)});
+            const auto structural = verify_ir(program);
+            if (std::ranges::none_of(structural, [](const VerificationIssue& issue) {
+                    return issue.message.find("requires a constructor of the direct base") != std::string::npos;
+                }))
+                problems.push_back("base constructor in a closure body: the verifier accepts it there");
+            const auto visibility = verify_library_visibility(program);
+            if (std::ranges::none_of(visibility, [](const VerificationIssue& issue) {
+                    return issue.message.find("does not first run a constructor of the library's 'Stopwatch") !=
+                           std::string::npos;
+                }))
+                problems.push_back("base constructor in a closure body: the constructor without it was not refused");
+        }
     }
 
     // 13. The program file claims a library identity: one that is not an
