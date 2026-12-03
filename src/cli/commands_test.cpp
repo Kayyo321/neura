@@ -114,7 +114,7 @@ TestSource discover_test_source(const Options& options) {
                 throw std::runtime_error("coverage output must not replace a source file: " + file);
         }
     }
-    neura::require_valid_ir(program, "before specialization");
+    neura::require_valid_lowered_ir(program, "before specialization");
     auto catalog = neura::tooling::discover_tests(program, options.files,
                                                    options.test_workspace.value_or(fs::current_path()));
     if (!options.test_filters.empty()) {

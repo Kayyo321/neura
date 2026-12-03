@@ -5398,7 +5398,7 @@ Conversion convert(const IrProgram& program, const ConversionOptions& options) {
 Conversion build(IrProgram program, const BuildOptions& options) {
     // Specialization needs verified IR, and the result is verified again:
     // by the optimizer, or directly when optimization is off.
-    require_valid_ir(program, "before specialization");
+    require_valid_lowered_ir(program, "before specialization");
     specialize(program);
     // A generic `using` whose Result carries an array once specialized
     // (docs/design/Lifetime030.md): E0473 at the `using`, before the storage

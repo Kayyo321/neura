@@ -618,6 +618,7 @@ private:
             symbol(method_id).parameters.push_back(id);
         }
         callable_methods_.emplace(layout_id, method_id);
+        program_.instances.push_back({layout_id, no_symbol, signature.arguments});
         return symbol(layout_id).type;
     }
 
@@ -643,6 +644,7 @@ private:
         instance_depth_[instance] = 1 + depth(arguments);
         instance_parts_[instance] = add_parts(1, parts(arguments));
         instance_of_[instance] = {generic, arguments};
+        program_.instances.push_back({instance, generic, arguments});
         record_instantiation(instance, generic, context);
         if (const auto pointer = pointer_class(program_, instance); pointer != PointerKind::None && !arguments.empty()) {
             program_.pointer_pointees.emplace_back(instance, arguments.front());
