@@ -1,4 +1,5 @@
 #include "verifier.hpp"
+#include "visibility.hpp"
 
 #include "pointer_safety.hpp"
 #include "any.hpp"
@@ -169,7 +170,10 @@ private:
     // local of type any and the tag its AnyTag equals (AnyUnpack).
     std::vector<std::pair<SymbolId, std::uint32_t>> any_tags_;
 
-    // `AnyTag(load L) == k` or `k == AnyTag(load L)` for a constant local L.
+    // `AnyTag(load L) == k` or `k == AnyTag(load L)` for a constant local L
+    // that keeps one value while it is in scope: not a deferred `last`
+    // binding, which receives its value by stores this verifier does not
+    // count, so one could replace the value the test saw.
     std::optional<std::pair<SymbolId, std::uint32_t>> tag_fact(const IrNode& condition) const {
         if (condition.op != IrOp::Binary || condition.text != "==" || condition.operands.size() != 2) return std::nullopt;
         for (std::size_t i = 0; i < 2; ++i) {
@@ -178,7 +182,8 @@ private:
             if (tag.op != IrOp::AnyTag || tag.operands.size() != 1 || constant.op != IrOp::Integer) continue;
             const auto& load = tag.operands.front();
             if (load.op != IrOp::Load || !load.operands.empty() || !valid(load.symbol) ||
-                symbol(load.symbol).kind != SymbolKind::Local || !symbol(load.symbol).constant)
+                symbol(load.symbol).kind != SymbolKind::Local || !symbol(load.symbol).constant ||
+                deferred_binding(symbol(load.symbol)))
                 continue;
             std::uint32_t value = 0;
             const auto [end, error] = std::from_chars(constant.text.data(), constant.text.data() + constant.text.size(), value);
@@ -1973,8 +1978,9 @@ std::vector<VerificationIssue> verify_ir(const IrProgram& program) {
     return Verifier(program).run();
 }
 
-void require_valid_ir(const IrProgram& program, std::string_view stage) {
-    auto issues = verify_ir(program);
+namespace {
+
+void throw_first(std::vector<VerificationIssue> issues, std::string_view stage) {
     if (!issues.empty()) {
         auto& first = issues.front();
         auto message = "NeuraIR verification failed " + std::string(stage) + ": " + first.message;
@@ -1983,6 +1989,16 @@ void require_valid_ir(const IrProgram& program, std::string_view stage) {
         }
         throw Diagnostic(std::move(first.span), std::move(message)).with_code("E0899");
     }
+}
+
+} // namespace
+
+void require_valid_ir(const IrProgram& program, std::string_view stage) { throw_first(verify_ir(program), stage); }
+
+void require_valid_lowered_ir(const IrProgram& program, std::string_view stage) {
+    auto issues = verify_ir(program);
+    if (issues.empty()) issues = verify_library_visibility(program);
+    throw_first(std::move(issues), stage);
 }
 
 } // namespace neura

@@ -662,7 +662,7 @@ void Adapter::launch(const Json& arguments) {
             const auto test = std::find_if(tests.begin(), tests.end(), [&](const auto& item) { return item.id == test_filter; });
             if (test == tests.end()) throw std::runtime_error("selected test no longer exists: " + test_filter);
             const auto symbol = test->symbol;
-            require_valid_ir(program, "before debug specialization");
+            require_valid_lowered_ir(program, "before debug specialization");
             specialize(program);
             check_using_results(program);
             check_storage(program, StorageStage::Specialized);

@@ -545,6 +545,7 @@ add_library(neura_compiler STATIC
     src/neura-ir/monitors.cpp
     src/neura-ir/kernel_signature.cpp
     src/neura-ir/verifier.cpp
+    src/neura-ir/visibility.cpp
     src/neura-ir/nir_format.cpp
     src/neura-ir/law_core.cpp
     src/neura-ir/law_program.cpp
@@ -2300,6 +2301,11 @@ if(BUILD_TESTING AND NEURA_SDK)
         add_test(NAME backend-${suite}
             COMMAND neura_backend_tests ${suite} "${CMAKE_CURRENT_SOURCE_DIR}")
     endforeach()
+    # Every command that accepts NeuraIR refuses a forged body (docs/Project.md,
+    # NeuraIR and optimization); the forges come from neura_backend_tests.
+    add_test(NAME nir-visibility-routes COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/nir-visibility-routes.py" "$<TARGET_FILE:neura>"
+        "$<TARGET_FILE:neura_backend_tests>" "${CMAKE_CURRENT_SOURCE_DIR}")
     # The sanitizer jobs raise it: backend-tier3 took 5,419 s of its 9,000 there (Tier 2 run 46275845565)
     # and reached the limit when it shared a shard with pointer-qualification (run 46302333378).
     set(NEURA_BACKEND_TIER3_TEST_TIMEOUT 1500 CACHE STRING
