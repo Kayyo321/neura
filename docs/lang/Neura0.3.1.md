@@ -152,6 +152,15 @@ A payload enum may hold itself, directly or through tuples and other enums, with
 - **Still rejected.** An array in a boxed payload, a global one included ([E0451](../diagnostics/E0451.md)), more than 64 value words with a box counting as one ([E0449](../diagnostics/E0449.md)), type arguments that grow at each instantiation ([E0808](../diagnostics/E0808.md), now with a size bound that stops them at once), and `derive json` of a recursive enum ([E0590](../diagnostics/E0590.md)). [E0448](../diagnostics/E0448.md) is no longer reported.
 - **Formats.** No NeuraIR, NVR or trace format changes: boxes are ordinary object layouts and the existing allocation and field operations.
 
+## Nesting limits
+
+A deeply nested or long-chained program is refused with a diagnostic; before, the compiler could crash with a host stack overflow at about 500 nested lambdas or a 1,000-term `1 + 1 + ...` chain, and how deep it got depended on the platform's default stack. Acceptance now depends only on the program's text ([Limits](CoreLanguage.md#limits)):
+
+- **Syntax nesting, 4,096 levels** ([E0809](../diagnostics/E0809.md)), counted by the parser as the height of the syntax tree, so a long left-to-right chain such as `a + b + c + ...` counts one level per operator.
+- **Lowering nesting, 6,144 levels** ([E0810](../diagnostics/E0810.md)): lowering's own nesting, in which declarations used before they are resolved nest inside the declarations that use them, and the nesting of the code it produces, in which the arms of a `match` and the comparisons of a comparison chain count one level each.
+- **One stack everywhere.** Every tool that compiles source (`neura check`, `build`, `emit-ir`, `prove`, `test`, `fmt`, `docs`, `tags`, `lsp`, `debug` and the others of the SDK) runs its command on a thread whose stack is 2 GiB on every platform, reserved and committed only as deep as a program reaches. Each limit uses at most a quarter of it in the deepest pass, in a release build and in a sanitized one.
+- **Optimization.** The `inline-calls` pass leaves a function as written when inlining could take its code past the lowering limit; only `--stats` step counts show the difference.
+
 ## Standard library completion and its exceptions
 
 Neura 0.3.1 completes the first networking slice in `Std.Net.Core`, `Dns`, `Socket` and `Tls`. The release notes list the deferred cryptography providers below.
