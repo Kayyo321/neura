@@ -287,15 +287,16 @@ def ending_error_replays(neura, certificate, key, root):
     print("PASS ending-error: without tasks, a TLS read answered 15 is refused")
 
 
-def expired_shutdown(neura, certificate, key, root):
-    """A write shutdown whose deadline has passed (loopback/shutdown-expired.nra, an adopted stream, so the
-    overlapped service): the socket takes the close_notify at once, so the shutdown sends it and succeeds, and the
-    client reads a close_notify. Before, the shutdown failed TimedOut without trying, and the connection then
+def expired_shutdown(neura, certificate, key, root, mode):
+    """A write shutdown whose deadline has passed (loopback/shutdown-expired.nra), on an adopted stream (mode
+    "adopt", the overlapped service) or an accepted one ("accept", the direct service): the socket takes the
+    close_notify at once, so the shutdown sends it and succeeds, the client reads a close_notify, and the stream
+    still reads what the client sent. Before, the shutdown failed TimedOut without trying, and the connection then
     ended with no close_notify, which the client saw as an end of the connection in violation of the protocol."""
     image = root / "shutdown-expired.nvr"
     run([str(neura), "build", str(pathlib.Path(__file__).with_name("loopback") / "shutdown-expired.nra"), "-o",
          str(image)])
-    server = subprocess.Popen([str(neura), "run", str(image), "--", str(certificate), str(key)],
+    server = subprocess.Popen([str(neura), "run", str(image), "--", str(certificate), str(key), mode],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         address = server.stdout.readline().strip()
@@ -304,6 +305,7 @@ def expired_shutdown(neura, certificate, key, root):
         context = ssl.create_default_context(cafile=str(certificate))
         raw = socket.create_connection((host, int(port)), timeout=10)
         with context.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False) as connection:
+            connection.sendall(b"ping")
             try:
                 received = connection.recv(1)
             except ssl.SSLEOFError as error:
@@ -313,8 +315,10 @@ def expired_shutdown(neura, certificate, key, root):
     finally:
         if server.poll() is None:
             server.kill()
-    assert server.returncode == 0 and output.splitlines() == ["shutdown: Ok", "done"], (output, error)
-    print("PASS a write shutdown whose deadline has passed still sends its close_notify")
+    assert server.returncode == 0 and output.splitlines() == ["shutdown: Ok", "read: 4 bytes", "done"], \
+        (mode, output, error)
+    print(f"PASS {mode}: a write shutdown whose deadline has passed still sends its close_notify, and the stream "
+          "still reads")
 
 
 def h2_timeouts_server(neura, certificate, key, root):
@@ -410,7 +414,8 @@ def main():
         buffered_server(runner, args.openssl, certificate, key, client_certificate, client_key)
         handoff_server(args.neura, args.openssl, certificate, key, root)
         ending_error_replays(args.neura, certificate, key, root)
-        expired_shutdown(args.neura, certificate, key, root)
+        expired_shutdown(args.neura, certificate, key, root, "adopt")
+        expired_shutdown(args.neura, certificate, key, root, "accept")
         h2_timeouts_server(args.neura, certificate, key, root)
         trace = root / "tls.trace"
         cases = {"round-trip": "pong", "orderly-close": "end", "untrusted": "PermissionDenied",
