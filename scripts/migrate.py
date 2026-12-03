@@ -376,6 +376,11 @@ def verify(options, scratch: Path) -> int:
                                                                           if options.paths else [])],
                          capture_output=True, text=True)
     print(run.stdout, end="")
+    if run.stderr:
+        print(run.stderr, end="", file=sys.stderr)
+    if run.returncode not in (0, 1):
+        print(f"the run on {parent} failed with status {run.returncode}")
+        return 1
     subprocess.run([*git, "add", "-A"], cwd=tree, check=True)
     produced = tree_blobs(subprocess.check_output(["git", "ls-files", "-s"], cwd=tree, text=True))
     wanted = tree_blobs(subprocess.check_output(["git", "ls-tree", "-r", commit], cwd=ROOT, text=True))

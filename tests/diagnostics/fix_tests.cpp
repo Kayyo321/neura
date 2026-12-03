@@ -51,6 +51,9 @@ constexpr std::string_view retired_message = "retired test form 'retired_value'"
 // different fixes. `varying_value` stands for such a site: each time
 // lowering meets it, the probe reports it twice, with two different fixes,
 // as a typed fix that depended on an instance's type would be.
+// How many times lowering met `retired_value`, kept paths or not.
+int visits = 0;
+
 void probe(const neura::Expr& expr) {
     if (expr.kind != neura::Expr::Kind::Name) return;
     if (expr.text == "varying_value") {
@@ -80,16 +83,18 @@ void probe(const neura::Expr& expr) {
         return;
     }
     if (expr.text != "retired_value") return;
+    ++visits;
     neura::report_retired_form(
         // The code is any code: the probe is not a language rule.
         neura::Diagnostic(expr.span, std::string(retired_message)).with_code("E0201")
             .suggest("write 'current_value'", expr.span, "current_value", neura::Applicability::MachineApplicable));
 }
 
-// Four uses of `retired_value`: an argument of an overloaded call (ranked
-// speculatively, then lowered again), an argument of a generic call, a
-// closure body passed to an overloaded call (lowered for each candidate),
-// and a plain operand.
+// Four uses of `retired_value`: an argument of an overloaded call, an
+// argument of a generic call, a closure body passed to an overloaded call,
+// and a plain operand. Lowering meets each once: overload ranking lowers
+// only literal arguments speculatively, and a closure's body is not used to
+// choose (Calls030.md).
 constexpr std::string_view program = R"(let program = import:Std.Program;
 
 let pick = func(a: int) -> int => a
@@ -132,15 +137,15 @@ let Main = module:program.Entry (
 
 // A closure whose body fits no candidate of an overloaded call: every path
 // is abandoned, and the call's own error is reported.
+// `typeof` lowers its operand speculatively and, when that fails, reads it
+// as a type; when both fail, the value's error is reported. PLACE is the
+// statement under test.
 constexpr std::string_view abandoned_program = R"(let program = import:Std.Program;
-
-let apply = func(f: func(int) -> int) -> int => f(1)
-    or func(f: func(string) -> int) -> int => f("s");
 
 let Main = module:program.Entry (
     export let.override main = func(args: string[]) -> program.ExitCode {
         let retired_value = 2;
-        let c = apply(func(x) => retired_value + x + true);
+        PLACE
         return program.ExitCode.Ok;
     };
 );
@@ -209,9 +214,11 @@ int retired_suite(const fs::path& directory, const fs::path& library) {
 
     // One run reports every site, each once, although the overloaded call
     // and the closure lower their operands more than once.
+    visits = 0;
     const auto checked = run({"check", "--color=never", name}, neura::cli::check);
     CHECK(checked.status == 1);
     CHECK(count(checked.err, retired_message) == 4);
+    CHECK(visits == 4);
     for (const auto* line : {":13:", ":14:", ":15:", ":16:"}) CHECK(count(checked.err, std::string("retired.nra") + line) == 1);
 
     // A build with a retired form fails and writes no artifact.
@@ -345,15 +352,32 @@ int retired_suite(const fs::path& directory, const fs::path& library) {
     const auto left = read(generic);
     CHECK(count(left, "varying_value") == 2 && count(left, "current_int") == 0 && count(left, "retired_value") == 1);
 
-    // A site on paths that are all abandoned is not reported: the call's
-    // own error is.
+    // Sites met on a speculative path. Kept: `typeof([retired_value])` reads
+    // as a type and as a value; the value lowers and is kept, lowering meets
+    // the site twice, and it is reported once. Abandoned with nothing kept:
+    // neither reading of the operand works, so the value's error is reported
+    // and the site, met once, is not. Abandoned after an error: an operand
+    // of a failed operation is lowered again to see whether it is `any`, and
+    // the site is still reported once, after the error.
     const auto abandoned = directory / "abandoned.nra";
-    write(abandoned, std::string(abandoned_program));
-    const auto none_kept = run({"check", "--color=never", abandoned.string()}, neura::cli::check);
-    CHECK(none_kept.status == 1);
-    CHECK(count(none_kept.err, retired_message) == 0);
-    CHECK(count(none_kept.err, "error[E0409]") == 1);
-    if (count(none_kept.err, retired_message) != 0 || none_kept.status != 1) std::cout << none_kept.err;
+    const auto with = [&](std::string_view place) {
+        std::string text(abandoned_program);
+        text.replace(text.find("PLACE"), 5, place);
+        write(abandoned, text);
+        visits = 0;
+        return run({"check", "--color=never", abandoned.string()}, neura::cli::check);
+    };
+    const auto kept = with("let t = typeof([retired_value]);");
+    CHECK(kept.status == 1 && visits == 2 && count(kept.err, retired_message) == 1);
+    if (visits != 2) std::cout << visits << '\n' << kept.err;
+    const auto none_kept = with("let t = typeof([retired_value, missing]);");
+    CHECK(none_kept.status == 1 && visits == 1 && count(none_kept.err, retired_message) == 0);
+    CHECK(count(none_kept.err, "error[") == 1 && count(none_kept.err, "error[E0304]") == 1);
+    if (visits != 1 || count(none_kept.err, retired_message) != 0) std::cout << visits << '\n' << none_kept.err;
+    const auto again = with("let t = retired_value + true;");
+    CHECK(again.status == 1 && visits == 2 && count(again.err, retired_message) == 1);
+    CHECK(in_order(again.err, {"error[E04", std::string(retired_message)}));
+    if (visits != 2) std::cout << visits << '\n' << again.err;
 
     // check --fix applies every site's fix in one round and the result checks.
     write(file, source(""));
