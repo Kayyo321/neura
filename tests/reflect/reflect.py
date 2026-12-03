@@ -14,6 +14,7 @@ and the round trip survive the boundary.
 Usage: reflect.py <neura>
 """
 import pathlib
+import platform
 import subprocess
 import sys
 import tempfile
@@ -183,6 +184,81 @@ let App = module:program.Entry (
                         self.assertNotEqual(result.returncode, 0)
                         self.assertEqual(result.stdout, 'before\n')
                         self.assertIn(message, result.stderr)
+
+    def test_dynamic_access_beside_function_types_in_every_tier(self):
+        # Before, a class with a function-typed field or a method with a function in its signature made the whole
+        # program fail to build ("type ... is not assignable to type ...") once it read a field or invoked a method
+        # dynamically, as every program that imports Std.Ui did. The other members read, write and invoke; a read of
+        # the function field and an invoke of the method that takes and returns a function trap naming them.
+        source = '''let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let types = import:Std.Reflect.Type.TypeDescriptor;
+let variants = import:Std.Reflect.Dynamic.Variant;
+{ui}
+let Shape = class (
+    export let callback: func() -> void = new func {{}};
+    export let number: int32 = 1;
+    export let apply = func(f: func(int32) -> int32) -> func(int32) -> int32 => f;
+    export let twice = func(n: int32) -> int32 => n * 2;
+    export let init = func {{}};
+);
+let App = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {{
+        last shape = variants.of(new Shape());
+        console.print_line("number " + shape.field_named("number").to_string());
+        console.print_line("twice " + shape.invoke_named("twice", new([variants.of(3 as int32)])).to_string());
+        shape.set_field_named("number", variants.of(5 as int32));
+        console.print_line("set " + shape.field_named("number").to_string());
+        console.print_line("callback dynamic " + types.of<Shape>().field("callback").dynamic.to_string() +
+            ", apply invocable " + types.of<Shape>().method("apply").invocable.to_string());
+        if (args.length > 0 && args[0] == "read") {{
+            let read = shape.field_named("callback");
+        }} else {{
+            let result = shape.invoke_named("apply", new);
+        }}
+        console.print_line("after");
+        return program.ExitCode.Ok;
+    }};
+);
+'''
+        stdout = 'number 1\ntwice 6\nset 5\ncallback dynamic false, apply invocable false\n'
+        traps = {'read': 'reflection: a value of type func() -> void cannot be held dynamically',
+                 'invoke': 'reflection: method apply of Shape cannot be invoked dynamically'}
+        eager = {'NEURA_TIER_EAGER': '1'}
+        verify = {**eager, 'NEURA_TIER3_VERIFY': '1'}
+        modes = {'tier 0': (['--tier=0', '--jit=off'], {}),
+                 'tier 1': (['--tier=1', '--jit=off'], eager),
+                 'tier 2 interpreter': (['--tier=2', '--jit=off'], eager),
+                 'tier 3 interpreter': (['--tier=2', '--jit=off'], {**verify, 'NEURA_TIER3': 'interp'})}
+        native = sys.platform == 'linux' and platform.machine().lower() in ('x86_64', 'amd64')
+        if native:
+            modes['tier 2 native'] = (['--tier=2', '--jit=on'], eager)
+            modes['tier 3 native'] = (['--tier=2', '--jit=on'], {**verify, 'NEURA_TIER3': 'native'})
+
+        def execute(command, env, cwd):
+            return subprocess.run(command, capture_output=True, text=True, timeout=300, cwd=cwd,
+                                  env={'NEURA_GPU': 'off', 'NEURA_TIER3': 'off', 'PATH': '/usr/bin:/bin', **env})
+
+        for linked, ui in (('alone', ''), ('with Std.Ui', 'let ui = import:Std.Ui;')):
+            with tempfile.TemporaryDirectory() as scratch:
+                directory = pathlib.Path(scratch)
+                (directory / 'shape.nra').write_text(source.format(ui=ui))
+                result = run('build', 'shape.nra', '-o', 'shape.nvr', cwd=directory)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                commands = {mode: ([str(NEURA), 'run', '--runtime=off', *flags, 'shape.nvr', '--'], env)
+                            for mode, (flags, env) in modes.items()}
+                if native:
+                    result = run('build', '--native', 'shape.nvr', '-o', 'shape', cwd=directory)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    commands['native executable'] = ([str(directory / 'shape')],
+                                                     {**verify, 'NEURA_TIER3': 'native'})
+                for mode, (command, env) in commands.items():
+                    for case, message in traps.items():
+                        with self.subTest(program=linked, mode=mode, case=case):
+                            result = execute([*command, case], env, directory)
+                            self.assertNotEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(result.stdout, stdout)
+                            self.assertIn(message, result.stderr)
 
     def test_builds_are_deterministic(self):
         with tempfile.TemporaryDirectory() as scratch:
