@@ -97,6 +97,38 @@ class ReflectBoundaryTests(unittest.TestCase):
                             self.assertEqual(result.returncode, 0, result.stderr)
                             self.assertEqual(result.stdout, expected.read_text())
 
+    def test_reading_a_function_value_dynamically_traps(self):
+        # Before, a program whose universe had a function-typed field or element did not build when it read any
+        # field or element dynamically; now it builds, and only the read of the function value traps.
+        source = '''let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let variants = import:Std.Reflect.Dynamic.Variant;
+let Button = class (
+    export last press: func() -> int32;
+    export let init = func(press: func() -> int32) => set;
+);
+let App = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        console.print_line("before");
+        let read = variants.of(new Button(func -> int32 => 1)).field_named("press");
+        console.print_line("after");
+        return program.ExitCode.Ok;
+    };
+);
+'''
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = pathlib.Path(scratch)
+            (directory / 'press.nra').write_text(source)
+            result = run('build', 'press.nra', '-o', 'press.nvr', cwd=directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for tier in ([], ['--tier=0']):
+                with self.subTest(tier=tier):
+                    result = run('run', *tier, 'press.nvr', cwd=directory)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, 'before\n')
+                    self.assertIn('reflection: a value of type func() -> int32 cannot be held dynamically',
+                                  result.stderr)
+
     def test_builds_are_deterministic(self):
         with tempfile.TemporaryDirectory() as scratch:
             for source in sorted(PROGRAMS.glob('*.nra')):

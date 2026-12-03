@@ -639,6 +639,12 @@ private:
         return !boxed(type) || boxes_.contains(k);
     }
 
+    // A function type: an object of a `$signature` class (Kind::Function).
+    bool function_type(const IrType& type) const {
+        return type.kind == TypeKind::Object && valid(type.symbol) &&
+               symbol(type.symbol).name.starts_with("$signature");
+    }
+
     bool boxed(const IrType& type) const {
         if (type.kind == TypeKind::Object) return false;
         return !any_tag(type).has_value();
@@ -1074,6 +1080,17 @@ private:
     // The value `node` of `type` as an any: packed, or in a new box.
     IrNode pack(IrNode node, const IrType& type, SymbolId owner) {
         if (type.kind == TypeKind::Any) return node;
+        if (function_type(type)) {
+            // An any never holds a function value (E0492). A dynamic read of
+            // a field, an element or a result of function type traps; the
+            // program's own packing of one is refused when it is compiled.
+            auto scoped = make(IrOp::ScopedValue, span_, any_type);
+            scoped.body.push_back(with(make(IrOp::Discard, span_), {std::move(node)}));
+            scoped.body.push_back(trap("reflection: a value of type " + describe(type).name +
+                                       " cannot be held dynamically"));
+            scoped.body.push_back(with(make(IrOp::AnyPack, span_, any_type), {root_nil()}));
+            return scoped;
+        }
         if (!boxed(type)) return with(make(IrOp::AnyPack, span_, any_type), {std::move(node)});
         const auto k = ord_or_any(type);
         if (k < 0 || !boxes_.contains(k))
