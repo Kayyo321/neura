@@ -823,7 +823,11 @@ std::vector<ParsedFile> read_sources_impl(const std::vector<fs::path>& files, co
                     libraries.push_back(path_name(fs::canonical(path)));
                 }
                 const auto module = import->text.substr(2);
-                auto generated = header;
+                // A virtual path that no checkout, header directory or machine
+                // can change: the header's directories stay in the name (two
+                // headers of one name stay apart) under <c-import>, which the
+                // source map treats as synthetic like <anonymous class ...>.
+                auto generated = fs::path(c_import_directory) / header.relative_path();
                 generated += "." + module + ".nra";
                 if (!c_imports->sources.contains(generated)) {
                     if (!first_import) continue;

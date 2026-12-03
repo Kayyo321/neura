@@ -27,6 +27,7 @@ import re
 import selectors
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -38,6 +39,10 @@ CASES = ("round-trip", "mutual", "wrong-hostname", "wrong-ca", "missing-client-c
          "idle-read", "receive-error",
          "client-timeout", "server-timeout", "denied-net", "openssl-server", "openssl-client",
          "key-update", "key-update-drop", "key-update-reorder")
+# The cases that drive OpenSSL's command-line tool interactively, through a pipe on its standard input.
+INTERACTIVE_OPENSSL = ("openssl-server", "openssl-client", "key-update", "key-update-drop", "key-update-reorder")
+# A probe of a reduced openssl-server interop; it runs by default on Windows only and never fails the test.
+PROBE = "openssl-server-reduced"
 
 
 # RFC 8446 section 4.1.3: the ServerHello random that marks a HelloRetryRequest.
@@ -83,9 +88,10 @@ def run(command, **options):
 class Peer:
     """Drain both pipes while allowing bounded, ordered protocol-marker reads."""
 
-    def __init__(self, command):
+    def __init__(self, command, stdin=subprocess.PIPE):
         self.command = command
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.started = time.monotonic()
+        self.process = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True, bufsize=1)
         self.output = {"stdout": [], "stderr": []}
         self.queues = {name: queue.Queue() for name in self.output}
@@ -123,6 +129,7 @@ class Peer:
         if hasattr(self, "related"):
             diagnostic["other-peer"] = self.related.diagnostic()
         diagnostic["commands"] = self.commands[-8:]
+        diagnostic["seconds-since-start"] = round(time.monotonic() - self.started, 2)
         if hasattr(self, "relay"):
             diagnostic["relay"] = self.relay.snapshot()
         return diagnostic
@@ -160,7 +167,8 @@ class Peer:
         for thread in self.threads:
             thread.join(timeout=2)
         for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
-            stream.close()
+            if stream:
+                stream.close()
 
 
 class Relay:
@@ -278,7 +286,17 @@ class Relay:
                     selected.register(sock, selectors.EVENT_READ, side)
                 while not self.stopped.is_set():
                     for key, _ in selected.select(0.05):
-                        data, sender = key.fileobj.recvfrom(65535)
+                        try:
+                            data, sender = key.fileobj.recvfrom(65535)
+                        except ConnectionResetError:
+                            # Windows reports the ICMP port-unreachable of an earlier send (the
+                            # peer's socket is closed or not open yet) as a WSAECONNRESET on this
+                            # socket's next receive (Python does not expose SIO_UDP_CONNRESET to
+                            # turn that off). It says a datagram was lost, not that the relay
+                            # failed: count it and go on.
+                            with self.lock:
+                                self.events["reset"] += 1
+                            continue
                         assert sender[0] == "127.0.0.1", sender
                         with self.lock:
                             side = key.data
@@ -296,7 +314,11 @@ class Relay:
 
     def snapshot(self):
         with self.lock:
-            return {"events": dict(self.events), "packets": list(self.packets), "held": self.held is not None}
+            # events holds the datagram counts per direction (packets-0 enter at the
+            # client's endpoint, packets-1 at the server's) and the endpoints and
+            # destinations show whether the relay and the peers agree on addresses.
+            return {"events": dict(self.events), "packets": list(self.packets), "held": self.held is not None,
+                    "endpoints": [self.endpoint(0), self.endpoint(1)], "destinations": list(self.destinations)}
 
     def close(self):
         self.stopped.set()
@@ -475,6 +497,11 @@ def openssl_server(runner, openssl, certificates):
         accepted = server.expect("ACCEPT 127.0.0.1:", exact=False)
         relay.connect(1, accepted.removeprefix("ACCEPT "))
         client = neura_peer(stack, runner, relay, False, client_cert, client_key, cert)
+        # A failure shows both peers, the relay's datagram counts and addresses, and the time since
+        # the peer started (what separates a slow s_server, a reset socket and an address mismatch).
+        client.related = server
+        client.relay = relay
+        server.relay = relay
         client.expect("READY")
         client.send()
         server.expect(wire_text("ping-one").rstrip("\n"))
@@ -491,11 +518,55 @@ def openssl_server(runner, openssl, certificates):
     print("PASS openssl-server-mutual-round-trip", flush=True)
 
 
+def probe_openssl_server(runner, openssl, certificates):
+    """A reduced openssl-server interop, printed and never failed. OpenSSL's s_server reads a
+    piped standard input before it looks at the socket on Windows (apps/s_server.c, has_stdin_waiting and
+    raw_read_stdin), so nothing can be typed to it there: this starts it with -quiet and standard input at
+    end of file from the start (-quiet prints no ACCEPT line, so the port is chosen here). Mutual
+    authentication is checked by the handshake itself. It prints whether the Neura client's handshake
+    completed, whether s_server printed the client's first ping and whether s_server sent anything after
+    it. s_server -rev and -www do not exist for DTLS, and with end of file on standard input s_server ends
+    after the handshake on Linux (it reads zero bytes and stops), so the ping is not expected to arrive there."""
+    cert, key, client_cert, client_key, _ = certificates
+    started = time.monotonic()
+    report = {"handshake": "no", "printed-ping": "no", "answered": "no"}
+    note = ""
+    try:
+        with contextlib.ExitStack() as stack:
+            relay = Relay()
+            stack.callback(relay.close)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as chooser:
+                chooser.bind(("127.0.0.1", 0))
+                port = chooser.getsockname()[1]
+            server = Peer([str(openssl), "s_server", "-dtls1_3", "-quiet", "-accept", f"127.0.0.1:{port}",
+                           "-naccept", "1", "-cert", str(cert), "-key", str(key), "-CAfile", str(client_cert),
+                           "-Verify", "1", "-verify_return_error"], stdin=subprocess.DEVNULL)
+            stack.callback(server.close)
+            relay.connect(1, f"127.0.0.1:{port}")
+            client = neura_peer(stack, runner, relay, False, client_cert, client_key, cert)
+            client.related = server
+            client.relay = relay
+            server.relay = relay
+            client.expect("READY")
+            report["handshake"] = "yes"
+            before = relay.snapshot()["events"].get("packets-1", 0)
+            client.send()
+            time.sleep(2)
+            if relay.snapshot()["events"].get("packets-1", 0) > before:
+                report["answered"] = "yes"
+            if any(wire_text("ping-one").rstrip("\n") in line for line in server.output["stdout"]):
+                report["printed-ping"] = "yes"
+            note = f" | s_server stderr: {server.output['stderr'][-5:]}, exited: {server.process.poll()}"
+    except BaseException as failure:  # noqa: BLE001 - a probe reports everything and never fails
+        note = f" | stopped: {str(failure)[:900]!r}"
+    print(f"PROBE {PROBE}: {report} after {time.monotonic() - started:.1f} s{note}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--neura", type=pathlib.Path, required=True)
     parser.add_argument("--openssl", type=pathlib.Path, required=True)
-    parser.add_argument("--case", action="append", choices=CASES,
+    parser.add_argument("--case", action="append", choices=CASES + (PROBE,),
                         help="run only the selected case; repeat to select several")
     args = parser.parse_args()
     assert re.match(r"OpenSSL 4\.1\.0\b", run([str(args.openssl), "version"])), "requires pinned OpenSSL 4.1.0"
@@ -519,7 +590,15 @@ def main():
         runner = [str(args.neura), "run", str(image)]
         certificates = cert, key, client_cert, client_key, wrong_ca
         for case in args.case or CASES:
-            if case in {"client-timeout", "server-timeout"}:
+            if sys.platform == "win32" and case in INTERACTIVE_OPENSSL:
+                # OpenSSL's s_server and s_client on Windows read a piped standard input before they look at
+                # the socket (apps/s_server.c, has_stdin_waiting and raw_read_stdin), so the tool cannot be
+                # driven interactively through a pipe: a Windows test exception (docs/ContinuousIntegration.md).
+                print(f"SKIP: public-{case}: OpenSSL's tool cannot be driven through a pipe on Windows", flush=True)
+                continue
+            if case == PROBE:
+                probe_openssl_server(runner, args.openssl, certificates)
+            elif case in {"client-timeout", "server-timeout"}:
                 timeout(runner, certificates, case == "server-timeout")
             elif case == "denied-net":
                 denied = run(runner + ["--deny-net", "--", "client", "127.0.0.1:9", "", "", str(cert),
@@ -533,6 +612,8 @@ def main():
                                drop=case == "key-update-drop", reorder=case == "key-update-reorder")
             else:
                 pair(runner, root, certificates, case, record=case == "round-trip")
+        if sys.platform == "win32" and not args.case:
+            probe_openssl_server(runner, args.openssl, certificates)
 
 
 if __name__ == "__main__":

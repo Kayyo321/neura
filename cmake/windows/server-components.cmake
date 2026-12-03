@@ -17,7 +17,9 @@ macro(neura_windows_server_tls)
     target_include_directories(neura_server_tls PUBLIC "${PROJECT_SOURCE_DIR}/src")
     target_link_libraries(neura_server_tls PRIVATE neura_server_http neura_openssl PUBLIC neura_platform ws2_32)
     neura_target_defaults(neura_server_tls)
-    target_compile_definitions(neura_server_listeners PRIVATE NEURA_SERVER_TLS_ENABLED)
+    # PUBLIC: neura-server-host (server_host.cpp) tests the macro too, to refuse
+    # --tls-listen in a build without the adapter, and links this library.
+    target_compile_definitions(neura_server_listeners PUBLIC NEURA_SERVER_TLS_ENABLED)
     target_link_libraries(neura_server_listeners PRIVATE neura_server_tls)
 endmacro()
 
@@ -60,6 +62,11 @@ macro(neura_windows_server_http2)
     add_library(neura_nghttp2 INTERFACE)
     target_include_directories(neura_nghttp2 INTERFACE "${NEURA_NGHTTP2_INCLUDE_DIR}")
     target_compile_definitions(neura_nghttp2 INTERFACE NGHTTP2_STATICLIB)
+    # NGHTTP2_NO_SSIZE_T removes the deprecated API whose callbacks are declared
+    # with ssize_t, which MSVC's <sys/types.h> does not define; Neura uses only
+    # the replacements (the *2 and nghttp2_ssize forms). The POSIX build sets
+    # it too (CMakeLists.txt), so a deprecated call cannot return unseen.
+    target_compile_definitions(neura_nghttp2 INTERFACE NGHTTP2_NO_SSIZE_T)
     target_link_libraries(neura_nghttp2 INTERFACE "${NEURA_NGHTTP2_LIBRARY}" ws2_32)
     target_link_libraries(neura_nvm PRIVATE neura_nghttp2)
     target_compile_definitions(neura_nvm PRIVATE NEURA_NVM_HTTP2)

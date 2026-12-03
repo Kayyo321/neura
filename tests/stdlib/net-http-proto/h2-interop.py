@@ -116,6 +116,14 @@ def our_client_against_our_server(args, server_image, mode_args, client_args, la
         print(f"PASS our client against our server over {label}")
 
 
+def write_out(text):
+    """A -w argument no shell or C runtime rewrites: @file holding the format (a Cygwin curl brace-expands
+    "%{http_version}" when it rebuilds its arguments on Windows)."""
+    path = pathlib.Path(tempfile.mkdtemp(prefix="curl-format-")) / "format"
+    path.write_bytes(text.encode())
+    return "@" + path.as_posix()
+
+
 def curl_against_our_server(args, server_image, certificate, key):
     curl = shutil.which("curl")
     features = run([curl, "--version"]).decode() if curl else ""
@@ -123,14 +131,15 @@ def curl_against_our_server(args, server_image, certificate, key):
         print("SKIP curl: not installed with HTTP/2")
         return
     with Server([args.neura, "run", str(server_image), "--", "h2c"]) as server:
-        got = run([curl, "-s", "--http2-prior-knowledge", "-w", " %{http_version}", f"http://{server.address}/hello"])
+        got = run([curl, "-s", "--http2-prior-knowledge", "-w", write_out(" %{http_version}"),
+                   f"http://{server.address}/hello"])
         assert got == b"hello 2", got
         echoed = run([curl, "-s", "--http2-prior-knowledge", "--data-binary", "@-", f"http://{server.address}/echo"],
                      stdin=b"q" * 70000)
         assert echoed == b"q" * 70000, len(echoed)
         print("PASS curl h2c against our server")
     with Server([args.neura, "run", str(server_image), "--", "tls", str(certificate), str(key)]) as server:
-        got = run([curl, "-s", "--http2", "--cacert", str(certificate), "-w", " %{http_version}",
+        got = run([curl, "-s", "--http2", "--cacert", str(certificate), "-w", write_out(" %{http_version}"),
                    "--connect-to", f"localhost:{server.port}:{server.address}", f"https://localhost:{server.port}/hello"])
         if got == b"hello 2":
             print("PASS curl over TLS with ALPN h2 against our server")
