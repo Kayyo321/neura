@@ -1,0 +1,34 @@
+// Library generics that do not keep or return a T they are given, or return only what they built, accept a type
+// that holds a borrow: ArrayList, HashSet, ArrayDeque, LinkedList, Cell.of and Optional.map (review lang-m2b s02,
+// s05, s20).
+let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let lists = import:Std.Collections.ArrayList;
+let sets = import:Std.Collections.HashSet;
+let deques = import:Std.Collections.ArrayDeque;
+let linked = import:Std.Collections.LinkedList;
+let cell = import:Std.Core.Cell;
+let optional = import:Std.Core.Optional;
+
+let S = enum (Empty, Borrow(&int));
+
+let peek = func(s: S) -> int => match (s) {
+    S.Borrow(value) => value,
+    S.Empty => 0,
+};
+
+let total: int = 5;
+
+let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let list = lists.create<S>();
+        let set = sets.create<S>();
+        let deque = deques.create<S>();
+        let chain = linked.create<S>();
+        let kept = cell.of<S>(S.Borrow(total));
+        let maybe = optional.Optional<S>.Some(S.Borrow(total));
+        console.print_line(optional.value_or<int>(optional.map<S, int>(maybe, peek), 0).to_string());
+        console.print_line(peek(kept.value).to_string());
+        return program.ExitCode.Ok;
+    };
+);

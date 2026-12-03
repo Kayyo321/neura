@@ -73,7 +73,20 @@ Local and global reference declarations require initializers. Static reference f
 
 A constructor can bind a field in separate branches. Binding for the first time inside a loop body or step is rejected, as is an assignment reached with the field bound on only some paths. Direct reads of a field before binding are errors.
 
-A borrow of a local or value parameter is valid within the binding's activation region. A call can use that borrow if its parameter does not retain it. Returning the borrow, storing it in a heap field, or capturing it in an escaping closure is [E0452](../diagnostics/E0452.md). A function returning `&T` can return a borrow of a global, static field, or field of an explicitly constructed owner. A field borrow keeps its owner reachable for collection. After explicit destruction of that owner, accessing the borrow traps with `invalid reference handle`. Reading an uninitialized referent also traps. Primitive references are unavailable as generic type arguments. See [primitive-references.nra](../../examples/types/primitive-references.nra).
+A borrow of a local or value parameter is valid within the binding's activation region. A call can use that borrow if its parameter does not retain it. Returning the borrow, storing it in a heap field, or capturing it in an escaping closure is [E0452](../diagnostics/E0452.md). A value that holds a borrow, in an enum payload, a tuple element or an array element at any depth, obeys the same rules as the borrow itself. For a borrow of a local or value parameter:
+
+- **Allowed:** using the value in the borrow's own block or an inner one, assigning it to a binding of that block, and passing it to a named function that neither keeps nor returns it.
+- **E0452:**
+  - returning it, including from the function that received it as a parameter;
+  - storing it in a field or a global;
+  - storing it in a list element, or in an element of an array of an outer block;
+  - assigning it to a binding of an outer block;
+  - keeping it in the boxed payload of a [recursive enum](#recursive-enums), even within its frame;
+  - capturing it in an escaping closure or a task;
+  - passing it to a closure, a function value or a generic function that may keep or return it, even within its frame.
+- **Library generics:** a generic that keeps or returns its type argument cannot be instantiated with a type that holds a borrow, even when only borrows of globals are stored. `HashMap<int, S>`, `IntMap<S>` and `value_or<S>` are E0452 at the program's use, as `HashMap<int, int[]>` is E0451. `ArrayList<S>`, `Cell.of<S>` and `Optional.map` are accepted.
+
+A borrow of a global, a static field or a field of a long-lived owner may be kept and returned. A function returning `&T` can return a borrow of a global, static field, or field of an explicitly constructed owner. A field borrow keeps its owner reachable for collection. After explicit destruction of that owner, accessing the borrow traps with `invalid reference handle`. Reading an uninitialized referent also traps. Primitive references are unavailable as generic type arguments. See [primitive-references.nra](../../examples/types/primitive-references.nra).
 
 ## Tuples
 
@@ -778,7 +791,12 @@ each level it visits, so a value deeper than the frame limit (`--max-frames`,
 
 A box is heap storage, so a boxed payload cannot keep an array, a global one
 included: that is [E0451](../diagnostics/E0451.md) at the construction, as for
-a class field. A list is the owned alternative. A class or a list still links values by reference where sharing is
+a class field. A list is the owned alternative. Nor can a boxed payload keep a
+borrow (`&T`) of a local or value parameter, even one used only in its frame
+([E0452](../diagnostics/E0452.md)): a recursive enum holds borrows of locals
+only in payloads that are not boxed, so a list or tree of borrowed elements
+borrows from globals or fields of a long-lived owner, or holds the values
+themselves. A class or a list still links values by reference where sharing is
 wanted. A generic enum whose payload instantiates it with ever larger type
 arguments, such as `Node(E<[T, T]>)` inside `E<T>`, has no finite set of
 instances and is [E0808](../diagnostics/E0808.md). A recursive enum crosses

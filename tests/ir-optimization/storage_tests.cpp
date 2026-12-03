@@ -5,6 +5,7 @@
 // declarations, the body trees and the summaries. The raw IR fixtures can
 // contain escapes that a normal source build rejects.
 #include "cli/source_loader.hpp"
+#include "neura-ir/lifetime.hpp"
 #include "neura-ir/reference_storage.hpp"
 #include "neura-ir/specialize.hpp"
 #include "neura-ir/storage.hpp"
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -640,6 +642,217 @@ NEURA_TEST(structure, boxed_payload_check_fails_closed_on_an_unreadable_order) {
         stopped = std::string(error.what()).find("unreadable payload order") != std::string::npos;
     }
     check(stopped, "an unreadable payload order of a boxed construct is an internal error");
+}
+
+// -- The walks over enum payloads, against a naive fixpoint ---------------------
+
+// A random program of up to eight enums, some generic, whose payloads are
+// scalars, primitive references, arrays, lists, classes, tuples, type
+// parameters and other enums with type arguments. Half are dense: mostly
+// enums, with an occasional array or reference.
+struct StoragePrograms {
+    std::mt19937 random;
+    bool dense = false;
+    SymbolId cls = no_symbol;
+
+    std::size_t below(std::size_t n) { return std::uniform_int_distribution<std::size_t>(0, n - 1)(random); }
+
+    IrType enum_of(const IrProgram& program, const std::vector<SymbolId>& enums,
+                   const std::vector<SymbolId>& parameters, int depth) {
+        const auto target = enums[below(enums.size())];
+        IrType result{TypeKind::Enum, program.symbols[target].name, target, {}};
+        for (std::size_t i = 0; i < program.symbols[target].generics.size(); ++i)
+            result.arguments.push_back(make(program, enums, parameters, depth - 1));
+        return result;
+    }
+
+    IrType make(const IrProgram& program, const std::vector<SymbolId>& enums, const std::vector<SymbolId>& parameters,
+                int depth) {
+        const IrType integer{TypeKind::Integer, "int32", no_symbol, {}};
+        if (depth <= 0) return below(6) == 0 ? IrType{TypeKind::Object, "&int32", no_symbol, {}} : integer;
+        if (dense) {
+            const auto roll = below(24);
+            if (roll == 0) return {TypeKind::Object, "&int32", no_symbol, {}};
+            if (roll == 1) return {TypeKind::Array, "array", no_symbol, {integer}};
+            if (roll == 2 && !parameters.empty()) {
+                const auto parameter = parameters[below(parameters.size())];
+                return {TypeKind::TypeParameter, program.symbols[parameter].name, parameter, {}};
+            }
+            return enum_of(program, enums, parameters, depth);
+        }
+        switch (below(12)) {
+        case 0: return integer;
+        case 1: return {TypeKind::Object, "&int32", no_symbol, {}};
+        case 2: return {TypeKind::Array, "array", no_symbol, {make(program, enums, parameters, depth - 1)}};
+        case 3: return {TypeKind::List, "list", no_symbol, {make(program, enums, parameters, depth - 1)}};
+        case 4: return {TypeKind::Object, "Box", cls, {}};
+        case 5:
+            return {TypeKind::Tuple, "tuple", no_symbol,
+                    {make(program, enums, parameters, depth - 1), make(program, enums, parameters, depth - 1)}};
+        case 6:
+        case 7:
+            if (!parameters.empty()) {
+                const auto parameter = parameters[below(parameters.size())];
+                return {TypeKind::TypeParameter, program.symbols[parameter].name, parameter, {}};
+            }
+            return integer;
+        default: return enum_of(program, enums, parameters, depth);
+        }
+    }
+
+    std::pair<IrProgram, std::vector<IrType>> next() {
+        IrProgram program;
+        dense = below(2) == 0;
+        IrSymbol box{};
+        box.kind = SymbolKind::Class;
+        box.name = "Box";
+        program.symbols.push_back(box);
+        cls = 0;
+        std::vector<SymbolId> enums;
+        const auto count = 1 + below(8);
+        for (std::size_t i = 0; i < count; ++i) {
+            IrSymbol item{};
+            item.kind = SymbolKind::Enum;
+            item.name = "E" + std::to_string(i);
+            program.symbols.push_back(item);
+            const auto id = program.symbols.size() - 1;
+            enums.push_back(id);
+            const auto generics = below(3) == 0 ? 1 + below(2) : 0;
+            for (std::size_t g = 0; g < generics; ++g) {
+                IrSymbol parameter{};
+                parameter.kind = SymbolKind::TypeParameter;
+                parameter.name = "T" + std::to_string(g);
+                parameter.owner = id;
+                program.symbols.push_back(parameter);
+                program.symbols[id].generics.push_back(program.symbols.size() - 1);
+            }
+        }
+        for (const auto id : enums) {
+            const auto parameters = program.symbols[id].generics;
+            const auto variants = 1 + below(3);
+            for (std::size_t v = 0; v < variants; ++v) {
+                IrSymbol variant{};
+                variant.kind = SymbolKind::Variant;
+                variant.name = "V" + std::to_string(v);
+                variant.owner = id;
+                for (std::size_t p = below(3); p > 0; --p)
+                    variant.payload_types.push_back(make(program, enums, parameters, 2));
+                program.symbols.push_back(variant);
+            }
+        }
+        std::vector<IrType> questions;
+        for (const auto id : enums) {
+            IrType question{TypeKind::Enum, program.symbols[id].name, id, {}};
+            for (std::size_t i = 0; i < program.symbols[id].generics.size(); ++i)
+                question.arguments.push_back(make(program, enums, {}, 1));
+            questions.push_back(question);
+        }
+        for (std::size_t q = 0; q < 3; ++q) questions.push_back(make(program, enums, {}, 3));
+        return {std::move(program), std::move(questions)};
+    }
+};
+
+// The reference answers: for every enum, mark what its payloads hold, with the
+// marks of the enums they name, and repeat until nothing changes. A type
+// parameter holds nothing; whatever stands for it is a type argument, which
+// is asked about where it is written.
+struct NaiveFacts {
+    std::map<SymbolId, bool> array, reference, frame;
+
+    explicit NaiveFacts(const IrProgram& program) {
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (const auto& item : program.symbols) {
+                if (item.kind != SymbolKind::Variant) continue;
+                for (const auto& payload : item.payload_types) {
+                    const auto mark = [&](std::map<SymbolId, bool>& marks, bool value) {
+                        if (value && !marks[item.owner]) marks[item.owner] = changed = true;
+                    };
+                    mark(array, holds_array(payload));
+                    mark(reference, holds_reference(payload));
+                    mark(frame, frame_owned(payload));
+                }
+            }
+        }
+    }
+
+    bool holds_array(const IrType& type) {
+        if (type.kind == TypeKind::Array) return true;
+        if (type.kind != TypeKind::Tuple && type.kind != TypeKind::Enum) return false;
+        for (const auto& item : type.arguments)
+            if (holds_array(item)) return true;
+        return type.kind == TypeKind::Enum && array[type.symbol];
+    }
+    bool holds_reference(const IrType& type) {
+        if (is_primitive_reference(type)) return true;
+        if (type.kind != TypeKind::Tuple && type.kind != TypeKind::Enum && type.kind != TypeKind::Array) return false;
+        for (const auto& item : type.arguments)
+            if (holds_reference(item)) return true;
+        return type.kind == TypeKind::Enum && reference[type.symbol];
+    }
+    bool frame_owned(const IrType& type) {
+        if (type.kind == TypeKind::Array || is_primitive_reference(type)) return true;
+        if (type.kind != TypeKind::Tuple && type.kind != TypeKind::Enum) return false;
+        for (const auto& item : type.arguments)
+            if (frame_owned(item)) return true;
+        return type.kind == TypeKind::Enum && frame[type.symbol];
+    }
+};
+
+// frame_owned as it was before it read a generic instance's own variants
+// (cf28197e): an enum written with type arguments was answered from them
+// alone. Test-only, to show that the generator reaches that case.
+bool guarded_frame_owned(const IrProgram& program, const IrType& type, std::set<SymbolId>& expanded) {
+    if (type.kind == TypeKind::Array || is_primitive_reference(type)) return true;
+    if (type.kind != TypeKind::Tuple && type.kind != TypeKind::Enum) return false;
+    if (std::ranges::any_of(type.arguments,
+                            [&](const IrType& item) { return guarded_frame_owned(program, item, expanded); }))
+        return true;
+    if (type.kind == TypeKind::Enum && type.symbol < program.symbols.size() && type.arguments.empty() &&
+        expanded.insert(type.symbol).second)
+        for (const auto& item : program.symbols)
+            if (item.kind == SymbolKind::Variant && item.owner == type.symbol &&
+                std::ranges::any_of(item.payload_types, [&](const IrType& payload) {
+                    return guarded_frame_owned(program, payload, expanded);
+                }))
+                return true;
+    return false;
+}
+
+// held_storage (the storage check's walk, decided per group of enums) and
+// frame_owned (the lifetime walk) against the naive fixpoint on seeded random
+// programs. Every answer must agree; the old guarded frame_owned must not.
+NEURA_TEST(structure, payload_walks_agree_with_a_naive_fixpoint) {
+    std::size_t asked = 0, arrays = 0, references = 0, frames = 0, guarded_wrong = 0;
+    for (const unsigned seed : {11u, 12u, 13u, 14u}) {
+        StoragePrograms programs{std::mt19937(seed)};
+        for (int round = 0; round < 2500; ++round) {
+            const auto [program, questions] = programs.next();
+            NaiveFacts naive(program);
+            for (const auto& question : questions) {
+                const auto where = "seed " + std::to_string(seed) + " round " + std::to_string(round);
+                const auto held = held_storage(program, question);
+                const bool array = naive.holds_array(question);
+                const bool reference = naive.holds_reference(question);
+                const bool frame = naive.frame_owned(question);
+                if (held.array != array) fail(where + ": holds_array differs");
+                if (held.reference != reference) fail(where + ": holds_reference differs");
+                if (neura::frame_owned(program, question) != frame) fail(where + ": frame_owned differs");
+                std::set<SymbolId> expanded;
+                guarded_wrong += guarded_frame_owned(program, question, expanded) != frame;
+                ++asked;
+                arrays += array;
+                references += reference;
+                frames += frame;
+            }
+        }
+    }
+    check(asked > 30000, "the comparison asks enough questions");
+    check(arrays > asked / 10 && arrays < asked - asked / 10, "both array answers occur often");
+    check(references > asked / 10 && references < asked - asked / 10, "both reference answers occur often");
+    check(frames > asked / 10 && frames < asked - asked / 10, "both frame answers occur often");
+    check(guarded_wrong >= 50, "the generator reaches generic instances whose own payloads hold frame storage (" +
+                                   std::to_string(guarded_wrong) + " old answers differ)");
 }
 
 } // namespace
