@@ -9,6 +9,7 @@ let registry = import:Std.Reflect.Core.TypeRegistry;
 let spiffe = import:Std.Net.Tls.Spiffe;
 let string_maps = import:Std.Collections.StringMap;
 let builders = import:Std.Core.StringBuilder;
+let channels = import:Std.Concurrent.Channel;
 let test = import:Std.Test;
 let types = import:Std.Reflect.Type.TypeDescriptor;
 let uri = import:Std.Net.Core.Uri;
@@ -21,7 +22,7 @@ let SealTests = module (
         test.assert(types.of<grpc.ServerStream>() != nil);
         test.assert(types.of<string_maps.StringMap<int32>>() != nil);
         for (let name in ["StringBuilder.Seal", "Random.Seal", "Uri.Seal", "Urn.Seal", "Spiffe.Seal", "H2.Seal",
-            "Grpc.Seal", "StringMap.Seal"]) {
+            "Grpc.Seal", "StringMap.Seal", "Channel.Seal"]) {
             test.assert(registry.find_name(name) == nil);
         }
         for (let i: int = 0; i < registry.count(); i++) {
@@ -39,6 +40,16 @@ let SealTests = module (
                 }
             }
             test.assert_equal_int32(1, sealed);
+        }
+    };
+
+    export let test_only_open_makes_a_channel_identity_or_end = func() -> void {
+        // A channel's identity and its three ends take Channel's seal, so reflection cannot wrap a channel
+        // as an end of another element type, or make a closer from a receiving end.
+        for (let described in [types.of<channels.State>(), types.of<channels.Sender<int32>>(),
+            types.of<channels.Receiver<int32>>(), types.of<channels.Closer<int32>>()]) {
+            test.assert_equal_int32(1, described.constructors.length);
+            test.assert_equal_string("?", described.constructors[0].parameters[0].type_name());
         }
     };
 
