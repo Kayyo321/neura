@@ -445,7 +445,8 @@ private:
         if (node.op == IrOp::Allocate) check_allocation(node);
         // A scheduler result whose type the call states (a join, a take, a
         // guard's state, a value passed through, the results of parallel
-        // items) comes only from the library's own bindings (E0710).
+        // items) comes only from the library's own bindings (source cannot
+        // declare one, E0710); a program body that makes one is E0899 here.
         if (node.op == IrOp::SchedulerCall)
             if (const auto operation = scheduler_operation(node.text);
                 operation && (operation->result == 'v' || operation->result == 'a'))
