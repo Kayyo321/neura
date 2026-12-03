@@ -129,6 +129,61 @@ let App = module:program.Entry (
                     self.assertIn('reflection: a value of type func() -> int32 cannot be held dynamically',
                                   result.stderr)
 
+    def test_calls_that_take_or_give_a_function_value_trap(self):
+        # A method that returns a function is not invocable, and an interface method that takes one cannot be
+        # called through a proxy: each call traps naming the method, as the descriptor says.
+        cases = {
+            'invoke': ('''let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let variants = import:Std.Reflect.Dynamic.Variant;
+let Button = class (
+    export last press: func() -> int32;
+    export let init = func(press: func() -> int32) => set;
+    export let handler = func -> func() -> int32 => press;
+);
+let App = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        console.print_line("before");
+        let result = variants.of(new Button(func -> int32 => 1)).invoke_named("handler", new);
+        console.print_line("after");
+        return program.ExitCode.Ok;
+    };
+);
+''', 'reflection: method handler of Button cannot be invoked dynamically'),
+            'proxy': ('''let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let proxies = import:Std.Reflect.Proxy.DynamicProxy;
+let variants = import:Std.Reflect.Dynamic.Variant;
+let Clicks = interface (
+    export let on_click = func(handler: func() -> int32) -> int32;
+);
+let Recorder = class implements proxies.InvocationHandler (
+    export let invoke = func(context: proxies.MethodCallContext) -> variants.Variant => variants.of(1 as int32);
+);
+let App = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let clicks: Clicks = proxies.create<Clicks>(new Recorder());
+        console.print_line("before");
+        let result = clicks.on_click(func -> int32 => 1);
+        console.print_line("after");
+        return program.ExitCode.Ok;
+    };
+);
+''', 'reflection: Clicks.on_click cannot be called through a proxy'),
+        }
+        for name, (source, message) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as scratch:
+                directory = pathlib.Path(scratch)
+                (directory / 'call.nra').write_text(source)
+                result = run('build', 'call.nra', '-o', 'call.nvr', cwd=directory)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for tier in ([], ['--tier=0']):
+                    with self.subTest(tier=tier):
+                        result = run('run', *tier, 'call.nvr', cwd=directory)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, 'before\n')
+                        self.assertIn(message, result.stderr)
+
     def test_builds_are_deterministic(self):
         with tempfile.TemporaryDirectory() as scratch:
             for source in sorted(PROGRAMS.glob('*.nra')):

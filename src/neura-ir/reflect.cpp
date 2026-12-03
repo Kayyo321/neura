@@ -643,6 +643,14 @@ private:
     }
 
     // A function type: an object of a `$signature` class (Kind::Function).
+    // Specialization makes one such layout class per callable type and names
+    // it `$signature<n>`; the set it checks with (`function_layout`) is its
+    // own and is not in the IR, so this pass, like the converter, type_of and
+    // purity, tests the name, which no source declaration can have (`$` is
+    // not an identifier character). A hand-edited `.nir` that gives an
+    // ordinary class such a name makes only reflection treat it as a
+    // function: its fields of that type are not dynamic and a dynamic read
+    // of one traps, while direct use, `equals` included, is unchanged.
     bool function_type(const IrType& type) const {
         return type.kind == TypeKind::Object && valid(type.symbol) &&
                symbol(type.symbol).name.starts_with("$signature");
