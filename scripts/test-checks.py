@@ -831,9 +831,12 @@ def migrate_reading() -> None:
     report = module.Report()
     root = Path("/work")
     report.read("a.nra", 'edit E0201 lib/x.nra:1:10 9+0 ";"\nedit E0201 a.nra:2:10 19+0 ";"\n', root)
-    report.read("b/b.nra", 'edit E0201 ../lib/x.nra:1:10 9+0 ";"\nedit E0201 ../lib/x.nra:1:10 9+0 ";" round=2\n',
-                root / "b")
-    same("migrate: an edit counted once per file, offset and round", str(report.edits), "{'E0201': 3}")
+    report.read("b/b.nra", 'edit E0201 ../lib/x.nra:1:10 9+0 ";" round=2\n', root / "b")
+    # Checked on its own, x.nra has its two edits in one round; from a, the
+    # second in round 2, after the first moved it by one byte.
+    report.read("lib/x.nra", 'edit E0201 x.nra:1:10 9+0 ";"\nedit E0201 x.nra:2:10 30+0 ";"\n', root / "lib")
+    report.read("c.nra", 'edit E0201 lib/x.nra:1:10 9+0 ";"\nedit E0201 lib/x.nra:2:11 31+0 ";" round=2\n', root)
+    same("migrate: an edit counted once per file and offset as read", str(report.edits), "{'E0201': 3}")
     refusal = subprocess.run([sys.executable, str(SCRIPTS / "migrate.py"), "missing-semicolon", "--neura", "neura"],
                              capture_output=True, text=True)
     same("migrate: a demonstration runs only with --dry-run",

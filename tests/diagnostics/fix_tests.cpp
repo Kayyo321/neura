@@ -623,6 +623,14 @@ int options_suite(const fs::path& directory, const fs::path& executable) {
                               neura::cli::check, "let a = 1;\n");
     CHECK(file_too.status == 1 && count(file_too.err, "reads its fragment from standard input") == 1);
 
+    // A fragment whose fix loops (an unterminated html block takes a ';'
+    // at its end in every round) is printed as it was read, with status 1.
+    const std::string open_block = "let ready = html() {\n    <p>Ready</p>\n";
+    const auto looped = run({"check", "--fix", "--syntax-only", "--fix-only=E0201", "--stdin-filepath", "open.nra"},
+                            neura::cli::check, open_block);
+    CHECK(looped.status == 1 && looped.out == open_block);
+    CHECK(count(looped.err, "stopped after 200 rounds with edits left") == 1);
+
     // --fix-library outside the source tree is refused before anything is
     // checked; inside it, it is accepted.
     const auto outside = run({"check", "--fix", "--fix-library", "broken.nra"}, neura::cli::check);

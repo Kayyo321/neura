@@ -601,11 +601,13 @@ int fix_fragment(const Options& options) {
     const auto& name = *options.stdin_filepath;
     std::map<std::string, std::string, std::less<>> texts{
         {name, neura::util::normalize_crlf(std::string(std::istreambuf_iterator<char>(std::cin), {}))}};
+    const auto original = texts.at(name);
     auto& sources = neura::SourceMap::global();
     std::vector<fix::Record> records;
     std::vector<neura::Diagnostic> found;
     constexpr std::size_t bound = 200;
     std::size_t rounds = 0;
+    bool unfinished = false;
     std::vector<fix::Candidate> conflicting;
     for (;;) {
         sources.clear();
@@ -634,11 +636,15 @@ int fix_fragment(const Options& options) {
         }
         auto choice = fix::choose(std::move(candidates));
         conflicting = std::move(choice.conflicting);
-        if (choice.chosen.empty() || rounds == bound) break;
+        if (choice.chosen.empty()) break;
+        if (rounds == bound) {
+            unfinished = true;
+            break;
+        }
         apply_round(choice.chosen, ++rounds, texts, records);
     }
     record_conflicts(conflicting, rounds, records);
-    std::size_t left = conflicting.size();
+    std::size_t left = conflicting.size() + (unfinished ? 1 : 0);
     for (const auto& diagnostic : found) {
         if (!wanted(options, diagnostic)) {
             records.push_back({fix::Record::Kind::Error, std::string(diagnostic.code()), name, diagnostic.span.line,
@@ -655,13 +661,15 @@ int fix_fragment(const Options& options) {
     if (options.fix_dry_run) {
         std::cout << fix::report(std::move(records), rounds, fs::current_path());
     } else {
-        std::cout << texts.at(name);
+        // A fragment whose suggestions loop is printed as it was read.
+        std::cout << (unfinished ? original : texts.at(name));
         for (const auto& record : records) {
             if (record.kind != fix::Record::Kind::Edit)
                 std::cerr << "neura: " << name << ':' << record.line << ':' << record.column << ": "
                           << (record.code.empty() ? std::string("error") : record.code) << ": " << record.text << '\n';
         }
     }
+    if (unfinished) std::cerr << "neura: check --fix stopped after " << bound << " rounds with edits left\n";
     return left == 0 ? 0 : 1;
 }
 

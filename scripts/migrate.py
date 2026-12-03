@@ -10,7 +10,8 @@ kind of file that holds Neura source, so that one commit is one category:
    tree's own library; run from inside the tree, with its own build);
 2. the `.nra` files of tests/, examples/ and templates/, in parallel; a file
    that imports another lets the fix reach it too, so the pass repeats until
-   nothing changes;
+   nothing changes. A UI test whose expectation holds one of the category's
+   codes shows the retired form on purpose and is left alone;
 3. Neura source embedded in tests: CMake bracket arguments (`[=[ ... ]=]`),
    Python triple-quoted strings without escapes, and C++ raw strings. Such
    a literal is edited only when it is Neura by this rule: it lexes and
@@ -24,7 +25,11 @@ kind of file that holds Neura source, so that one commit is one category:
    these files that holds the spelling. Every literal edit is printed with
    its file, line, and both texts;
 4. the ```neura blocks of the Markdown documentation: `check`, `run` and
-   `test` blocks as programs, the others with `--syntax-only`. Running text
+   `test` blocks as programs; the others with `--syntax-only`, and only as
+   a literal is (no other diagnostic, every edit on the retired spelling),
+   so an expression fragment gets no ';'. An `error`, `rejected` or
+   `warning` example shows its diagnostic on purpose and is left alone,
+   and listed when it holds a site. Running text
    is never edited; the lines that mention the retired form (the category's
    `prose` pattern) are listed for the documentation;
 5. then, unless --dry-run, the UI expectations of every area it touched are
@@ -60,6 +65,7 @@ import concurrent.futures
 import dataclasses
 import fnmatch
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -116,9 +122,8 @@ NEURA_HINT = re.compile(r"\b(let|func|import:|class|module|enum)\b")
 @dataclasses.dataclass
 class Report:
     edits: dict[str, int] = dataclasses.field(default_factory=dict)
-    # The places already counted: (file, offset, round), whichever program's
-    # report reaches a file, so an imported file counts once.
-    places: set[tuple[str, str, str]] = dataclasses.field(default_factory=set)
+    # The places already counted: (file, offset as read, code, text).
+    places: set[tuple[str, int, str, str]] = dataclasses.field(default_factory=set)
     changed: set[str] = dataclasses.field(default_factory=set)
     hands: list[str] = dataclasses.field(default_factory=list)
     refused: set[str] = dataclasses.field(default_factory=set)
@@ -127,30 +132,55 @@ class Report:
     literal_edits: list[str] = dataclasses.field(default_factory=list)
     # Literals and lines that hold the retired spelling and are left alone.
     left_alone: list[str] = dataclasses.field(default_factory=list)
+    # Errors of other codes: a stage stops at one, so sites after it are
+    # not seen (many tests fail on purpose).
+    stopped: list[str] = dataclasses.field(default_factory=list)
 
     def read(self, where: str, output: str, base: Path | None = None) -> None:
         """Takes in one `check --fix --dry-run` report.
 
         `base` is the directory the report's paths are relative to, for a
         file in the tree; without it (a block checked as a scratch file)
-        the places are those of `where`.
+        the places are those of `where`. An edit is counted once per file,
+        offset in the text as it was read, code and replacement, whichever
+        program's report reaches the file and in whichever round.
         """
+        edits = []
         for line in output.splitlines():
             kind, _, rest = line.partition(" ")
             if kind == "edit":
-                code, place, span = rest.split(" ")[:3]
+                code, place, span, rest_text = rest.split(" ", 3)
+                text, _, round_ = rest_text.partition(" round=")
                 name = place.rsplit(":", 2)[0]
                 file = str((base / name).resolve()) if base else f"{where}|{name}"
-                round_ = rest.rsplit(" round=", 1)[1] if " round=" in rest else "1"
-                key = (file, span.split("+")[0], round_ + "|" + code)
-                if key in self.places:
-                    continue
-                self.places.add(key)
-                self.edits[code] = self.edits.get(code, 0) + 1
+                offset, length = (int(n) for n in span.split("+"))
+                edits.append((file, int(round_ or 1), offset, length, json.loads(text), code))
             elif kind in ("nofix", "conflict"):
                 self.hands.append(f"{where}: {rest}")
+            elif kind == "error":
+                self.stopped.append(f"{where}: {rest}")
             elif kind == "refused":
                 self.refused.add(f"{where}: {rest}")
+        for file, round_, offset, length, text, code in edits:
+            key = (file, original_offset(edits, file, round_, offset), code, text)
+            if key in self.places:
+                continue
+            self.places.add(key)
+            self.edits[code] = self.edits.get(code, 0) + 1
+
+
+def original_offset(edits: list, file: str, round_: int, offset: int) -> int:
+    """`offset`, in the text of `file` after round_ - 1 rounds, mapped back to the text as read."""
+    for earlier in range(round_ - 1, 0, -1):
+        shift = 0
+        mapped = offset
+        for _, _, at, length, text, _ in sorted(edit for edit in edits if edit[0] == file and edit[1] == earlier):
+            start = at + shift
+            if offset >= start + len(text.encode("utf-8")):
+                mapped -= len(text.encode("utf-8")) - length
+            shift += len(text.encode("utf-8")) - length
+        offset = mapped
+    return offset
 
 
 def load_script(path: Path):
@@ -175,6 +205,18 @@ def skipped(category: Category, path: str) -> bool:
     return any(fnmatch.fnmatch(path, pattern) for pattern in category.skip)
 
 
+def own_test(category: Category, path: str) -> bool:
+    """Whether a UI test expects one of the category's codes: it shows the
+    retired form on purpose, and its expectation would lose it."""
+    if not path.startswith("tests/ui/"):
+        return False
+    expected = (ROOT / path).with_suffix(".stderr")
+    if not expected.is_file():
+        return False
+    text = expected.read_text(encoding="utf-8", errors="replace")
+    return any(f"[{code}]" in text for code in category.codes)
+
+
 def tracked(prefixes: list[str]) -> list[str]:
     output = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT)
     names = sorted(entry.decode("utf-8") for entry in output.split(b"\0") if entry)
@@ -192,7 +234,11 @@ def fix_file(neura: Path, path: str, codes: str, dry_run: bool, library: bool) -
     argument = str(source) if library else source.name
     report = neura_command(neura, [*flags, "--dry-run", argument], cwd).stdout
     if dry_run:
-        return path, report, has_edits(report), cwd
+        # The file would change when an edit is in it; an edit in a file it
+        # imports belongs to that file.
+        here = any((cwd / line.split(" ")[2].rsplit(":", 2)[0]).resolve() == source.resolve()
+                   for line in records(report, "edit"))
+        return path, report, here, cwd
     if has_edits(report):
         neura_command(neura, [*flags, argument], cwd)
     return path, report, source.read_bytes() != before, cwd
@@ -352,7 +398,10 @@ def fix_embedded(neura: Path, path: str, category: Category, dry_run: bool, repo
             source.write_text("".join(pieces) + text[last:], encoding="utf-8")
 
 
-def fix_markdown(neura: Path, path: str, codes: str, dry_run: bool, report: Report, prose: str | None) -> None:
+def fix_markdown(neura: Path, path: str, category: Category, dry_run: bool, report: Report) -> None:
+    codes = ",".join(category.codes)
+    prose = category.prose
+    spelling = re.compile(category.spelling) if category.spelling else None
     module = load_script(ROOT / "scripts" / "check-doc-examples.py")
     source = ROOT / path
     text = source.read_text(encoding="utf-8")
@@ -372,8 +421,22 @@ def fix_markdown(neura: Path, path: str, codes: str, dry_run: bool, report: Repo
         whole = block is not None and block.kind in ("check", "run", "test")
         fixed, found = fix_text(neura, body, "example.nra", codes, whole)
         where = f"{path}:{index + 1}"
-        if any(entry.startswith("error ") for entry in found.splitlines()) and has_edits(found):
-            report.hands.append(f"{where}: a fragment with other errors holds sites; check the edits by hand")
+        sited = records(found, "edit", "nofix", "conflict")
+        # An example of a diagnostic shows the mistake on purpose. A block
+        # that is not a whole program is edited only as a literal is: no
+        # other diagnostic, and every edit on the retired spelling, so that
+        # an expression fragment, which is not a statement, gets no ';'.
+        refusal = None
+        if block is not None and block.kind in ("error", "rejected", "warning"):
+            refusal = f"it is an `example: {block.kind}` block, which shows a diagnostic"
+        elif not whole and records(found, "error"):
+            refusal = "it is a fragment with diagnostics outside the category"
+        elif not whole:
+            refusal = edits_off_spelling(body, found, spelling)
+        if refusal is not None:
+            if sited:
+                report.left_alone.append(f"{where}: left alone: {refusal}")
+            continue
         report.read(where, found)
         if has_edits(found) and fixed is not None and fixed != body:
             new = "\n".join((" " * indent + line) if line else line for line in fixed.split("\n"))
@@ -463,6 +526,8 @@ def main() -> int:
     parser.add_argument("--hand", nargs="*", default=[])
     parser.add_argument("--scratch", type=Path, help="where --verify makes its scratch tree")
     # The tree to rewrite instead of this script's own (used by --verify).
+    parser.add_argument("--list-stopped", action="store_true",
+                        help="list each check that stopped at an error of another code")
     parser.add_argument("--root", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
     if CATEGORIES[options.category].demonstration and not options.dry_run and not options.verify and not options.root:
@@ -496,7 +561,7 @@ def main() -> int:
             report.changed.add(path)
 
     programs = [path for path in files if path.startswith(("tests/", "examples/", "templates/"))
-                and path.endswith(".nra")]
+                and path.endswith(".nra") and not own_test(category, path)]
     for _ in range(1 if options.dry_run else 3):
         before = set(report.changed)
         with concurrent.futures.ThreadPoolExecutor(max_workers=options.jobs) as pool:
@@ -513,7 +578,13 @@ def main() -> int:
             fix_embedded(neura, path, category, options.dry_run, report)
     for path in files:
         if path.endswith(".md") and not path.startswith("wiki/"):
-            fix_markdown(neura, path, codes, options.dry_run, report, category.prose)
+            fix_markdown(neura, path, category, options.dry_run, report)
+
+    if options.dry_run:
+        # The library step comes first, so a real run has already fixed the
+        # library files whose edits a later check would be refused.
+        planned = [str((ROOT / path).resolve()) for path in report.changed if path.startswith("stdlib/")]
+        report.refused = {line for line in report.refused if not any(f" {name} " in line for name in planned)}
 
     if not options.dry_run:
         areas = sorted({str(Path(path).parent) for path in report.changed if path.startswith("tests/ui/")})
@@ -533,6 +604,7 @@ def main() -> int:
     print(f"{len(report.changed)} files {'would change' if options.dry_run else 'changed'}")
     for line in sorted(report.refused):
         print(f"refused: {line}")
+    report.hands = list(dict.fromkeys(report.hands))
     for line in report.hands:
         print(f"needs a hand: {line}")
     for line in report.literal_edits:
@@ -541,11 +613,16 @@ def main() -> int:
         print(f"literal: {line}")
     for line in report.prose:
         print(f"prose: {line}")
+    report.stopped = list(dict.fromkeys(report.stopped))
+    if options.list_stopped:
+        for line in report.stopped:
+            print(f"stopped: {line}")
     needs = bool(report.hands or report.refused)
     print(f"{len(report.hands)} sites or blocks need a hand; {len(report.refused)} refusals; "
           f"{len(report.literal_edits)} literal edits to read; {len(report.left_alone)} literals or lines "
           f"left alone that hold the retired form; "
-          f"{len(report.prose)} prose lines to edit in the documentation phase.")
+          f"{len(report.prose)} prose lines to edit in the documentation phase; "
+          f"{len(report.stopped)} checks stopped at an error of another code.")
     return 1 if needs else 0
 
 
