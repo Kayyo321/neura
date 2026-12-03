@@ -276,6 +276,66 @@ NEURA_TEST(format, a_value_descriptor_of_an_unknown_kind_is_rejected) {
     }
 }
 
+// Gap 14: the FUNC record's result type and result word checks. The production
+// writer refuses an out-of-range or void result type, so those cases patch the
+// bytes of a valid image (the loader has no checksum). An aggregate result is
+// one the writer encodes, so the model carries it.
+NEURA_TEST(format, function_result_types_are_checked_when_the_image_is_read) {
+    // tests/backend/tier/multi-result.nvra: function 2 returns result 6 with
+    // result words [7, 0]; type 4 is void.
+    const auto image = multi_result_image(environment);
+    const auto bytes = nvr::encode(image);
+    const Bytes record = Out().u32(6).u32(2).u32(7).u32(0).bytes;
+    const auto found = std::search(bytes.begin(), bytes.end(), record.begin(), record.end());
+    check(found != bytes.end(), "the result type and words of function 2 are in the encoded bytes");
+    check(std::search(found + 1, bytes.end(), record.begin(), record.end()) == bytes.end(),
+          "and appear exactly once");
+    const auto at = static_cast<std::size_t>(found - bytes.begin());
+    const auto patched = [&](std::size_t offset, std::uint32_t value) {
+        auto other = bytes;
+        for (int i = 0; i < 4; ++i) other[at + offset + i] = static_cast<std::uint8_t>(value >> (8 * i));
+        return other;
+    };
+    check(nvr::load(bytes) == image, "the unpatched image loads");
+
+    expect_rejected(patched(0, 0xffffU), Kind::Invalid, "function result type 65535 is out of range");
+    expect_rejected(patched(0, 4), Kind::Invalid, "a function with several result words has a void first word");
+    expect_rejected(patched(8, 999), Kind::Invalid, "result word type 999 is out of range");
+    expect_rejected(patched(12, 4), Kind::Invalid, "a result word cannot be void");
+
+    // An aggregate as the result type, and as a result word, which the writer
+    // encodes: aggregates.nvra declares aggregate types 10, 11, 12 and 19.
+    const auto large = aggregate_image(environment);
+    std::size_t aggregate = large.types.size();
+    for (std::size_t t = 0; t < large.types.size(); ++t) {
+        if (large.types[t].kind == nvr::TypeKind::Aggregate) {
+            aggregate = t;
+            break;
+        }
+    }
+    check(aggregate < large.types.size(), "the fixture has an aggregate type");
+    std::size_t chosen = large.functions.size();
+    for (std::size_t f = 0; f < large.functions.size(); ++f) {
+        if (large.types[large.functions[f].result_type].kind != nvr::TypeKind::Void &&
+            large.functions[f].more_results.empty()) {
+            chosen = f;
+            break;
+        }
+    }
+    check(chosen < large.functions.size(), "the fixture has a function with one nonvoid result");
+    auto as_result = large;
+    as_result.functions[chosen].result_type = static_cast<std::uint32_t>(aggregate);
+    expect_rejected(nvr::encode(as_result), Kind::Invalid, "an aggregate is not a result type");
+    auto as_word = large;
+    as_word.functions[chosen].more_results = {static_cast<std::uint32_t>(aggregate)};
+    for (auto& block : as_word.functions[chosen].blocks) {
+        for (auto& exit : block.exits) {
+            if (exit.kind == nvr::ExitKind::Return) exit.arguments.push_back(exit.arguments.front());
+        }
+    }
+    expect_rejected(nvr::encode(as_word), Kind::Invalid, "an aggregate is not a result type");
+}
+
 NEURA_TEST(format, assembly_rejects_non_nil_receiver_for_non_object_values) {
     const auto path = environment.source_dir / "tests" / "expressions" / "nil-elision" / "positive.nra";
     const auto good = build_program({path});
@@ -1785,6 +1845,47 @@ export let Main = module:program.Entry (
     }
     if (!invalid) return;
     expect_invalid(*invalid, "unknown append-run kind");
+    // A run's index and end must be its loop's (MemorySafety031.md, gap 33):
+    // each edit below would let a batch append iterations the loop never
+    // makes. Every compiled form above loads.
+    for (std::size_t f = 0; f < image.functions.size(); ++f) {
+        for (std::size_t b = 0; b < image.functions[f].blocks.size(); ++b) {
+            const auto& exits = image.functions[f].blocks[b].exits;
+            for (std::size_t e = 0; e < exits.size(); ++e) {
+                if (exits[e].kind != nvr::ExitKind::State || exits[e].operation != nvr::StateOp::AppendRun) continue;
+                const auto edited = [&](auto edit) {
+                    auto copy = image;
+                    edit(copy.functions[f], copy.functions[f].blocks[b].exits[e]);
+                    return copy;
+                };
+                // A constant of the bound's type: the image's first int32 constant.
+                const auto constant_of = [&](nvr::Function&, const nvr::Value& v) {
+                    std::uint32_t found = 0;
+                    while (found < image.constants.size() && image.constants[found].type != v.type) ++found;
+                    return nvr::Value{nvr::ValueKind::Constant, v.type, found};
+                };
+                expect_invalid(edited([&](nvr::Function& fn, nvr::Exit& x) { x.arguments[2] = constant_of(fn, x.arguments[2]); }),
+                               "append-run end is not its loop's bound");
+                expect_invalid(edited([](nvr::Function&, nvr::Exit& x) { x.arguments[2] = x.arguments[1]; }),
+                               "append-run end is not its loop's bound");
+                expect_invalid(edited([&](nvr::Function& fn, nvr::Exit& x) { x.arguments[1] = constant_of(fn, x.arguments[1]); }),
+                               "append-run index is not the slot that receives its result");
+                expect_invalid(edited([](nvr::Function&, nvr::Exit& x) { x.result_slot = x.arguments[2].index; }),
+                               "append-run index is not the slot that receives its result");
+                // Another text kind than the loop's shape: other steps per iteration.
+                if (exits[e].immediate >= 2) {
+                    expect_invalid(edited([](nvr::Function&, nvr::Exit& x) { x.immediate = x.immediate == 4 ? 2 : x.immediate + 1; }),
+                                   "append-run kind does not match its loop");
+                }
+                // The latch also writes the end.
+                expect_invalid(edited([](nvr::Function& fn, nvr::Exit& x) {
+                                   auto& latch = fn.blocks[x.resume].exits.front();
+                                   latch.assignments.push_back({x.arguments[2].index, x.arguments[1]});
+                               }),
+                               "append-run end is not its loop's bound");
+            }
+        }
+    }
     check(std::ranges::all_of(seen, [](bool present) { return present; }), "all five list-run forms are emitted");
     fallback.minor_version = nvr::required_minor_version(fallback);
     const auto elementwise = nvr::load(nvr::encode(fallback));
