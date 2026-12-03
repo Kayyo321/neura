@@ -74,6 +74,13 @@ export let HostCalls = module (
     export let stream_read = func(connection: int64, stream: int64, maximum: int, timeout_nanos: int64)
         -> ReadOutcome host("neura.net.quic.stream_read", 1);
 
+    /// @brief Reads a stream under one timeout until it holds `maximum` bytes (1 through 1 MiB) or reaches the
+    /// FIN, when `fill`; otherwise as `stream_read`. Ending 4 marks the FIN after the bytes. A filling read that its
+    /// timeout, a cancel or a failure ends after it consumed bytes answers them with ending 5 and that error
+    /// code; ended by the peer, with endings 1 to 3 after them.
+    export let stream_fill = func(connection: int64, stream: int64, maximum: int, timeout_nanos: int64, fill: bool)
+        -> ReadOutcome host("neura.net.quic.stream_read", 2);
+
     /// @brief Writes bytes to a stream, finishing it after them when `fin`.
     export let stream_write = func(connection: int64, stream: int64, data: uint8[list], fin: bool,
         timeout_nanos: int64) -> WriteOutcome host("neura.net.quic.stream_write", 1);

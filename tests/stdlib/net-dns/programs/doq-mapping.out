@@ -1,0 +1,9 @@
+handshake: TimedOut: DoQ exchange failed: the handshake did not complete within 2 s (127.0.0.1:853)
+alpn: ConnectionReset: DoQ exchange failed: the server selected ALPN "h3" (127.0.0.1:853)
+busy: ConnectionReset: DoQ exchange failed: opening a stream (127.0.0.1:853)
+write-reset: ConnectionReset: DoQ exchange failed: the server reset the stream with application error 4 (127.0.0.1:853)
+write-short: TimedOut: DoQ exchange failed: sent 10 of 35 query bytes within 0.5 s (127.0.0.1:853)
+read-reset: ConnectionReset: DoQ exchange failed: the server reset the stream with application error 9 (127.0.0.1:853)
+read-closed: ConnectionReset: DoQ exchange failed: the connection closed with transport error 10 (127.0.0.1:853)
+cancelled: Cancelled: DoQ exchange failed: reading the reply (127.0.0.1:853)
+valid: reply id 4660, response true
