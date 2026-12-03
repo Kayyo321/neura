@@ -554,8 +554,8 @@ jobs:
           RECIPE: ${{ hashFiles('packaging/server-components.lock.toml', 'packaging/build-server-components.ps1', 'packaging/server-component-keys/*.asc') }}
         run: |
           $compiler = (Get-Item -LiteralPath (Get-Command cl.exe).Source).VersionInfo.FileVersion -replace '[^0-9A-Za-z_.-]', '-'
-          $nasm = if (Get-Command nasm -ErrorAction SilentlyContinue) { 'nasm' } else { 'no-asm' }
-          "key=server-components-windows-x64-$compiler-$nasm-$env:RECIPE" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          # NASM is a pinned input of the lock, so the recipe's hash covers it.
+          "key=server-components-windows-x64-$compiler-$env:RECIPE" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
       - name: Restore the built server components
         id: server-built
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -569,13 +569,25 @@ jobs:
         timeout-minutes: 75
         shell: pwsh
         run: ./packaging/build-server-components.ps1 -Downloads server-downloads -Jobs $env:JOBS $env:NEURA_SERVER_COMPONENTS
-      # Which OpenSSL build this run got: NASM or the no-asm fallback.
-      - name: Report the server components
+      # The components must be OpenSSL assembled by the locked NASM: a
+      # manifest without that openssl-assembler line (a no-asm build, or
+      # another NASM) fails here.
+      - name: Require the NASM build of the server components
         shell: pwsh
         run: |
-          Get-Content -LiteralPath "$env:NEURA_SERVER_COMPONENTS\components.txt"
-          Get-Content -LiteralPath "$env:NEURA_SERVER_COMPONENTS\components.txt" | Select-String '^openssl-assembler' |
-            ForEach-Object { "Server components: $($_.Line)" } | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $manifest = Get-Content -LiteralPath "$env:NEURA_SERVER_COMPONENTS\components.txt"
+          $manifest
+          $lock = Get-Content -Raw -LiteralPath packaging/server-components.lock.toml
+          if ($lock -notmatch '(?s)\[providers\.nasm\][^\[]*?\nversion = "([^"]*)"[^\[]*?\nsha256 = "([0-9a-f]{64})"') {
+            "::error::the lock has no NASM version and SHA-256"
+            exit 1
+          }
+          $expected = "openssl-assembler nasm $($Matches[1]) $($Matches[2])"
+          if ($manifest -notcontains $expected) {
+            "::error::components.txt has no line '$expected'"
+            exit 1
+          }
+          "Server components: $expected" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
       # The server host test's curl cases that need HTTP/2 want a curl that has
       # it. The runner's curls (Windows' own curl.exe and Git's, both Schannel)
       # have none so far. This step only gathers facts and never ends the job: it

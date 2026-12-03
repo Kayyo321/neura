@@ -5,7 +5,8 @@
                --triple TRIPLE --examples DIR
                [--previous FILE] [--require-previous]
                [--size-reference-sdk FILE] [--size-reference-runtime FILE]
-               [--server-components] [--openssl FILE] [--curl FILE]
+               [--server-components --server-manifest FILE] [--openssl FILE]
+               [--curl FILE]
 
   --sdk-archive             neura-sdk-<version>-<triple>.tar.gz
   --runtime-archive         neura-runtime-<version>-<triple>.tar.gz
@@ -27,6 +28,10 @@
                             in share/doc/neura/third-party, and the installed
                             server host must serve HTTPS with HTTP/2 and h2c and
                             refuse a PostgreSQL pool as that limit (check 15)
+  --server-manifest         the components.txt of that server-component build,
+                            required with --server-components: check 15 fails
+                            unless it names OpenSSL as assembled by the NASM
+                            that packaging/server-components.lock.toml pins
   --openssl                 the openssl.exe of the server-component build, which
                             makes check 15's certificate (default: PATH)
   --curl                    a curl with HTTP/2 for check 15, such as Git for
@@ -63,6 +68,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 
 # The tools of each component (docs/design/Products030.md), as
@@ -519,6 +525,15 @@ class Qualification:
         server = self.work / "server"
         server.mkdir()
         reasons = []
+        # The archives must link an OpenSSL assembled by the locked NASM (AES-NI and CLMUL), never a no-asm build.
+        with open(Path(__file__).resolve().parent / "server-components.lock.toml", "rb") as lock_file:
+            nasm = tomllib.load(lock_file)["providers"]["nasm"]
+        assembler = f"openssl-assembler nasm {nasm['version']} {nasm['sha256']}"
+        manifest = self.args.server_manifest
+        if manifest is None:
+            reasons.append("no server component manifest was given (--server-manifest);")
+        elif assembler not in read(manifest).lstrip("\ufeff").splitlines():
+            reasons.append(f"{manifest.name} has no line '{assembler}': OpenSSL was not assembled by the locked NASM;")
 
         def curl_text(value: str) -> str:
             """A quoted value of a curl configuration file, with curl's own escapes."""
@@ -586,8 +601,8 @@ class Qualification:
                 reasons.append("a pool on a closed port was accepted;")
             elif "this build has no PostgreSQL adapter (a Windows limit of 0.3.1)" not in postgres.stdout + postgres.stderr:
                 reasons.append(f"a PostgreSQL pool was not refused as the Windows limit: {tail(postgres.stdout + postgres.stderr)};")
-        self.report(15, "server host: HTTPS with HTTP/2, h2c, PostgreSQL refused as a Windows limit" if not reasons
-                    else "server host", " ".join(reasons))
+        self.report(15, "server host: OpenSSL assembled by the locked NASM, HTTPS with HTTP/2, h2c, "
+                        "PostgreSQL refused as a Windows limit" if not reasons else "server host", " ".join(reasons))
 
     def guarded(self, number: int, name: str, check) -> None:
         """Runs a check; an error that it does not handle itself, such as a
@@ -666,6 +681,7 @@ def main() -> int:
     parser.add_argument("--size-reference-sdk", type=Path)
     parser.add_argument("--size-reference-runtime", type=Path)
     parser.add_argument("--server-components", action="store_true")
+    parser.add_argument("--server-manifest", type=Path)
     parser.add_argument("--openssl", type=Path)
     parser.add_argument("--curl", type=Path)
     arguments = parser.parse_args()
@@ -679,7 +695,8 @@ def main() -> int:
     if not arguments.triple.endswith("-windows-msvc"):
         print(f"qualify.py: {arguments.triple} is not a Windows target; use qualify.sh", file=sys.stderr)
         return 2
-    for name in ("sdk_archive", "runtime_archive", "examples", "previous", "size_reference_sdk", "size_reference_runtime"):
+    for name in ("sdk_archive", "runtime_archive", "examples", "previous", "size_reference_sdk", "size_reference_runtime",
+                 "server_manifest"):
         value = getattr(arguments, name)
         if value is not None:
             if not value.exists():
