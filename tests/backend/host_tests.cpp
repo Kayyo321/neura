@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -2135,6 +2136,70 @@ NEURA_TEST(host, cancellable_services_are_classified) {
           "a TLS read may answer the error of a write a cancel ended");
     check(nvm::cancelled_answer("neura.net.write", 1) == nvm::CancelledAnswer::NotCancellable,
           "version 1 of an overlapping service is not cancellable");
+}
+
+// A started write (neura.net.write version 3) sends at most
+// write_bytes_per_check in one check, even to a peer that reads as fast as
+// it can, and then ends the check without an answer, so the driver reads its
+// clock and checks the other requests before the write goes on. The peer
+// receives no more than the bound times the number of checks, and the one
+// answer is still the whole length.
+NEURA_TEST(host, started_write_sends_a_bounded_share_in_each_check) {
+    constexpr auto bound = nvm::write_bytes_per_check;
+    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    check(listener >= 0, "listener");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    check(::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof address) == 0, "bind");
+    check(::listen(listener, 1) == 0, "listen");
+    socklen_t length = sizeof address;
+    check(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0, "port");
+    Host host(everything());
+    const auto client =
+        host.call("neura.net.connect", {text("127.0.0.1"), i32(ntohs(address.sin_port)), i64(5'000'000'000)});
+    expect_ok(client, "connect");
+    const int peer = ::accept(listener, nullptr, nullptr);
+    check(peer >= 0, "accept");
+    std::string data(8 * bound + 4097, '\0');
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<char>(i * 7 + i / 251);
+    std::atomic<std::size_t> received{0};
+    std::string arrived;
+    std::thread reader([&] {
+        std::string chunk(1 << 20, '\0');
+        while (arrived.size() < data.size()) {
+            const auto count = ::recv(peer, chunk.data(), chunk.size(), 0);
+            if (count <= 0) break;
+            arrived.append(chunk.data(), static_cast<std::size_t>(count));
+            received.store(arrived.size());
+        }
+    });
+    auto* service = host.registry.find("neura.net.write", 3);
+    check(service != nullptr && service->overlapping() && service->cancellable(), "write version 3 overlaps");
+    auto started = service->begin(nvm::HostRequest{0, 0, {client.value, bytes(data)}});
+    std::size_t checks = 1;
+    std::optional<HostCompletion> answer;
+    if (auto* done = std::get_if<HostCompletion>(&started)) answer = *done;
+    check(!answer, "a write longer than the bound does not finish in its first check");
+    auto& operation = std::get<nvm::PendingOperation>(started);
+    check(received.load() <= checks * bound, "the first check sent at most the bound");
+    while (!answer) {
+        const auto interest = std::get<nvm::PosixWait>(operation.wait_source).current();
+        pollfd writable{static_cast<int>(interest.descriptor), POLLOUT, 0};
+        check(::poll(&writable, 1, 5000) == 1, "the socket becomes writable");
+        answer = operation.attempt(false);
+        ++checks;
+        check(received.load() <= checks * bound,
+              "check " + std::to_string(checks) + " left " + std::to_string(received.load()) + " bytes received");
+    }
+    reader.join();
+    expect_ok(*answer, "the started write");
+    check_equal(as_i32(answer->value), static_cast<std::int32_t>(data.size()), "one answer, the whole length");
+    check(checks >= (data.size() + bound - 1) / bound, "the write took one check per bound or more");
+    check(arrived == data, "the peer received every byte in order");
+    expect_ok(host.call("neura.net.close", {client.value}), "close");
+    ::close(peer);
+    ::close(listener);
 }
 
 

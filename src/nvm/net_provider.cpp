@@ -759,8 +759,9 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
     };
 
     // neura.net.write version 3, as on POSIX: one request that writes every
-    // byte, answering the data's length, the count taken when a cancel
-    // reaches it (15 with none), 1 once its stream is closed, or the error.
+    // byte, at most write_bytes_per_check in each check, answering the data's
+    // length, the count taken when a cancel reaches it (15 with none), 1 once
+    // its stream is closed, or the error.
     const HostSignature write_all_signature{"neura.net.write", 3, {int64(), byte_list()}, int32(), uint32()};
     const FunctionService::Handler write_all_now = [=](const HostRequest& request) {
         if (!granted->net) return denied();
@@ -791,10 +792,13 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
         const auto write_more = [=](bool cancelled) -> std::optional<HostCompletion> {
             const auto found = sockets->sockets.find(id);
             if (found == sockets->sockets.end() || found->second.listener) return fail(host_error::not_found);
-            while (*sent < data->size() && ready_now(held->socket, platform::poll_out)) {
+            // At most write_bytes_per_check in this check, so that a fast
+            // reader cannot hold the driver until the last byte.
+            const auto bound = *sent + std::min(data->size() - *sent, write_bytes_per_check);
+            while (*sent < bound && ready_now(held->socket, platform::poll_out)) {
                 const auto result = without_blocking(held->socket, [&] {
                     return static_cast<long long>(::send(held->socket, data->data() + *sent,
-                                                         static_cast<int>(data->size() - *sent), 0));
+                                                         static_cast<int>(bound - *sent), 0));
                 });
                 if (result.result >= 0) {
                     *sent += static_cast<std::size_t>(result.result);
@@ -1582,11 +1586,12 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
     };
 
     // neura.net.write version 3, which Std.Net.TcpPending starts: one
-    // request that writes every byte. It goes on while the task does other
-    // work, until the socket has taken all the data (the answer is its
-    // length), a cancel reaches it (the answer is the count already taken,
-    // or 15 with none), its stream is closed (1, at the next check) or a
-    // send fails (the error, whatever was taken before).
+    // request that writes every byte, at most write_bytes_per_check in each
+    // check. It goes on while the task does other work, until the socket has
+    // taken all the data (the answer is its length), a cancel reaches it (the
+    // answer is the count already taken, or 15 with none), its stream is
+    // closed (1, at the next check) or a send fails (the error, whatever was
+    // taken before).
     const HostSignature write_all_signature{"neura.net.write", 3, {int64(), byte_list()}, int32(), uint32()};
     const FunctionService::Handler write_all_now = [=](const HostRequest& request) {
         if (!granted->net) return denied();
@@ -1628,8 +1633,11 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
         const auto write_more = [=](bool cancelled) -> std::optional<HostCompletion> {
             const auto found = sockets->sockets.find(id);
             if (found == sockets->sockets.end() || found->second.listener) return fail(host_error::not_found);
-            while (*sent < data->size() && ready_now(held->fd, POLLOUT)) {
-                const auto count = ::send(held->fd, data->data() + *sent, data->size() - *sent, flags);
+            // At most write_bytes_per_check in this check, so that a fast
+            // reader cannot hold the driver until the last byte.
+            const auto bound = *sent + std::min(data->size() - *sent, write_bytes_per_check);
+            while (*sent < bound && ready_now(held->fd, POLLOUT)) {
+                const auto count = ::send(held->fd, data->data() + *sent, bound - *sent, flags);
                 if (count >= 0) {
                     *sent += static_cast<std::size_t>(count);
                 } else if (retry_send(errno)) {
