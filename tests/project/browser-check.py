@@ -49,6 +49,8 @@ def page_text(browser, url, until=MOUNTED, seconds=90):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):  # the page's own text is printed on failure
+        stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--neura', required=True, type=Path)
     parser.add_argument('--wasm', required=True, type=Path)

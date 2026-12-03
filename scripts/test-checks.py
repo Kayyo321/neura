@@ -17,6 +17,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -695,6 +696,26 @@ def web_media_types() -> None:
         mimetypes.types_map.update(saved)
 
 
+def web_output_encoding() -> None:
+    """The web checks print a character a cp1252 console cannot encode without dying after the check passed."""
+    host_path = SCRIPTS.parent / "tests/wasm/check-host.py"
+    program = ("import importlib.util, sys\n"
+               f"spec = importlib.util.spec_from_file_location('check_host', {str(host_path)!r})\n"
+               "host = importlib.util.module_from_spec(spec); spec.loader.exec_module(host)\n"
+               "if sys.argv[1] == 'fixed': host.utf8_output()\n"
+               "print('Chromium: the front end called the server: status \\u2713')\n"
+               "print('page said \\u2713', file=sys.stderr)\n")
+    environment = dict(os.environ, PYTHONIOENCODING="cp1252")
+    results = {}
+    for mode in ("plain", "fixed"):
+        run = subprocess.run([sys.executable, "-c", program, mode], capture_output=True, env=environment)
+        results[mode] = (run.returncode, run.stdout.decode("utf-8", "replace").strip(), run.stderr.decode("utf-8", "replace"))
+    same("web output encoding: a cp1252 console without the fix (the control)", str(results["plain"][0] != 0), "True")
+    same("web output encoding: a cp1252 console with the fix",
+         f"{results['fixed'][0]} {results['fixed'][1]} | {'page said' in results['fixed'][2]}",
+         "0 Chromium: the front end called the server: status \u2713 | True")
+
+
 RULESET = {"name": "main", "target": "branch", "enforcement": "active", "bypass_actors": [],
            "rules": [{"type": "deletion"}, {"type": "pull_request", "parameters": {"required_approving_review_count": 0}}]}
 
@@ -956,6 +977,7 @@ def main() -> int:
     windows_binaries()
     emsdk()
     web_media_types()
+    web_output_encoding()
 
     site("a site that follows the rules", {}, None)
     home("a missing file", 'src="assets/logo.png"', 'src="assets/none.png"', "site/assets/none.png does not exist")

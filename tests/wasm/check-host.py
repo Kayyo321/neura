@@ -12,6 +12,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 
@@ -234,7 +235,16 @@ def print_report(label, report):
               f'longest {max(report["browserPauses"]):.3f} ms')
 
 
+def utf8_output():
+    """Print in UTF-8 whatever the console's code page is: page text and the checks' own PASS lines hold characters
+    (U+2713, a page's own words) that a Windows console's cp1252 cannot encode, and an error there would replace the
+    result of a check that had passed. A character that still cannot be written is escaped, never raised."""
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding='utf-8', errors='backslashreplace')
+
+
 def main():
+    utf8_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--neura', required=True, type=Path)
     parser.add_argument('--wasm', default=ROOT / 'build/wasm-runtime', type=Path)

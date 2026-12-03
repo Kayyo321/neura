@@ -93,6 +93,7 @@ def proxy_for(port, forwarded):
 
 
 def main():
+    host_check.utf8_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--neura', required=True, type=Path, help='builds the front end')
     parser.add_argument('--server-neura', type=Path, help='builds the server image (default: --neura)')
