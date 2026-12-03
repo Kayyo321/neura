@@ -319,6 +319,7 @@ Errors about circuit conversion and the image.
 | [E0808](E0808.md) | generic specialization limit exceeded |
 | [E0809](E0809.md) | syntax nesting limit exceeded |
 | [E0810](E0810.md) | lowering nesting limit exceeded |
+| [E0811](E0811.md) | NeuraIR too deep for a .nir file |
 | [E0899](E0899.md) | internal compiler error |
 
 ## E09xx: Tags

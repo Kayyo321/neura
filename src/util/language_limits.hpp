@@ -18,4 +18,10 @@ inline constexpr std::size_t syntax_nesting = 4096;
 // they are used before they are resolved.
 inline constexpr std::size_t lowering_nesting = 6144;
 
+// The nesting of NeuraIR in a .nir file (E0811), as its reader counts it:
+// one level for each list of nodes and each type, law term, law proof and
+// attribute value inside another. The writer refuses a program the reader
+// would refuse, counting the same way (neura-ir/nir_format.cpp).
+inline constexpr std::size_t nir_nesting = 1024;
+
 } // namespace neura::limits

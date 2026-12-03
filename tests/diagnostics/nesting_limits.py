@@ -13,7 +13,9 @@ Generates each program here, so no large input is checked in, and checks:
     ordinary exit status, never a crash: with `neura check`, and with
     --tools also `neura build`, `neura fmt --check`, `neura test` and the
     language server. `neura fmt` does not lower, so past lowering's limit
-    it only has to end normally.
+    it only has to end normally;
+  * that NeuraIR one level deeper than a .nir file holds is refused by the
+    writer (E0811) and the deepest that it holds reads back.
 
 Usage: nesting_limits.py <neura> [--tools] [--only NAME...]
 """
@@ -262,7 +264,45 @@ COMPOSED = {"deep-types"}
 # Every construct nests at least this deep (the table's floor).
 FLOOR = 1000
 
-LIMIT_TEXT = {"E0809": "4,096 levels", "E0810": "6,144 levels"}
+LIMIT_TEXT = {"E0809": "4,096 levels", "E0810": "6,144 levels", "E0811": "1,024 levels"}
+
+# NeuraIR written to a .nir file (E0811): a file-level `let` of n `!` operators. The deepest chain that `neura
+# emit-ir -o` writes must read back; one more is refused by the writer, at its first `!` past the limit, and no
+# file is written.
+NIR_LARGEST = 1022
+# The error is at the innermost operand, `true`, whose node's type would be level 1,025.
+NIR_ERROR_AT = (1, 18 + NIR_LARGEST + 1)
+
+
+def nir_chain(n):
+    return "let deep: bool = " + "!" * n + "true;\n"
+
+
+def check_nir_boundary(neura, directory, problems):
+    path = directory / "nir.nra"
+    written = directory / "out.nir"
+    path.write_text(nir_chain(NIR_LARGEST))
+    status, _, stderr, seconds = run([neura, "emit-ir", "--color=never", "-o", written.name, path.name], directory)
+    read_status, read_stderr = None, b""
+    if written.exists():
+        read_status, _, read_stderr, _ = run([neura, "emit-ir", written.name], directory)
+    print(f"nir at {NIR_LARGEST}: written with status {status}, read back with status {read_status}, {seconds:.1f} s")
+    if status != 0 or read_status != 0:
+        problems.append(f"nir: the deepest chain ({NIR_LARGEST}) is not written and read back: "
+                        f"{first_error(stderr + read_stderr)[:200]}")
+    written.unlink(missing_ok=True)
+    path.write_text(nir_chain(NIR_LARGEST + 1))
+    status, _, stderr, seconds = run([neura, "emit-ir", "--color=never", "-o", written.name, path.name], directory)
+    at = location(stderr, path.name)
+    print(f"nir at {NIR_LARGEST + 1}: status {status}, {first_error(stderr)[:100]} at {at}")
+    if status != 1 or "error[E0811]" not in first_error(stderr) or LIMIT_TEXT["E0811"] not in stderr.decode():
+        problems.append(f"nir: the chain of {NIR_LARGEST + 1} is not refused with E0811 naming the limit: "
+                        f"status {status}, {first_error(stderr)[:200]}")
+    elif at != NIR_ERROR_AT:
+        problems.append(f"nir: E0811 at {at}, expected {NIR_ERROR_AT}")
+    if written.exists():
+        problems.append("nir: the refused program left a .nir file behind")
+    path.unlink()
 
 
 def run(args, cwd, stdin=None, timeout=600):
@@ -391,6 +431,8 @@ def main():
                     problems.append(f"{name}: {at_limit} at {at}, expected {(line, column)}")
                 path.unlink()
             check_rejected(neura, directory, name, generate(far), code, tools, problems, f"{name} at {far}")
+        if not only or "nir" in only:
+            check_nir_boundary(neura, directory, problems)
     for problem in problems:
         print("PROBLEM:", problem)
     print(f"{len(problems)} problems")

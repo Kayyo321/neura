@@ -990,6 +990,7 @@ A program is accepted or rejected by its text alone: the limits below are consta
 | --- | --- | --- |
 | Syntax nesting | 4,096 levels | [E0809](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0809.md) |
 | Lowering nesting | 6,144 levels | [E0810](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0810.md) |
+| NeuraIR written to a `.nir` file | 1,024 levels of nodes and types together | [E0811](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0811.md), see [the format](NirFormat) |
 | Interpolated strings inside one another | 8 | [E0227](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0227.md) |
 | Template elements inside one another | 255 | [E1015](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E1015.md) |
 | Generic specialization | 32 nested instances, 4,096 instances, 4,096 parts of one instance's type arguments | [E0808](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0808.md), see [Polymorphism](Polymorphism) |

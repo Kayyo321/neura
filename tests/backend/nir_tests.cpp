@@ -282,17 +282,97 @@ NEURA_TEST(nir, corrupt_files_are_rejected) {
         check(std::string(error.what()).find("invalid operation tag 200") != std::string::npos, error.what());
     }
 
-    IrProgram deep = bad_op;
-    IrNode nested{};
-    nested.op = IrOp::Block;
-    for (int i = 0; i < 1100; ++i) {
-        IrNode outer{};
-        outer.op = IrOp::Block;
-        outer.body.push_back(std::move(nested));
-        nested = std::move(outer);
+    // The writer counts nesting as the reader does and refuses what the
+    // reader would (E0811), so every file it writes reads back. Each shape
+    // finds its deepest written program, which must read back, and the next
+    // one, which the writer must refuse.
+    const auto writes = [&](const IrProgram& program) {
+        try {
+            const auto bytes = write_nir(program);
+            (void)read_nir(bytes, "test.nir");
+            return true;
+        } catch (const Diagnostic& error) {
+            check(error.code() == "E0811", std::string("expected E0811, got: ") + error.what());
+            return false;
+        }
+    };
+    const auto blocks = [&](std::size_t n, const std::string& text) {
+        IrProgram program = bad_op;
+        IrNode nested{};
+        nested.op = IrOp::Block;
+        nested.text = "L";
+        for (std::size_t i = 1; i < n; ++i) {
+            IrNode outer{};
+            outer.op = IrOp::Block;
+            outer.text = text;
+            outer.body.push_back(std::move(nested));
+            nested = std::move(outer);
+        }
+        program.bodies[0].instructions = {std::move(nested)};
+        return program;
+    };
+    const auto deep_type = [&](std::size_t n) {
+        IrProgram program = bad_op;
+        IrType type{};
+        for (std::size_t i = 0; i < n; ++i) {
+            IrType outer{};
+            outer.kind = TypeKind::Tuple;
+            outer.arguments.push_back(std::move(type));
+            type = std::move(outer);
+        }
+        IrNode node{};
+        node.op = IrOp::Block;
+        node.type = std::move(type);
+        program.bodies[0].instructions = {std::move(node)};
+        return program;
+    };
+    const auto deep_attribute = [&](std::size_t n) {
+        IrProgram program = bad_op;
+        IrAttributeValue value{};
+        value.kind = AttributeValueKind::List;
+        for (std::size_t i = 0; i < n; ++i) {
+            IrAttributeValue outer{};
+            outer.kind = AttributeValueKind::List;
+            outer.items.push_back(std::move(value));
+            value = std::move(outer);
+        }
+        program.symbols[0].attributes.push_back({AttributeId::Tag, std::move(value)});
+        return program;
+    };
+    // Nodes: n nested blocks put the innermost block's empty lists at level n.
+    check(writes(blocks(1024, "B")), "1,024 nested blocks are written and read back");
+    check(!writes(blocks(1025, "B")), "1,025 nested blocks are refused by the writer");
+    // Types: a node's type starts at level 1, so 1,023 tuples hold the innermost at level 1,024.
+    check(writes(deep_type(1023)), "a type 1,023 tuples deep is written and read back");
+    check(!writes(deep_type(1024)), "a type 1,024 tuples deep is refused by the writer");
+    // Attribute values: a symbol's attributes start at level 0. The writer refuses before the
+    // reader's attribute rules apply, so only the refusal is checked here.
+    try {
+        (void)write_nir(deep_attribute(1025));
+        fail("an attribute value nested past 1,024 levels was written");
+    } catch (const Diagnostic& error) {
+        check(error.code() == "E0811", std::string("expected E0811, got: ") + error.what());
     }
-    deep.bodies[0].instructions = {std::move(nested)};
-    expect_nir_error(write_nir(deep), "nesting exceeds");
+
+    // The reader refuses a file nested deeper than the writer writes. It is
+    // made by repeating one level of a written chain: a run of identical
+    // block prefixes, and the run of zero counts after the innermost block.
+    const auto chain = write_nir(blocks(3, "B"));
+    const std::string block_text = std::string("\x01\0\0\0B", 5);
+    const std::string leaf_text = std::string("\x01\0\0\0L", 5);
+    const std::string file(chain.begin(), chain.end());
+    const auto first = file.find(block_text);
+    const auto second = file.find(block_text, first + 1);
+    const auto leaf = file.find(leaf_text);
+    check(first != std::string::npos && second != std::string::npos && leaf != std::string::npos,
+          "the chain's blocks are found in the file");
+    const std::string level = file.substr(first, second - first);
+    std::string deeper = file.substr(0, second);
+    for (int i = 0; i < 1100; ++i) deeper += level;
+    deeper += file.substr(second, leaf + leaf_text.size() - second);
+    deeper += std::string(8 * 1100, '\0');
+    deeper += file.substr(leaf + leaf_text.size());
+    expect_nir_error(std::vector<std::uint8_t>(deeper.begin(), deeper.end()), "nesting exceeds 1024 levels");
 }
 
 NEURA_TEST(nir, minor_version_follows_the_features_used) {

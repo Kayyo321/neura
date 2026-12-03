@@ -273,6 +273,8 @@ The reader checks structure and leaves semantics to the [NeuraIR verifier](IrOpt
 - a symbol or file reference out of range, or an absent reference where one is required
 - type or node nesting deeper than 1,024 levels, which bounds the recursion of the reader and of the passes that walk the program afterward
 
+The reader counts one level for each list of nodes, and for each type, law term, law proof and attribute value, inside another: a body's nodes and a symbol's types, attributes and law items start at level 0, and a node's type, operands, body, alternative and type arguments are one level below the list that holds the node. The writer counts the same levels from the same constant and refuses a program that nests deeper, with [E0811](diagnostics/E0811.md), so it never writes a file that this reader refuses. Lowering accepts deeper programs (its limit is 6,144 levels; see [Limits](lang/CoreLanguage.md#limits)); such a program builds from source but cannot be saved as `.nir`.
+
 Paths in spans are recorded as the compiler saw them. They identify source locations for diagnostics and source maps. A standalone artifact build does not read those files. Source linking uses the recorded project file identities to detect repeated dependencies and compares embedded standard library definitions with the configured installation.
 
 ## Revision 1.16: laws
