@@ -11,7 +11,11 @@ calls the service neura.net.quic.dns_exchange.
    lists. Where the server closes the connection, the new message carries the
    QUIC error's code.
 2. An explicit CA bundle verifies with the file capability, and without it, or
-   without the network capability, both report CapabilityDenied.
+   without the network capability, both report CapabilityDenied. Both report
+   NotFound for a CA bundle that does not exist, PermissionDenied for one that
+   is not PEM, TimedOut when nothing listens on the port (the old exchange
+   after its 5 s, the new handshake after its 2 s), and ConnectionReset for a
+   server that offers only ALPN "h3".
 3. The old image's exchange is one dns_exchange request; the new client's is
    QUIC requests (connect, open_stream, stream_write with FIN, stream_read
    version 2, close) and no dns_exchange.
@@ -35,6 +39,7 @@ import argparse
 import os
 import pathlib
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -76,9 +81,9 @@ def run(command, environment=None, expect=0):
 
 
 class Responder:
-    def __init__(self, neura, image, cert, key, mode):
+    def __init__(self, neura, image, cert, key, mode, alpn="doq"):
         self.process = subprocess.Popen([str(neura), "run", "--allow-net", "--allow-fs", str(image), "--",
-                                         str(cert), str(key), mode], stdout=subprocess.PIPE,
+                                         str(cert), str(key), mode, alpn], stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True)
         line = self.process.stdout.readline()
         found = re.fullmatch(r"PORT (\d+)\n", line)
@@ -173,6 +178,28 @@ def main():
                 assert outcome(denied.stdout)[0] == "CapabilityDenied", (label, options, denied.stdout)
         print("PASS an explicit CA bundle verifies with the file capability; without it or the network, "
               "CapabilityDenied", flush=True)
+
+        # Failures at or before the handshake.
+        closed = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        closed.bind(("127.0.0.1", 0))
+        closed_port = str(closed.getsockname()[1])
+        closed.close()
+        not_pem = root / "not-pem.pem"
+        not_pem.write_text("not a certificate\n")
+        for label, image in (("old", old), ("new", new)):
+            kinds = []
+            for extra in ([], [str(root / "missing.pem")], [str(not_pem)]):
+                result = run([str(args.neura), "run", "--allow-net", "--allow-fs", str(image), "--", closed_port,
+                              "localhost", *extra], {"SSL_CERT_FILE": str(cert)})
+                kinds.append(outcome(result.stdout)[0])
+            assert kinds == ["TimedOut", "NotFound", "PermissionDenied"], (label, kinds)
+            other = Responder(args.neura, responder, cert, key, "valid", "h3")
+            result = run([str(args.neura), "run", "--allow-net", str(image), "--", other.port, "localhost"],
+                         {"SSL_CERT_FILE": str(cert)})
+            assert outcome(result.stdout)[0] == "ConnectionReset", (label, result.stdout)
+            assert other.finish() is None, label
+        print("PASS a closed port, a missing or unreadable CA bundle and a server without doq keep their kinds",
+              flush=True)
 
         # 3. The requests each image makes.
         old_trace, new_trace = root / "old.trace", root / "new.trace"

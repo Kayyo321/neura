@@ -21,11 +21,13 @@ let transports = import:Std.Net.Dns.DnsTransport;
 /// An exchange waits at most five seconds in all, each limit enforced by the host: two for the handshake, half
 /// a second to send the query and its FIN, and two and a half for the reply and its FIN. The connection is then
 /// closed without waiting. A failure has the kind it had before the exchange moved onto the general provider:
-/// `PermissionDenied` for a certificate or name the client rejects, `TimedOut` for a limit that passes,
-/// `UnexpectedEnd` for a stream that ends inside the reply, `ConnectionReset` for a stream or connection the
-/// server ends and for a server that selects no `doq`, and `InvalidInput` for a reply whose length is below a
-/// DNS header, whose ID is not 0, that is not a response, or that bytes follow before the FIN. The message says
-/// which step failed, with the QUIC error's code where the server ended the stream or connection.
+/// `PermissionDenied` for a certificate or name the client rejects or a CA bundle that does not load, `NotFound`
+/// for a CA bundle that does not exist, `TimedOut` for a limit that passes, `UnexpectedEnd` for a stream that ends
+/// inside the reply, `ConnectionReset` for a stream or connection the server ends and for a server that offers
+/// no `doq`, and `InvalidInput` for a reply whose length is below a DNS header, whose ID is not 0, that is not a
+/// response, or that bytes follow before the FIN. The message says which step failed, with the QUIC error's code
+/// where the server ended the stream or connection. A cancel that arrives while the query is only partly
+/// accepted is reported as `TimedOut`.
 /// @see [Std.Net.Dns.DoqTransport](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Dns-DoqTransport)
 .Since("0.3.0")
 export let DoqTransport = module (
@@ -94,7 +96,7 @@ export let DoqTransport = module (
                 },
                 quic.ConnectionOutcome.Error(code) => {
                     return failure(code, code == 12 ? "the handshake did not complete within 2 s"
-                        : code == 2 ? "the server's certificate or name was not accepted" : "connecting");
+                        : code == 2 ? "the CA bundle, or the server's certificate or name, was refused" : "connecting");
                 },
             }
             last outcome = exchange_on(id, payload);
