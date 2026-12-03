@@ -154,14 +154,6 @@ void expect_code(const HostCompletion& completion, std::uint32_t code, const cha
     }
 }
 
-// A check that also runs in Release builds, where NDEBUG removes assert.
-void require(bool condition, const char* what = "a stream_read version 2 check") {
-    if (!condition) {
-        std::cerr << "failed: " << what << '\n';
-        std::exit(1);
-    }
-}
-
 std::int64_t first_int(const HostCompletion& completion) {
     assert(completion.success);
     return as_int64(completion.value.elements.at(0));
@@ -327,42 +319,42 @@ int main(int argc, char** argv) {
         };
         const auto ending = [](const HostCompletion& answer) { return as_int32(answer.value.elements.at(1)); };
         const auto fill_open = f.now("open_stream", {number(client), scalar(1)});
-        require(fill_open.success);
+        assert(fill_open.success);
         const auto filled_stream = as_int64(fill_open.value);
         const auto client_sends = [&](std::int64_t id, const char* bytes, bool fin) {
-            require(f.take(f.start("stream_write", {number(client), number(id), text(bytes), scalar(fin ? 1 : 0),
+            assert(f.take(f.start("stream_write", {number(client), number(id), text(bytes), scalar(fin ? 1 : 0),
                                                     number(10 * seconds)})).success);
         };
         client_sends(filled_stream, "ab", false);
-        require(as_int64(f.take(f.start("accept_stream", {number(server), number(10 * seconds)})).value.elements.at(0))
+        assert(as_int64(f.take(f.start("accept_stream", {number(server), number(10 * seconds)})).value.elements.at(0))
                == filled_stream);
         const auto five = fill(filled_stream, 5, 10 * seconds);
         for (int i = 0; i < 5; ++i) f.wakeups(20);
-        require(!f.done.contains(five) && "a filling read waits for all its bytes");
+        assert(!f.done.contains(five) && "a filling read waits for all its bytes");
         client_sends(filled_stream, "cdefgh", false);
         const auto first_five = f.take(five);
-        require(first_five.success && first_five.value.elements.at(0).bytes == "abcde" && ending(first_five) == 0);
+        assert(first_five.success && first_five.value.elements.at(0).bytes == "abcde" && ending(first_five) == 0);
         client_sends(filled_stream, "ij", true);
         const auto to_fin = f.take(fill(filled_stream, 100, 10 * seconds));
-        require(to_fin.success && to_fin.value.elements.at(0).bytes == "fghij" && ending(to_fin) == 4);
+        assert(to_fin.success && to_fin.value.elements.at(0).bytes == "fghij" && ending(to_fin) == 4);
         expect_code(std::get<HostCompletion>(f.begin.at("neura.net.quic.stream_read@2")(
                         HostRequest{902, 0, {number(server), number(filled_stream), int32_value((1 << 20) + 1),
                                              number(seconds), scalar(1)}})),
                     host_error::invalid_input, "a filling read of more than 1 MiB");
         const auto prefix_open = f.now("open_stream", {number(client), scalar(1)});
-        require(prefix_open.success);
+        assert(prefix_open.success);
         const auto prefix_stream = as_int64(prefix_open.value);
         client_sends(prefix_stream, "xy", false);
-        require(f.take(f.start("accept_stream", {number(server), number(10 * seconds)})).success);
+        assert(f.take(f.start("accept_stream", {number(server), number(10 * seconds)})).success);
         const auto expired = f.take(fill(prefix_stream, 10, seconds / 2));
-        require(expired.success && expired.value.elements.at(0).bytes == "xy" && ending(expired) == 5 &&
+        assert(expired.success && expired.value.elements.at(0).bytes == "xy" && ending(expired) == 5 &&
                as_int64(expired.value.elements.at(2)) == host_error::timed_out);
         client_sends(prefix_stream, "q", false);
         const auto cancelled = fill(prefix_stream, 10, 10 * seconds);
         for (int i = 0; i < 5; ++i) f.wakeups(20);
         f.pending.cancel(cancelled);
         const auto cancelled_answer = f.take(cancelled);
-        require(cancelled_answer.success && cancelled_answer.value.elements.at(0).bytes == "q" &&
+        assert(cancelled_answer.success && cancelled_answer.value.elements.at(0).bytes == "q" &&
                ending(cancelled_answer) == 5 && as_int64(cancelled_answer.value.elements.at(2)) == host_error::cancelled);
         const auto nothing = fill(prefix_stream, 10, 10 * seconds);
         f.pending.cancel(nothing);
