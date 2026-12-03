@@ -31,7 +31,6 @@
 #include <vector>
 #include <string>
 #include <thread>
-#include <unistd.h>
 
 using namespace neura::nvm;
 using namespace neura::nvm::provider;
@@ -164,19 +163,30 @@ std::int64_t first_int(const HostCompletion& completion) {
 int main(int argc, char** argv) {
     // Registered only in builds with the TLS provider, which serves QUIC.
     assert(argc == 2);
-    const auto dir = fs::temp_directory_path() / ("neura-quic-provider-" + std::to_string(::getpid()));
+    // A directory of this run's own, named by the steady clock, which needs
+    // no process ID call: the test also builds on Windows.
+    const auto dir = fs::temp_directory_path() /
+                     ("neura-quic-provider-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);
     const auto cert = (dir / "cert.pem").string();
     const auto key = (dir / "key.pem").string();
+    // Double quotes and the null device of the shell std::system runs:
+    // cmd.exe on Windows, sh elsewhere.
+#ifdef _WIN32
+    const std::string quiet = " > NUL 2>&1";
+#else
+    const std::string quiet = " >/dev/null 2>&1";
+#endif
     const auto command = std::string(argv[1]) + " req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "
-                         "-days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout '" + key +
-                         "' -out '" + cert + "' >/dev/null 2>&1";
+                         "-days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout \"" + key +
+                         "\" -out \"" + cert + "\"" + quiet;
     assert(std::system(command.c_str()) == 0);
     const auto client_cert = (dir / "client.pem").string();
     const auto client_key = (dir / "client.key").string();
     const auto client_command = std::string(argv[1]) + " req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 "
-                                "-nodes -days 2 -subj /CN=quic-client -keyout '" + client_key + "' -out '" +
-                                client_cert + "' >/dev/null 2>&1";
+                                "-nodes -days 2 -subj /CN=quic-client -keyout \"" + client_key + "\" -out \"" +
+                                client_cert + "\"" + quiet;
     assert(std::system(client_command.c_str()) == 0);
     {
         Fixture f;
