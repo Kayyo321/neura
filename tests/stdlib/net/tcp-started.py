@@ -9,7 +9,8 @@ such a request runs to its end: a select arm on it loses to a 300 ms timer
 while the socket has not taken every byte, the write goes on while the task
 waits on something else and while it computes without parking, a close
 settles it with Closed, and after a cancelled partial write the peer holds
-that prefix followed by the next write. Each tier setting runs every program live with --record and replays
+that prefix followed by the next write. On Windows, which has no JIT, the two
+JIT settings run tier 2 with the JIT automatic. Each tier setting runs every program live with --record and replays
 the trace with every capability denied in the same setting; output and
 status must be the same everywhere.
 """
@@ -35,14 +36,20 @@ MODES = {
 }
 
 # Windows has no JIT, and --jit=on is refused there: its two JIT legs run
-# tier 2 with the JIT left automatic, which takes the interpreter.
-JIT = [] if os.name == "nt" else ["--jit=on"]
+# tier 2 with the JIT left automatic, which takes the interpreter, and are
+# labelled so. They are kept although the plain tier 2 leg also runs the
+# interpreter there, because their option path differs: the JIT is chosen
+# automatically instead of turned off, and the second sets NEURA_TIER3=off.
+if os.name == "nt":
+    JIT, JIT_LABEL = [], "tier 2, JIT automatic (the interpreter on Windows)"
+else:
+    JIT, JIT_LABEL = ["--jit=on"], "tier 2 with the JIT"
 TIERS = (
     ("tier 0", ["--tier=0"], {}),
     ("tier 1", ["--tier=1"], {}),
     ("tier 2", ["--tier=2", "--jit=off"], {}),
-    ("tier 2 with the JIT", ["--tier=2", *JIT], {}),
-    ("NEURA_TIER3=off, tier 2 with the JIT", ["--tier=2", *JIT], {"NEURA_TIER3": "off"}),
+    (JIT_LABEL, ["--tier=2", *JIT], {}),
+    ("NEURA_TIER3=off, " + JIT_LABEL, ["--tier=2", *JIT], {"NEURA_TIER3": "off"}),
 )
 
 

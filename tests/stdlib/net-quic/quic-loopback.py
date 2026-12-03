@@ -33,7 +33,8 @@ replays it with every capability denied, and checks the trace:
    below the answer the taking run traps HeapLimit at its wait while the
    other ends normally;
 10. checks 8 and 9 hold in tiers 0, 1, 2, 2 with the JIT and NEURA_TIER3=off
-   with the JIT, each recorded and replayed in the same setting, and check 8
+   with the JIT (on Windows, which has no JIT, those two run tier 2 with the
+   JIT automatic), each recorded and replayed in the same setting, and check 8
    under the shadow oracle (NEURA_TIER_CHECK=2).
 """
 
@@ -225,14 +226,20 @@ def held_answer(neura, root, program):
 # Every tier setting: each runs check 8's program and check 9's
 # pair live, records, and replays with the same setting.
 # Windows has no JIT, and --jit=on is refused there: its two JIT legs run
-# tier 2 with the JIT left automatic, which takes the interpreter.
-JIT = [] if os.name == "nt" else ["--jit=on"]
+# tier 2 with the JIT left automatic, which takes the interpreter, and are
+# labelled so. They are kept although the plain tier 2 leg also runs the
+# interpreter there, because their option path differs: the JIT is chosen
+# automatically instead of turned off, and the second sets NEURA_TIER3=off.
+if os.name == "nt":
+    JIT, JIT_LABEL = [], "tier 2, JIT automatic (the interpreter on Windows)"
+else:
+    JIT, JIT_LABEL = ["--jit=on"], "tier 2 with the JIT"
 TIERS = (
     ("tier 0", ["--tier=0"], {}),
     ("tier 1", ["--tier=1"], {}),
     ("tier 2", ["--tier=2", "--jit=off"], {}),
-    ("tier 2 with the JIT", ["--tier=2", *JIT], {}),
-    ("NEURA_TIER3=off, tier 2 with the JIT", ["--tier=2", *JIT], {"NEURA_TIER3": "off"}),
+    (JIT_LABEL, ["--tier=2", *JIT], {}),
+    ("NEURA_TIER3=off, " + JIT_LABEL, ["--tier=2", *JIT], {"NEURA_TIER3": "off"}),
 )
 
 

@@ -28,7 +28,8 @@ and verifies with the system trust that SSL_CERT_FILE sets.
    silent server and with the bytes it read, ending 5 and code 15, by one
    that sent its reply without the FIN. All recorded and replayed.
 5. The valid and truncated exchanges and the task programs in tiers 0, 1, 2,
-   2 with the JIT and NEURA_TIER3=off with the JIT, each recorded and replayed
+   2 with the JIT and NEURA_TIER3=off with the JIT (on Windows, which has no
+   JIT, those two run tier 2 with the JIT automatic), each recorded and replayed
    with every capability denied in the same setting, and the valid exchange
    under the shadow oracle (NEURA_TIER_CHECK=2).
 
@@ -67,14 +68,20 @@ CASES = (
 )
 
 # Windows has no JIT, and --jit=on is refused there: its two JIT legs run
-# tier 2 with the JIT left automatic, which takes the interpreter.
-JIT = [] if os.name == "nt" else ["--jit=on"]
+# tier 2 with the JIT left automatic, which takes the interpreter, and are
+# labelled so. They are kept although the plain tier 2 leg also runs the
+# interpreter there, because their option path differs: the JIT is chosen
+# automatically instead of turned off, and the second sets NEURA_TIER3=off.
+if os.name == "nt":
+    JIT, JIT_LABEL = [], "tier 2, JIT automatic (the interpreter on Windows)"
+else:
+    JIT, JIT_LABEL = ["--jit=on"], "tier 2 with the JIT"
 TIERS = (
     ("tier 0", ["--tier=0"], {}),
     ("tier 1", ["--tier=1"], {}),
     ("tier 2", ["--tier=2", "--jit=off"], {}),
-    ("tier 2 with the JIT", ["--tier=2", *JIT], {}),
-    ("NEURA_TIER3=off, tier 2 with the JIT", ["--tier=2", *JIT], {"NEURA_TIER3": "off"}),
+    (JIT_LABEL, ["--tier=2", *JIT], {}),
+    ("NEURA_TIER3=off, " + JIT_LABEL, ["--tier=2", *JIT], {"NEURA_TIER3": "off"}),
 )
 
 
@@ -164,9 +171,11 @@ def main():
 
         # 2. The system trust, an explicit CA bundle, the capabilities, and failures at or before the
         # handshake.
+        checked = []
         if os.name == "nt":
             print("  the system trust: not on Windows, whose system trust is the certificate store", flush=True)
         else:
+            checked.append("the system trust")
             responder_process = Responder(args.neura, responder, cert, key, "valid")
             result = run([str(args.neura), "run", "--allow-net", str(new), "--", responder_process.port,
                           "localhost"], {"SSL_CERT_FILE": str(cert)})
@@ -197,8 +206,9 @@ def main():
         result = run([str(args.neura), "run", "--allow-net", str(new), "--", other.port, "localhost", str(cert)])
         assert outcome(result.stdout)[0] == "ConnectionReset", result.stdout
         assert other.finish() is None
-        print("PASS the system trust, an explicit CA bundle, the capabilities, a closed port, a missing or "
-              "unreadable CA bundle and a server without doq", flush=True)
+        checked += ["an explicit CA bundle", "the capabilities", "a closed port",
+                    "a missing or unreadable CA bundle", "a server without doq"]
+        print("PASS " + ", ".join(checked[:-1]) + " and " + checked[-1], flush=True)
 
         # 3. The requests of one exchange.
         trace = root / "exchange.trace"
