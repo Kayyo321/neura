@@ -140,7 +140,7 @@ jobs:
             timeout-scale: 12
           # Windows runs the interpreter. Tests for PostgreSQL (a Windows
           # limit of 0.3.1) are not registered; the PE launcher's native-pe-*
-          # tests are, and with TLS and HTTP/2 (B7) so are their tests. The
+          # tests are, and with TLS and HTTP/2 so are their tests. The
           # crypto suites are left out here and run in the crypto-windows
           # jobs.
           - triple: x86_64-windows-msvc
@@ -206,7 +206,7 @@ jobs:
           path: server-downloads
           key: server-sources-${{ hashFiles('packaging/server-components.lock.toml') }}
 
-      # Windows (B7): OpenSSL and nghttp2 from the same lock, by the
+      # Windows: OpenSSL and nghttp2 from the same lock, by the
       # PowerShell twin of the script. Its fetch step is the only one that
       # downloads; it checks each archive's SHA-256 and signature, and the
       # build checks them again. A tag always builds the components; no
@@ -903,6 +903,16 @@ jobs:
           if [ -f previous/chosen ]; then
             set -- "$@" --previous "previous/$(cat previous/chosen)" --require-previous
           fi
+          # The archives link OpenSSL and nghttp2 (windows-release). Check 15
+          # needs a curl with HTTP/2: System32's and Git's have none, so the
+          # first candidate that lists HTTP2 is passed (none: check 15 fails).
+          for curl in /c/msys64/usr/bin/curl.exe /c/msys64/mingw64/bin/curl.exe /c/msys64/ucrt64/bin/curl.exe; do
+            if [ -x "$curl" ] && "$curl" --version 2>/dev/null | grep -q '^Features:.* HTTP2'; then
+              set -- "$@" --curl "$(cygpath -w "$curl")"
+              break
+            fi
+          done
+          set -- "$@" --server-components
           python packaging/qualify.py "$@" 2>&1 | tee "qualify-$TRIPLE.txt"
 
       - name: Upload the qualification report

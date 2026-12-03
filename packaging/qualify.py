@@ -22,10 +22,11 @@
                             the Linux archive of its product (W35). Without
                             both references, check 14 is NOT RUN
   --server-components       the archives are built with the server components
-                            (TLS, HTTP/2, PostgreSQL): their licence texts must
-                            be in share/doc/neura/third-party, and the installed
+                            (TLS and HTTP/2; PostgreSQL is a Windows limit of
+                            0.3.1): the OpenSSL and nghttp2 licence texts must be
+                            in share/doc/neura/third-party, and the installed
                             server host must serve HTTPS with HTTP/2 and h2c and
-                            have its PostgreSQL provider (check 15)
+                            refuse a PostgreSQL pool as that limit (check 15)
   --openssl                 the openssl.exe of the server-component build, which
                             makes check 15's certificate (default: PATH)
   --curl                    a curl with HTTP/2 for check 15, such as Git for
@@ -259,7 +260,7 @@ class Qualification:
                 if not (top / path).exists():
                     reasons.append(f"{path} is missing;")
             if self.args.server_components:
-                for path in ("openssl-LICENSE.txt", "nghttp2-COPYING", "postgresql-COPYRIGHT"):
+                for path in ("openssl-LICENSE.txt", "nghttp2-COPYING"):
                     if not (top / "share/doc/neura/third-party" / path).is_file():
                         reasons.append(f"share/doc/neura/third-party/{path} is missing;")
             if read(top / "VERSION") != f"{version}\n":
@@ -508,7 +509,7 @@ class Qualification:
 
     def check_server(self) -> None:
         if not self.args.server_components:
-            self.skip(15, "server host", "TLS, HTTP/2 and PostgreSQL are deferred on Windows in 0.3.0")
+            self.skip(15, "server host", "the archives are not declared to hold the server components (--server-components)")
             return
         openssl = self.args.openssl or shutil.which("openssl")
         curl = self.args.curl or shutil.which("curl")
@@ -518,6 +519,21 @@ class Qualification:
         server = self.work / "server"
         server.mkdir()
         reasons = []
+
+        def curl_text(value: str) -> str:
+            """A quoted value of a curl configuration file, with curl's own escapes."""
+            return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+        def curl_request(name: str, options: list) -> subprocess.CompletedProcess:
+            # The request is a configuration file, so the command line holds only a path: MSYS2's curl, which has
+            # HTTP/2, is a Cygwin program whose runtime rebuilds its arguments by rules of its own (it brace-expands
+            # "%{http_version}" and reads an argument that starts with "@" as a file of more arguments).
+            config = server / f"{name}.curl"
+            config.write_text("".join(option + "\n" for option in ["silent", "show-error", *options]), encoding="utf-8")
+            # -q first: no .curlrc of the machine takes part.
+            return subprocess.run([str(curl), "-q", "--config", config.as_posix()], capture_output=True, text=True,
+                                  timeout=60)
+
         build = self.run(self.home, ["neura", "build", self.args.examples / "server/hello-server.nra", "-o", "hello-server.nvr"], cwd=server)
         certificate = subprocess.run([str(openssl), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(server / "key.pem"),
                                       "-out", str(server / "cert.pem"), "-days", "2", "-subj", "/CN=localhost", "-addext",
@@ -546,15 +562,18 @@ class Qualification:
                 if len(ports) < 2:
                     reasons.append("the host did not listen")
                 else:
-                    https = subprocess.run([str(curl), "-sS", "--http2", "--cacert", str(server / "cert.pem"), "-w", "%{http_version}",
-                                            "-o", str(server / "https.body"), f"https://127.0.0.1:{ports['https']}/hello?name=qualify"],
-                                           capture_output=True, text=True, timeout=60)
+                    https_url = f"https://127.0.0.1:{ports['https']}/hello?name=qualify"
+                    https = curl_request("https", ["http2", f"cacert = {curl_text((server / 'cert.pem').as_posix())}",
+                                                   f"write-out = {curl_text('%{http_version}')}",
+                                                   f"output = {curl_text((server / 'https.body').as_posix())}",
+                                                   f"url = {curl_text(https_url)}"])
                     if https.stdout != "2" or read(server / "https.body") != "hello, qualify":
                         reasons.append(f"HTTPS with --http2 answered HTTP version '{https.stdout}' and '{read(server / 'https.body')}' "
                                        f"{tail(https.stderr)};")
-                    h2c = subprocess.run([str(curl), "-sS", "--http2-prior-knowledge", "-w", "%{http_version}", "-o",
-                                          str(server / "h2c.body"), f"http://127.0.0.1:{ports['http']}/hello"],
-                                         capture_output=True, text=True, timeout=60)
+                    h2c_url = f"http://127.0.0.1:{ports['http']}/hello"
+                    h2c = curl_request("h2c", ["http2-prior-knowledge", f"write-out = {curl_text('%{http_version}')}",
+                                               f"output = {curl_text((server / 'h2c.body').as_posix())}",
+                                               f"url = {curl_text(h2c_url)}"])
                     if h2c.stdout != "2" or read(server / "h2c.body") != "hello, world":
                         reasons.append(f"h2c answered HTTP version '{h2c.stdout}' and '{read(server / 'h2c.body')}' {tail(h2c.stderr)};")
             finally:
@@ -562,11 +581,13 @@ class Qualification:
                 host.communicate()
             postgres = self.run(self.home, ["neura-server-host", "migrate", "--sql-pool", "main=postgresql://neura@127.0.0.1:1/neura",
                                             server / "hello-server.nvr"], cwd=server)
+            # PostgreSQL is a Windows limit of 0.3.1: the pool must be refused as that limit, not by a connection error.
             if postgres.returncode == 0:
                 reasons.append("a pool on a closed port was accepted;")
-            elif "no PostgreSQL provider" in postgres.stdout + postgres.stderr:
-                reasons.append("the server host has no PostgreSQL provider;")
-        self.report(15, "server host: HTTPS with HTTP/2, h2c, PostgreSQL provider" if not reasons else "server host", " ".join(reasons))
+            elif "this build has no PostgreSQL adapter (a Windows limit of 0.3.1)" not in postgres.stdout + postgres.stderr:
+                reasons.append(f"a PostgreSQL pool was not refused as the Windows limit: {tail(postgres.stdout + postgres.stderr)};")
+        self.report(15, "server host: HTTPS with HTTP/2, h2c, PostgreSQL refused as a Windows limit" if not reasons
+                    else "server host", " ".join(reasons))
 
     def guarded(self, number: int, name: str, check) -> None:
         """Runs a check; an error that it does not handle itself, such as a
