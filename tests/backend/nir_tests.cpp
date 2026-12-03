@@ -26,6 +26,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <set>
 
 namespace neura::testing {
@@ -2453,6 +2454,44 @@ std::uint16_t written_minor(const IrProgram& program) {
     return minor;
 }
 
+// A verifier refusal with the program's own names and numbers taken out, so
+// that one reason stands for every symbol it is given for.
+std::string verifier_reason(const std::string& message) {
+    const std::string_view prefix = "E0706: invalid imported NeuraIR: ";
+    if (!message.starts_with(prefix)) return {};
+    std::string reason;
+    bool quoted = false;
+    for (std::size_t i = prefix.size(); i < message.size(); ++i) {
+        const char c = message[i];
+        if (c == '\'') {
+            if (!quoted) reason += "'_'";
+            quoted = !quoted;
+        } else if (quoted) {
+            continue;
+        } else if (c >= '0' && c <= '9') {
+            if (reason.empty() || reason.back() != 'N') reason += 'N';
+        } else {
+            reason += c;
+        }
+    }
+    return reason;
+}
+
+// The verifier's reasons for a copy without one kind of metadata: what the
+// copy then means is not valid NeuraIR (a `last` binding without its marker is
+// a const being stored). The whole-library run lists every pair it meets.
+const std::map<std::string, std::set<std::string>>& verifier_reasons() {
+    static const std::map<std::string, std::set<std::string>> reasons{
+        {"binding.last",
+         {"store writes to const %N '_'", "a deferred initialization of %N '_' needs binding.last with deferred set",
+          "field %N '_' of record %N '_' is not '_'"}},
+        {"accessor.get", {"accessor %N '_' serves %N '_', which does not name it"}},
+        {"accessor.set", {"accessor %N '_' serves %N '_', which does not name it"}},
+        {"accessor.of", {"field %N '_' names %N '_' as an accessor that does not serve it"}},
+    };
+    return reasons;
+}
+
 } // namespace
 
 // A .nir's copy of a library file must hold everything the installed file
@@ -2503,33 +2542,44 @@ NEURA_TEST(nir, a_library_copy_without_its_metadata_is_refused_at_any_format_ver
     }
     std::set<std::string> covered;
     std::size_t cases = 0;
+    std::vector<std::string> failures;
+    // A refusal is the kind's own E0707 reason, or one of the verifier's
+    // reasons listed for the kind.
+    const auto judge = [&](const std::string& label, const std::string& message,
+                           const std::vector<const MetadataKind*>& kinds) {
+        for (const auto* kind : kinds) {
+            if (message.starts_with("E0707") && message.find(kind->reason) != std::string::npos) return;
+            const auto listed = verifier_reasons().find(kind->name);
+            if (listed != verifier_reasons().end() && listed->second.contains(verifier_reason(message))) return;
+        }
+        failures.push_back(label + ": got '" + message + "'");
+        if (const auto reason = verifier_reason(message); !reason.empty())
+            for (const auto* kind : kinds)
+                std::cout << "nir strip: unlisted verifier reason for " << kind->name << ": " << reason << "\n";
+    };
     for (const auto& name : relative) {
         const auto file = library / name;
         const auto honest = lower_sources({file}, {}, library);
         check_equal(identity_verdict(file, honest, library), std::string(), name + ": the honest copy is accepted");
         auto all = honest;
-        bool any = false;
-        std::vector<std::string> reasons;
-        for (const auto& kind : metadata_kinds(honest)) {
+        const auto kinds = metadata_kinds(honest);
+        std::vector<const MetadataKind*> removed;
+        for (const auto& kind : kinds) {
             auto stripped = honest;
             if (!kind.strip(stripped)) continue;
             kind.strip(all);
-            any = true;
+            removed.push_back(&kind);
             covered.insert(kind.name);
-            reasons.push_back(kind.reason);
             if (whole) std::cout << "nir strip: " << name << ": " << kind.name << "\n";
             ++cases;
-            const auto message = identity_verdict(file, stripped, library);
-            check((message.starts_with("E0707") && message.find(kind.reason) != std::string::npos) ||
-                      message.starts_with("E0706: invalid imported NeuraIR: "),
-                  name + " without " + kind.name + " (format 1." + std::to_string(written_minor(stripped)) +
-                      "): expected E0707 saying '" + kind.reason + "' or E0706, got '" + message + "'");
+            judge(name + " without " + kind.name + " (format 1." + std::to_string(written_minor(stripped)) + ")",
+                  identity_verdict(file, stripped, library), {&kind});
         }
         all.non_nil_uses.clear();
         all.nil_bindings.clear();
         all.nil_results.clear();
         const auto message = identity_verdict(file, all, library);
-        if (!any) {
+        if (removed.empty()) {
             check_equal(message, std::string(), name + " has no metadata to remove");
             continue;
         }
@@ -2537,11 +2587,11 @@ NEURA_TEST(nir, a_library_copy_without_its_metadata_is_refused_at_any_format_ver
         const auto minor = written_minor(all);
         if (!whole && below_1_6.contains(name))
             check(minor < 6, name + " without any metadata is written at 1." + std::to_string(minor));
-        check((message.starts_with("E0707") && std::ranges::any_of(reasons, [&](const std::string& reason) {
-                   return message.find(reason) != std::string::npos;
-               })) || message.starts_with("E0706: invalid imported NeuraIR: "),
-              name + " without any metadata (format 1." + std::to_string(minor) + "): got '" + message + "'");
+        judge(name + " without any metadata (format 1." + std::to_string(minor) + ")", message, removed);
     }
+    for (const auto& failure : failures) std::cout << "nir strip: FAILED " << failure << "\n";
+    check(failures.empty(), std::to_string(failures.size()) + " copies were not refused as expected" +
+                                (failures.empty() ? std::string() : ", first: " + failures.front()));
     if (whole) {
         std::cout << "nir strip: " << relative.size() << " library files, " << cases << " refusals checked\n";
         return;
@@ -2602,10 +2652,11 @@ NEURA_TEST(nir, a_library_copy_without_metadata_the_installed_library_lacks_is_r
         } catch (const Diagnostic& error) {
             message = std::string(error.code()) + ": " + error.what();
         }
+        const auto listed = verifier_reasons().find(kind.name);
         check((message.starts_with("E0707") && message.find(kind.reason) != std::string::npos) ||
-                  message.starts_with("E0706: invalid imported NeuraIR: "),
+                  (listed != verifier_reasons().end() && listed->second.contains(verifier_reason(message))),
               "the sample without " + kind.name + " (format 1." + std::to_string(written_minor(stripped)) +
-                  "): expected E0707 saying '" + kind.reason + "' or E0706, got '" + message + "'");
+                  "): expected E0707 saying '" + kind.reason + "', got '" + message + "'");
     }
     for (const auto* kind : {"user cast", "singleton instance", "static constants", "overload group", "variadic",
                              "payload names"})

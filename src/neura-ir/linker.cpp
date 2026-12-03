@@ -223,8 +223,8 @@ Index index(const IrProgram& program, const Span& site) {
 // these and in nothing else. They are not definitions: the pairing leaves them
 // out on both sides, and an artifact's own are kept as new symbols. An
 // artifact's one must name a module of a library file and be what lowering
-// adds (its name, span, owner and the module's type, nothing else), or the file
-// differs. After the link only the module it names is read, by the order in
+// adds (its name, span, owner and that module's own type, nothing else), or the
+// file differs. After the link only the module it names is read, by the order in
 // which files initialize (initialization_order.cpp).
 bool same_symbol(const IrSymbol& a, const IrSymbol& b);
 std::string symbol_difference(const IrSymbol& a, const IrSymbol& b);
@@ -247,19 +247,20 @@ std::vector<SymbolId> without_generated_dependencies(const IrProgram& program, c
         // one would be compared.
         if (!indexed.children[child].empty())
             conflict(site, file, symbol.name, "a generated dependency has members");
+        const auto module = symbol.type.symbol;
+        const auto owner = module < program.symbols.size() ? source_file(program, module) : no_symbol;
+        if (owner == no_symbol || program.symbols[owner].library_path.empty() ||
+            program.symbols[module].kind != SymbolKind::Module)
+            conflict(site, file, symbol.name, "a generated dependency does not name a module of a library file");
         IrSymbol added{};
         added.kind = symbol.kind;
         added.name = symbol.name;
         added.span = symbol.span;
         added.owner = symbol.owner;
-        added.type = symbol.type;
+        added.type = program.symbols[module].type;
         if (!same_symbol(added, symbol) || !symbol.payload_names.empty())
             conflict(site, file, symbol.name, "a generated dependency is not what lowering adds: " +
                                                   symbol_difference(added, symbol));
-        const auto module = symbol.type.symbol;
-        const auto owner = module < program.symbols.size() ? source_file(program, module) : no_symbol;
-        if (owner == no_symbol || program.symbols[owner].library_path.empty())
-            conflict(site, file, symbol.name, "a generated dependency does not name a module of a library file");
     }
     return kept;
 }
