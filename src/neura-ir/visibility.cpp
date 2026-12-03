@@ -11,6 +11,13 @@
 #include <string>
 #include <unordered_map>
 
+// The rule's switches over IrOp and SymbolKind name every enumerator and
+// have no default: an enumerator added without a decision here is a compile
+// error with GCC and Clang (MSVC only warns).
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic error "-Wswitch"
+#endif
+
 namespace neura {
 
 bool internal_library_path(std::string_view path) {
@@ -239,7 +246,7 @@ private:
 
     // How each operation may yield a value whose type mentions a
     // library-internal declaration. The switch names every IrOp and has no
-    // default, so a new operation does not compile until it is decided here.
+    // default, so a new operation does not compile (GCC, Clang) until it is decided here.
     //   Passes on  the value was made by another node the rule checks: a
     //              read of a slot whose writers are checked (see the table
     //              of reads below), a call's result, a part of an aggregate.
