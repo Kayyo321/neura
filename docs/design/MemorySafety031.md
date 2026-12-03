@@ -558,7 +558,7 @@ Each gap has a number, a kind (**bug**, **missing test**, **missing check**, **a
     - *Location:* a bool above 1, invalid UTF-8, a mismatch between the bytes and elements representations, and nesting beyond 128 (`machine.cpp:3918-3977`, S). A forged trace can reach each of them.
     - *Owner:* mine.
     - *Fix:* `backend-vm` cases, plus forged-trace cases in `backend-host`.
-    - *Status:* **closed.** `backend-vm` `host_completions_are_checked_before_they_become_values` covers a Boolean above 1, invalid UTF-8 (a bad byte and a truncated sequence), each representation mismatch, and nesting at 128 (accepted) and at 129 (rejected), each beside a valid completion of the same shape. The forged-trace route is gap 16.
+    - *Status:* **closed.** `backend-vm` `host_completions_are_checked_before_they_become_values` covers a Boolean above 1, invalid UTF-8 (a bad byte and a truncated sequence), each representation mismatch, and nesting at 128 (accepted) and at 129 (rejected), each beside a valid completion of the same shape. The forged-trace route is gap 16. Since then a value must also use exactly its type's representation (no text or list for a number, no number for text or a collection, nothing for void): `backend-vm` `a_host_answer_must_use_exactly_its_types_representation` checks every kind live through a stub and from an edited trace, for an answer and a callback argument, at tiers 0, 1, 2 and Tier 3 machine code, and `backend-concurrency` `a_delivered_answer_must_use_its_types_representation` an answer delivered to a started request.
 16. **A replay completion is not checked against its request.**
     - *Kind:* argued only.
     - *Location:* `trace.cpp:101-131` (S). It is memory-safe by section 2.6.
