@@ -771,8 +771,18 @@ void AnalysisSession::analyze(std::string_view uri) {
                 doc.newline = file_line_ending(doc.path);
             parse_document(doc);
             documents.emplace(doc.path, std::move(doc));
-        } else
-            found->second.library = file->kind() != SourceKind::User;
+        } else {
+            auto &doc = found->second;
+            doc.library = file->kind() != SourceKind::User;
+            // An external template or stylesheet the editor has not opened is
+            // read again by each analysis; its diagnostics are placed in the
+            // text just read.
+            if (!doc.open && !doc.library && std::filesystem::path(doc.path).extension() != ".nra" &&
+                doc.source != file->text()) {
+                doc.source = file->text();
+                parse_document(doc);
+            }
+        }
     }
     for (auto &[path, doc] : documents)
         index_syntax(doc);

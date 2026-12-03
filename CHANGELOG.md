@@ -126,6 +126,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Fixed
 
+- The language server publishes an error inside an external template or stylesheet, such as an unknown name in a template hole, under the file's own address, and clears it there when the file is fixed or every document that imports it closes. Before, it published nothing: only diagnostics in an open document were sent, and `neura check` was the only way to see the error.
 - `ui.KeyEvent.hash_code` hashes the event's physical `code`. A local variable named `code` hid the field, so two key events that differ only in `code` had the same hash (they were still unequal).
 - `neura emit-ir -o` no longer writes a `.nir` file that its reader refuses: NeuraIR that nests more than 1,024 levels, nodes and types counted together as the reader counts them, is refused with E0811 and no file is written. Before, such a valid program, for example a constant of 1,100 nested `!`, was written and then refused by `neura build` and imports. [Limits](docs/lang/CoreLanguage.md#limits)
 - The language server answers a message that is not JSON, or that nests more than 128 levels, with the JSON-RPC parse error (-32700) and a null id, and reads on; before, it ended with status 1.

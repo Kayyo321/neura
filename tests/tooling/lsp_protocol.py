@@ -165,6 +165,59 @@ class LanguageServerTests(unittest.TestCase):
         self.assertIsInstance(symbols, list)
         self.assertFalse([n for n in self.client.notifications if n.get('id') == 5])
 
+    # External templates: an error inside one has no open document to show in, so the server publishes it under
+    # the template's own address, and clears it there.
+    def template_diagnostics(self, template):
+        """The diagnostics of each publication for `template`, oldest first, after the server has caught up."""
+        self.client.request('workspace/symbol', {'query': 'view'})
+        return [n['params']['diagnostics'] for n in self.client.notifications
+                if n.get('method') == 'textDocument/publishDiagnostics' and n['params']['uri'] == template.as_uri()]
+
+    def open_template_program(self, name='app.nra', version=1):
+        path = self.root / name
+        source = 'let view = html() from "./t.html";\n'
+        path.write_text(source)
+        self.client.open(path, source, version)
+        return path, source
+
+    def test_an_error_in_an_external_template_is_published_for_the_template(self):
+        template = self.root / 't.html'
+        template.write_text('<p>\n  {missing}\n</p>\n')
+        self.open_template_program()
+        published = self.template_diagnostics(template)
+        self.assertTrue(published, 'nothing was published for the template')
+        [diagnostic] = published[-1]
+        self.assertEqual(diagnostic['code'], 'E0304')
+        self.assertEqual(diagnostic['range'], {'start': {'line': 1, 'character': 3},
+                                               'end': {'line': 1, 'character': 10}})
+
+    def test_fixing_an_external_template_clears_its_diagnostics(self):
+        template = self.root / 't.html'
+        template.write_text('<p>{missing}</p>\n')
+        path, source = self.open_template_program()
+        self.assertTrue(self.template_diagnostics(template)[-1])
+        template.write_text('<p>fixed</p>\n')
+        self.client.notify('textDocument/didChange', {'textDocument': {'uri': path.as_uri(), 'version': 2},
+                                                      'contentChanges': [{'text': source}]})
+        self.assertEqual(self.template_diagnostics(template)[-1], [])
+
+    def test_closing_the_importing_document_clears_the_template(self):
+        template = self.root / 't.html'
+        template.write_text('<p>{missing}</p>\n')
+        path, _ = self.open_template_program()
+        self.assertTrue(self.template_diagnostics(template)[-1])
+        self.client.notify('textDocument/didClose', {'textDocument': {'uri': path.as_uri()}})
+        self.assertEqual(self.template_diagnostics(template)[-1], [])
+
+    def test_two_programs_sharing_a_template_do_not_clear_each_other(self):
+        template = self.root / 't.html'
+        template.write_text('<p>{missing}</p>\n')
+        first, _ = self.open_template_program('first.nra')
+        self.open_template_program('second.nra')
+        self.client.notify('textDocument/didClose', {'textDocument': {'uri': first.as_uri()}})
+        [diagnostic] = self.template_diagnostics(template)[-1]
+        self.assertEqual(diagnostic['code'], 'E0304')
+
     def test_unsaved_symbols_completion_hover_and_tokens(self):
         path = self.root / 'new.nra'
         source = ('/// @brief Keep a value.\n'
