@@ -1,11 +1,13 @@
 #include "visibility.hpp"
 
+#include "aggregate.hpp"
 #include "attributes.hpp"
 #include "host_binding.hpp"
 #include "tags.hpp"
 
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace neura {
@@ -101,7 +103,7 @@ public:
     std::vector<VerificationIssue> run() {
         for (const auto& body : program_.bodies) {
             if (library_declaration(program_, body.owner)) continue;
-            for (const auto& node : body.instructions) visit(node);
+            visit_region(body.instructions);
         }
         for (const auto& constant : program_.static_constants) {
             if (library_declaration(program_, constant.field)) continue;
@@ -226,32 +228,151 @@ private:
         if (visibility_.internal(target)) report(node.span, target, "a program names the");
     }
 
-    // The operations whose value may have a type that mentions a
-    // library-internal declaration: they pass on a value some other node
-    // made (a read, a call's result, a part of an aggregate), or they are
-    // checked as named references (allocation, variant construction, type
-    // test or cast, unpack). Every other operation would make such a value
-    // from nothing (a literal, nil, a conversion, a scheduler or host result
-    // typed by the node alone).
-    static bool passes_on(IrOp op) {
+    // How each operation may yield a value whose type mentions a
+    // library-internal declaration. The switch names every IrOp and has no
+    // default, so a new operation does not compile until it is decided here.
+    //   Passes on  the value was made by another node the rule checks: a
+    //              read of a slot whose writers are checked (see the table
+    //              of reads below), a call's result, a part of an aggregate.
+    //   Named      the operation names its type: refused when the type
+    //              mentions an internal declaration, unless lowering made it.
+    //   Projected  EnumProject: passed on only where a test of the same
+    //              value for the same variant guards it (check_projection).
+    //   Nothing    the operation would make the value from nothing (a
+    //              literal, nil, a conversion, a result typed by the node
+    //              alone): refused when the type mentions one.
+    //
+    // Reads of a slot that the runtime does not check against the value it
+    // holds, and what makes the value read one a checked producer wrote:
+    //   Load        a local or parameter: written by Initialize/Store of a
+    //               checked value, or by the caller; a deferred local read
+    //               before its store traps. A program global: its type may
+    //               not hold an internal enum by default (declarations).
+    //   Field       written by its class's constructor or a Store of a
+    //               checked value; a program field may not hold an internal
+    //               enum by default; a program body writes no fixed library
+    //               field; an unset field traps on read.
+    //   Index, RemoveAt  elements written by Collection, RepeatCollection,
+    //               Append or Store of checked values; no operation makes
+    //               default elements.
+    //   Project     a tuple's parts, all written by its Tuple producer.
+    //   EnumProject the payload slots of another variant read as zero or nil
+    //               (no trap): the projection must be guarded by its test.
+    //   ClassCast   checked at run time; a named type besides.
+    //   AnyUnpack   the verifier requires its tag test; a named type besides.
+    //   Receiver    the object a checked allocation made.
+    enum class Yield { PassesOn, Named, Projected, Nothing };
+    static Yield yield_of(IrOp op) {
         switch (op) {
         case IrOp::Load: case IrOp::Field: case IrOp::Index: case IrOp::RemoveAt: case IrOp::Project:
-        case IrOp::EnumProject:
         case IrOp::Call: case IrOp::VirtualCall: case IrOp::CallClosure: case IrOp::Receiver:
         case IrOp::Reference: case IrOp::MakeClosure: case IrOp::ScopedValue: case IrOp::SelectValue:
         case IrOp::Tuple: case IrOp::Collection: case IrOp::RepeatCollection: case IrOp::Pending:
+        case IrOp::ConformanceCall:
+            return Yield::PassesOn;
         case IrOp::Allocate: case IrOp::EnumConstruct: case IrOp::ClassIs: case IrOp::ClassCast:
         case IrOp::AnyUnpack:
-            return true;
-        default:
-            return false;
+            return Yield::Named;
+        case IrOp::EnumProject:
+            return Yield::Projected;
+        case IrOp::Initialize: case IrOp::Store: case IrOp::Integer: case IrOp::Float: case IrOp::String:
+        case IrOp::Boolean: case IrOp::Unary: case IrOp::Binary: case IrOp::ShortCircuit: case IrOp::ExternalCall:
+        case IrOp::BaseInitialize: case IrOp::Length: case IrOp::Append: case IrOp::Return: case IrOp::Block:
+        case IrOp::Branch: case IrOp::Loop: case IrOp::Break: case IrOp::Continue: case IrOp::Destroy:
+        case IrOp::Discard: case IrOp::Convert: case IrOp::CollectionVersion: case IrOp::Fail:
+        case IrOp::EnumTag: case IrOp::ComparisonChain: case IrOp::TextLength: case IrOp::TextByteAt:
+        case IrOp::TextSlice: case IrOp::TextFromUtf8: case IrOp::TextEqual: case IrOp::ReinterpretFloat:
+        case IrOp::TrapMessage: case IrOp::Nil: case IrOp::ClassHash: case IrOp::ClassText:
+        case IrOp::ValueEquals: case IrOp::ValueHash: case IrOp::ValueText: case IrOp::ReferencePlace:
+        case IrOp::TaskScope: case IrOp::Spawn: case IrOp::SchedulerCall: case IrOp::HookRead:
+        case IrOp::HookAdmit: case IrOp::AnyPack: case IrOp::AnyTag: case IrOp::Cleanup: case IrOp::Yield:
+        case IrOp::ConcatText: case IrOp::TypeOf: case IrOp::Reflect: case IrOp::RetainCellStorage:
+        case IrOp::RetainObjectStorage: case IrOp::RegisterSoftCell:
+            return Yield::Nothing;
         }
+        return Yield::Nothing;
+    }
+
+    // Variants known to be held, by an enclosing test, for a constant local:
+    // (local, variant ordinal).
+    std::vector<std::pair<SymbolId, std::size_t>> facts_;
+
+    // A projection of variant V of a constant local's value: guarded when an
+    // enclosing test of the same local is known to hold V (check_facts).
+    void check_projection(const IrNode& node) {
+        const auto found = internal_in(node.type);
+        if (found == no_symbol) return;
+        const bool guarded = !node.operands.empty() && node.operands.front().op == IrOp::Load &&
+                             constant_local(node.operands.front().symbol) && valid(node.symbol) &&
+                             std::ranges::find(facts_, std::pair{node.operands.front().symbol,
+                                                                 enum_ordinal(program_, node.symbol)}) != facts_.end();
+        if (!guarded) report(node.span, found, "a projection that no test of its variant guards yields a value of the");
+    }
+
+    bool constant_local(SymbolId id) const {
+        return valid(id) && symbol(id).kind == SymbolKind::Local && symbol(id).constant;
+    }
+
+    // `EnumTag(Load L) == k` (in either order): (L, k).
+    std::optional<std::pair<SymbolId, std::size_t>> tag_test(const IrNode& test) const {
+        if (test.op != IrOp::Binary || test.text != "==" || test.operands.size() != 2) return std::nullopt;
+        for (int side = 0; side < 2; ++side) {
+            const auto& tag = test.operands[side];
+            const auto& number = test.operands[1 - side];
+            if (tag.op != IrOp::EnumTag || tag.operands.size() != 1 || tag.operands.front().op != IrOp::Load ||
+                !constant_local(tag.operands.front().symbol) || number.op != IrOp::Integer)
+                continue;
+            std::size_t ordinal = 0;
+            try {
+                ordinal = static_cast<std::size_t>(std::stoull(number.text));
+            } catch (...) {
+                return std::nullopt;
+            }
+            return std::pair{tag.operands.front().symbol, ordinal};
+        }
+        return std::nullopt;
+    }
+
+    // The other variant of a two-variant enum, for a test known to fail.
+    std::optional<std::pair<SymbolId, std::size_t>> other(const std::pair<SymbolId, std::size_t>& fact) const {
+        const auto& type = symbol(fact.first).type;
+        if (type.kind != TypeKind::Enum || !valid(type.symbol)) return std::nullopt;
+        std::size_t count = 0;
+        for (const auto& item : program_.symbols)
+            if (item.kind == SymbolKind::Variant && item.owner == type.symbol) ++count;
+        if (count != 2 || fact.second > 1) return std::nullopt;
+        return std::pair{fact.first, 1 - fact.second};
+    }
+
+    static bool ends_in_return(const std::vector<IrNode>& region) {
+        return !region.empty() && region.back().op == IrOp::Return;
+    }
+
+    // The statements of a region in order; after `if (tag(L) == k) { ... return; }`
+    // with no else, the rest of the region knows L holds the other variant.
+    void visit_region(const std::vector<IrNode>& region) {
+        const auto mark = facts_.size();
+        for (const auto& node : region) {
+            visit(node);
+            if (node.op == IrOp::Branch && node.alternative.empty() && ends_in_return(node.body) &&
+                !node.operands.empty())
+                if (const auto test = tag_test(node.operands.front()))
+                    if (const auto rest = other(*test)) facts_.push_back(*rest);
+        }
+        facts_.resize(mark);
     }
 
     void check_value_type(const IrNode& node) {
-        if (!passes_on(node.op)) {
+        switch (yield_of(node.op)) {
+        case Yield::Nothing:
             if (const auto found = internal_in(node.type); found != no_symbol)
                 report(node.span, found, "an operation makes from nothing a value of the");
+            break;
+        case Yield::Projected:
+            check_projection(node);
+            break;
+        case Yield::PassesOn: case Yield::Named:
+            break;
         }
         switch (node.op) {
         // Named by its type: allocation, variant construction, type test or
@@ -322,8 +443,19 @@ private:
         const bool scope = node.op == IrOp::TaskScope && valid(node.symbol);
         if (scope) scopes_.push_back(node.symbol);
         for (const auto& child : node.operands) visit(child);
-        for (const auto& child : node.body) visit(child);
-        for (const auto& child : node.alternative) visit(child);
+        // A Branch or SelectValue on a tag test: its body knows the variant,
+        // and its alternative knows the other one of a two-variant enum.
+        std::optional<std::pair<SymbolId, std::size_t>> test;
+        if ((node.op == IrOp::Branch || node.op == IrOp::SelectValue) && !node.operands.empty())
+            test = tag_test(node.operands.front());
+        const auto mark = facts_.size();
+        if (test) facts_.push_back(*test);
+        visit_region(node.body);
+        facts_.resize(mark);
+        if (test)
+            if (const auto rest = other(*test)) facts_.push_back(*rest);
+        visit_region(node.alternative);
+        facts_.resize(mark);
         if (scope) scopes_.pop_back();
     }
 
@@ -346,27 +478,52 @@ private:
         }
         if (!base_constructed) return;
         if (inits.empty()) report(symbol(cls).span, base, "a program class never runs a constructor of");
+        // As E0506 requires in source: the base constructor runs as the
+        // first statement of each constructor, nested in nothing.
         for (const auto init : inits) {
-            bool runs = false;
-            std::function<void(const IrNode&)> find = [&](const IrNode& node) {
-                if (node.op == IrOp::BaseInitialize && valid(node.symbol) && symbol(node.symbol).owner == base)
-                    runs = true;
-                for (const auto* region : {&node.operands, &node.body, &node.alternative})
-                    for (const auto& child : *region) find(child);
-            };
-            for (const auto& body : program_.bodies)
-                if (body.owner == init)
-                    for (const auto& node : body.instructions) find(node);
-            if (!runs) report(symbol(init).span, base, "a program constructor never runs a constructor of");
+            bool first = false;
+            for (const auto& body : program_.bodies) {
+                if (body.owner != init || body.instructions.empty()) continue;
+                auto statement = &body.instructions.front();
+                if (statement->op == IrOp::Discard && statement->operands.size() == 1)
+                    statement = &statement->operands.front();
+                first = statement->op == IrOp::BaseInitialize && valid(statement->symbol) &&
+                        symbol(statement->symbol).owner == base;
+            }
+            if (!first) report(symbol(init).span, base, "a program constructor does not first run a constructor of");
         }
     }
 
+    // Every type-bearing field of a program declaration (IrSymbol), and what
+    // the rule does with it. A type the source states (a payload, a bound, an
+    // alias target, a base or interface, an attribute) cannot mention an
+    // internal declaration in source, which cannot name one: refused. A type
+    // lowering may infer (a field's, a global's, a local's, a parameter's of
+    // a lambda, a function's result) can, from the type of the value that
+    // fills it, which a checked producer made (the table of reads above):
+    // allowed, except that a field or global whose default would be such a
+    // value (an enum, or a tuple or array of one) is refused.
+    //   type             per kind below
+    //   payload_types    stated (Variant): refused
+    //   bound, additional_bounds  stated (TypeParameter): refused
+    //   interfaces       stated: refused
+    //   base             stated, named: program-visible, and the library
+    //                    base rules (check_library_base)
+    //   overrides        a library method overridden: exported or visible
+    //   attributes       symbols named: visible; types: refused
+    //   parameters       each is a Parameter symbol of its own (below)
+    //   generics         each is a TypeParameter symbol of its own (below)
+    //   singleton_instance, overload_group  program symbols
+    //   instance arguments  not on IrSymbol before specialization
+    // The switch names every SymbolKind and has no default.
     void check_declaration(SymbolId id) {
         const auto& item = symbol(id);
         const auto& span = item.span;
-        if (item.kind == SymbolKind::Import) return;
         const auto named = [&](SymbolId target) {
             if (valid(target) && visibility_.internal(target)) report(span, target, "a program declaration names the");
+        };
+        const auto stated = [&](const IrType& type, std::string_view what) {
+            if (const auto found = internal_in(type); found != no_symbol) report(span, found, what);
         };
         named(item.base);
         if (item.kind == SymbolKind::Class && valid(item.base) && library_declaration(program_, item.base))
@@ -374,17 +531,41 @@ private:
         if (valid(item.overrides) && library_declaration(program_, item.overrides) &&
             !(member(item.overrides) ? symbol(item.overrides).exported : !visibility_.internal(item.overrides)))
             report(span, item.overrides, "a program declaration overrides the");
-        for (const auto& face : item.interfaces)
-            if (const auto found = internal_in(face); found != no_symbol)
-                report(span, found, "a program declaration implements the");
+        for (const auto& face : item.interfaces) stated(face, "a program declaration implements the");
         for_each_attribute_symbol(item.attributes, [&](SymbolId target) { named(target); });
-        // An alias a program declares names only what it could name.
-        if (item.kind == SymbolKind::Alias)
-            if (const auto found = internal_in(item.type); found != no_symbol)
-                report(span, found, "a program alias names the");
-        if (item.kind == SymbolKind::Field || item.kind == SymbolKind::Global)
+        auto attributes = item.attributes;
+        for_each_attribute_type(attributes, [&](IrType& type) { stated(type, "a program attribute states the"); });
+        switch (item.kind) {
+        case SymbolKind::File: case SymbolKind::Module: case SymbolKind::Class: case SymbolKind::Interface:
+        case SymbolKind::Enum:
+            // Their type is themselves.
+            break;
+        case SymbolKind::Import:
+            // Generated dependency imports name library modules; the
+            // references a body makes through any import are checked there.
+            break;
+        case SymbolKind::Alias:
+            stated(item.type, "a program alias names the");
+            break;
+        case SymbolKind::Variant:
+            for (const auto& payload : item.payload_types) stated(payload, "a program variant's payload states the");
+            break;
+        case SymbolKind::TypeParameter:
+            if (item.bound) stated(*item.bound, "a program type parameter's bound states the");
+            for (const auto& bound : item.additional_bounds)
+                stated(bound, "a program type parameter's bound states the");
+            break;
+        case SymbolKind::Field: case SymbolKind::Global:
             if (const auto found = internal_value_in(item.type); found != no_symbol)
                 report(span, found, "a program field or global holds, by default, a value of the");
+            break;
+        case SymbolKind::Function: case SymbolKind::Parameter: case SymbolKind::Local:
+            // Inferred or filled by a caller or a checked producer.
+            break;
+        case SymbolKind::Law:
+            stated(item.type, "a program law states the");
+            break;
+        }
     }
 };
 
