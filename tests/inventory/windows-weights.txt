@@ -58,6 +58,7 @@ hook-references 316  # measured: Tier 1 Windows shards, run 46216583896 (a664b73
 doc-examples 315  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 ir-optimization-structure 310  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lifecycle-bootstrap 306  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
+stdlib-net-dns-doq-loopback 300  # estimate: not yet measured on Windows; registered only with the server components
 backend-conversion 260  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lifecycle-update 258  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 concurrency-tiers-parallel 256  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
@@ -116,6 +117,7 @@ stdlib-net-http 65  # measured: Tier 1 Windows shards, run 46216583896 (a664b732
 lifetime-programs-propagation-cleanup 63  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-linked-list 62  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lifetime-programs-using-matrix 61  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
+host-quic-provider 60  # estimate: not yet measured on Windows; registered only with the server components
 stdlib-string 59  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 records-boundary 58  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-json 57  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
@@ -441,4 +443,3 @@ util-int128 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 util-line-endings 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 value-members-layered-enums 1  # estimate: Linux x86-64 at 1decb0ee took 0.12 s; not yet measured on Windows
 version-consistency 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
-stdlib-net-dns-doq-loopback 1  # estimate: the script skips on Windows (exit 77); registered only with the server components

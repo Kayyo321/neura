@@ -567,18 +567,16 @@ jobs:
       - name: Require an MSVC build without Neura compiler warnings
         shell: pwsh
         run: ./.github/scripts/check-msvc-warnings.ps1 build-windows-msvc-tls/build.log
-      # The TLS and HTTP/2 entries, the QUIC loopback test, and the Windows
-      # crypto host test; the rest of the suite runs in build-and-test-windows
-      # above. With nghttp2, stdlib-net-http-proto leaves hpack-tests to an
-      # entry of its own, stdlib-net-http-proto-hpack, which no other Windows
-      # job registers. stdlib-net-dns-doq-loopback is left out: it skips on
-      # Windows, where its SSL_CERT_FILE trust does not reach the certificate
-      # store.
+      # The TLS and HTTP/2 entries, the QUIC provider and loopback tests, the
+      # DoQ loopback test, and the Windows crypto host test; the rest of the
+      # suite runs in build-and-test-windows above. With nghttp2,
+      # stdlib-net-http-proto leaves hpack-tests to an entry of its own,
+      # stdlib-net-http-proto-hpack, which no other Windows job registers.
       - name: Test the TLS and HTTP/2 entries
         run: >
           ctest --test-dir build-windows-msvc-tls --parallel 6 --no-tests=error
           --output-on-failure --output-junit ctest-junit.xml
-          -R "^(tls-material|stdlib-net-tls|stdlib-net-tls-loopback|stdlib-net-dtls-loopback|server-http-tls|server-http-listeners|server-host|server-host-h2c|hpack-codec|stdlib-net-http-h2-loopback|stdlib-net-http-h2-interop|stdlib-net-http-native-fetch|stdlib-net-http-proto|stdlib-net-http-proto-hpack|stdlib-net-rpc|stdlib-net-quic-loopback|host-windows-secret-memory)$"
+          -R "^(tls-material|stdlib-net-tls|stdlib-net-tls-loopback|stdlib-net-dtls-loopback|server-http-tls|server-http-listeners|server-host|server-host-h2c|hpack-codec|stdlib-net-http-h2-loopback|stdlib-net-http-h2-interop|stdlib-net-http-native-fetch|stdlib-net-http-proto|stdlib-net-http-proto-hpack|stdlib-net-rpc|stdlib-net-quic-loopback|host-quic-provider|stdlib-net-dns-doq-loopback|host-windows-secret-memory)$"
       # stdlib-net-dtls-loopback skips its interactive OpenSSL-tool cases on
       # Windows (OpenSSL's s_server and s_client read a piped standard input
       # before they look at the socket) and prints the result of a reduced
@@ -597,11 +595,11 @@ jobs:
           "DTLS interop with OpenSSL's tool skipped on Windows: $($skipped.Count) cases" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           foreach ($line in $probe) { $line; "Reduced interop probe: $line" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
           if (-not $probe) { "No probe line in $log" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
-      # The 17 selected entries and stdlib-install, the fixture the stdlib
+      # The 19 selected entries and stdlib-install, the fixture the stdlib
       # areas need: a selected entry that is not registered fails here.
       - name: Require every selected test to have run
         if: ${{ !cancelled() }}
-        run: python scripts/check-test-report.py build-windows-msvc-tls/ctest-junit.xml --minimum 18
+        run: python scripts/check-test-report.py build-windows-msvc-tls/ctest-junit.xml --minimum 20
       - name: Upload the build and test evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
