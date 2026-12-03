@@ -1,14 +1,48 @@
-let frozen = import:Std.Collections.Frozen;
 let controls = import:Std.Ui.Controls;
+let error = import:Std.Core.Error;
 let forms = import:Std.Ui.Forms;
+let frozen = import:Std.Collections.Frozen;
+let model = import:Std.Ui.ModelHost;
+let result = import:Std.Core.Result;
 let test = import:Std.Test;
 let ui = import:Std.Ui;
+
+let button_view = html(on_press: func(ui.ClickEvent) -> void) {
+    <button type="button" on:click={on_press}>x</button>
+};
+
+// Events as a program gets them: a model host delivers each to the handler it is given, for a mounted component.
+let Session = class (
+    export last host: model.Host;
+    export last top: ui.Component;
+    export last root: ui.Root;
+
+    export let init = func() {
+        host = new model.Host();
+        top = ui.component<int32>(new ui.State<int32>(0), new func(value: int32) -> ui.View =>
+            button_view(new func(event: ui.ClickEvent) {}));
+        root = test.assert_ok<ui.Root>(ui.mount(host, "#app", top));
+    };
+
+    export let run = func {
+        host.end_batch();
+        root.run();
+    };
+);
 
 let EqualityHashTests = module (
     let agree = func(a: class, b: class) -> void {
         test.assert(a.equals(b));
         test.assert(b.equals(a));
         test.assert_equal_uint64(a.hash_code() as uint64, b.hash_code() as uint64);
+    };
+
+    // A field's state as its control renders it: a touched field whose draft does not parse.
+    let field_state = func(draft: string) -> forms.FieldState {
+        let field = new forms.Field<int32>("f", "F", draft, new func(text: string) -> result.Result<int32> =>
+            result.Result<int32>.Err(error.custom("test.bad", "bad")));
+        field.touch();
+        return field.state.get();
     };
 
     export let test_choice_and_row_agree = func() -> void {
@@ -19,21 +53,51 @@ let EqualityHashTests = module (
     };
 
     export let test_field_state_agrees = func() -> void {
-        agree(new forms.FieldState("x", true, false, "bad"), new forms.FieldState("x", true, false, "bad"));
-        test.assert(not new forms.FieldState("x", true, false, "bad").equals(new forms.FieldState("y", true, false, "bad")));
-        test.assert(not new forms.FieldState("x", true, false, "bad").equals(new controls.Choice("x", "bad")));
+        agree(field_state("x"), field_state("x"));
+        test.assert(not field_state("x").equals(field_state("y")));
+        test.assert(not field_state("x").equals(new controls.Choice("x", "bad")));
     };
 
     export let test_event_values_agree = func() -> void {
-        last keys = new ui.Modifiers(false, true, false, false);
-        agree(keys, new ui.Modifiers(false, true, false, false));
-        test.assert(not keys.equals(new ui.Modifiers(true, true, false, false)));
-        test.assert_equal_string("Modifiers(alt=false, ctrl=true, meta=false, shift=false)", keys.to_string());
-        agree(new ui.KeyEvent("a", "KeyA", keys, false), new ui.KeyEvent("a", "KeyA", keys, false));
-        test.assert(not new ui.KeyEvent("a", "KeyA", keys, false).equals(new ui.KeyEvent("b", "KeyA", keys, false)));
-        agree(new ui.ClickEvent(0, 1.5, 2.5, keys, 1), new ui.ClickEvent(0, 1.5, 2.5, keys, 1));
-        agree(new ui.ScrollEvent(0.0, -0.0), new ui.ScrollEvent(-0.0, 0.0));
-        test.assert_equal_string("SubmitEvent(submitter=ok)", new ui.SubmitEvent("ok").to_string());
+        let session = new Session();
+        let clicks: ui.ClickEvent[list] = new;
+        let moves: ui.PointerEvent[list] = new;
+        let inputs: ui.InputEvent[list] = new;
+        let submits: ui.SubmitEvent[list] = new;
+        let click = new func(event: ui.ClickEvent) {
+            clicks.append(event);
+        };
+        let move = new func(event: ui.PointerEvent) {
+            moves.append(event);
+        };
+        let input = new func(event: ui.InputEvent) {
+            inputs.append(event);
+        };
+        session.host.click(1, session.top, click);
+        session.host.click(1, session.top, click);
+        session.host.pointer_move(1, session.top, move, 1.5, 2.5);
+        session.host.pointer_move(2, session.top, move, 1.5, 2.5);
+        session.host.pointer_move(3, session.top, move, 3.5, 2.5);
+        session.host.input(1, session.top, input, "a");
+        session.host.input(1, session.top, input, "a");
+        session.host.input(1, session.top, input, "b");
+        session.host.submit(1, session.top, new func(event: ui.SubmitEvent) {
+            submits.append(event);
+        });
+        session.run();
+        test.assert_equal_int64(2, clicks.length as int64);
+        last keys = clicks[0].modifiers;
+        agree(keys, clicks[1].modifiers);
+        test.assert_equal_string("Modifiers(alt=false, ctrl=false, meta=false, shift=false)", keys.to_string());
+        agree(clicks[0], clicks[1]);
+        test.assert_equal_int64(3, moves.length as int64);
+        agree(moves[0], moves[1]);
+        test.assert(not moves[0].equals(moves[2]));
+        test.assert_equal_int64(3, inputs.length as int64);
+        agree(inputs[0], inputs[1]);
+        test.assert(not inputs[0].equals(inputs[2]));
+        test.assert_equal_int64(1, submits.length as int64);
+        test.assert_equal_string("SubmitEvent(submitter=)", submits[0].to_string());
         test.assert_equal_string("FocusEvent", new ui.FocusEvent().to_string());
         agree(new ui.FocusEvent(), new ui.FocusEvent());
     };

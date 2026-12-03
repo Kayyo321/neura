@@ -462,8 +462,13 @@ void internal_use(const IrProgram& program, SymbolId target, const Span& use, Sy
     if (declared->standard ? used->standard : !used->standard && contains(declared->directory, used->directory))
         return;
     const auto& item = program.symbols[target];
-    auto error = Diagnostic(use, std::string(kind_word(program, target)) + " " + in_quotes(item.name) +
-                                     " is internal to its library")
+    // A constructor is used by `new`, `super.init` and the implicit call of
+    // a base's constructor, where the program never writes `init`.
+    const bool constructor = item.name == "init" && valid(program, item.owner) &&
+                             program.symbols[item.owner].kind == SymbolKind::Class;
+    const auto what = constructor ? "the constructor of " + in_quotes(program.symbols[item.owner].name)
+                                  : std::string(kind_word(program, target)) + " " + in_quotes(item.name);
+    auto error = Diagnostic(use, what + " is internal to its library")
         .with_code("E0911").label("used outside the library that declares it");
     if (const auto at = tag_span(item, TagId::Internal))
         error.label(*at, in_quotes(item.name) + " is marked internal here");

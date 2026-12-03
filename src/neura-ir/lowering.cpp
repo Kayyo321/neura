@@ -382,7 +382,10 @@ private:
     void check_interfaces(SymbolId id);
     void check_constructor(SymbolId id, const Declaration& decl);
     void check_constructor_shorthand(SymbolId id, const Declaration& decl);
-    void require_implicit_constructor(SymbolId cls, const Span& span);
+    // The base constructor that a class without one, or `=> set`, calls with
+    // no arguments: E0506 when there is none, and its tags as a use from
+    // `scope` at `span`.
+    void require_implicit_constructor(SymbolId cls, const Span& span, SymbolId scope);
 
     SymbolId own_member(SymbolId owner, std::string_view name) const;
     SymbolId member(SymbolId owner, std::string_view name, bool exported) const;
@@ -3072,7 +3075,10 @@ IrNode Lowering::call(const Expr& expr, Context& context, const IrType* expected
         }
         if (!expr.type_arguments.empty())
             throw Diagnostic(expr.span, "super.init takes no type arguments").with_code("E0417");
-        if (target == no_symbol) require_implicit_constructor(callee.operands.front().type.symbol, expr.span);
+        if (target == no_symbol)
+            require_implicit_constructor(callee.operands.front().type.symbol, expr.span, lexical_owner(context));
+        else
+            check_tagged_use(program_, target, expr.span, lexical_owner(context));
         result.op = IrOp::BaseInitialize;
         result.operands = std::move(callee.operands);
         result.symbol = select_overload(target, expr, 1, {}, context, result);
@@ -3208,8 +3214,11 @@ IrNode Lowering::allocate(const Expr& expr, Context& context, const IrType* targ
                                      trusted_pointer_declaration(program_, lexical_owner(context));
         if (!symbol(target).exported && !inside(lexical_owner(context), id) && !pointer_factory)
             throw Diagnostic(expr.span, "constructor is not exported").with_code("E0507");
+        // `new` uses the constructor as a call uses a function: its tags
+        // apply here (E0911, W0001, W0002). Alternatives share the group's.
+        check_tagged_use(program_, target, expr.span, lexical_owner(context));
     } else {
-        require_implicit_constructor(id, expr.span);
+        require_implicit_constructor(id, expr.span, lexical_owner(context));
     }
     auto result = node(IrOp::Allocate, expr.span, object);
     result.symbol = select_overload(target, expr, 0, receiver_arguments(object), context, result);
@@ -5738,10 +5747,13 @@ void Lowering::check_constructor_shorthand(SymbolId id, const Declaration& decl)
     }
     if (symbol(owner).base != no_symbol && symbol(owner).base != root_class_) {
         try {
-            require_implicit_constructor(owner, *decl.set_shorthand);
+            require_implicit_constructor(owner, *decl.set_shorthand, owner);
         } catch (Diagnostic& error) {
-            error.help("'=> set' calls super.init() first; write the constructor as a block that calls "
-                       "super.init(...) itself");
+            // Only a missing zero-argument base constructor (E0506) is helped
+            // by an explicit super.init; an internal one (E0911) is not.
+            if (error.code() == "E0506")
+                error.help("'=> set' calls super.init() first; write the constructor as a block that calls "
+                           "super.init(...) itself");
             throw;
         }
     }
@@ -5779,7 +5791,7 @@ void Lowering::check_constructor(SymbolId id, const Declaration& decl) {
     throw Diagnostic(decl.span, "derived constructor must start with super.init").with_code("E0506");
 }
 
-void Lowering::require_implicit_constructor(SymbolId cls, const Span& span) {
+void Lowering::require_implicit_constructor(SymbolId cls, const Span& span, SymbolId scope) {
     for (auto base = symbol(cls).base; base != no_symbol; base = symbol(base).base) {
         const auto inherited = own_member(base, "init");
         if (inherited == no_symbol) continue;
@@ -5792,6 +5804,7 @@ void Lowering::require_implicit_constructor(SymbolId cls, const Span& span) {
         if (!accepts_zero(inherited) && std::ranges::none_of(branches, accepts_zero))
             throw Diagnostic(span, "class '" + symbol(cls).name + "' needs a constructor to initialize its base")
                 .with_code("E0506");
+        check_tagged_use(program_, inherited, span, scope);
         return;
     }
 }

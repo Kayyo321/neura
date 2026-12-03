@@ -1,0 +1,7 @@
+// A class without a constructor calls its base's constructor with no arguments when it is made: an #Internal
+// one is refused outside its library (E0911), at the `new`. The library is acme/ (in
+// internal-implicit-constructor.files).
+let shapes = import:Acme.Shapes;
+
+let Zero = class : shapes.Origin ();
+let zero = new Zero();
