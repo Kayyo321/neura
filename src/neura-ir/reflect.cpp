@@ -10,6 +10,7 @@
 #include "host_binding.hpp"
 #include "reference_storage.hpp"
 #include "value_layout.hpp"
+#include "tags.hpp"
 #include "visibility.hpp"
 
 #include <algorithm>
@@ -100,6 +101,7 @@ public:
             .with_code("E0899");
         span_ = symbol(module_).span;
         visibility_.emplace(program_);
+        for (const auto& instance : program_.instances) instance_of_.emplace(instance.instance, &instance);
         setup();
         for (auto* site : sites) {
             const bool holds = site->text == "pack" || site->text == "unpack";
@@ -156,6 +158,7 @@ private:
 
     IrProgram& program_;
     std::optional<LibraryVisibility> visibility_;
+    std::map<SymbolId, const IrInstance*> instance_of_;
     std::set<SymbolId> intrinsics_;
     SymbolId module_ = no_symbol;
     SymbolId root_ = no_symbol;
@@ -286,7 +289,46 @@ private:
     // its members or call them. A generic instance with such a type argument
     // (ArrayList<Seal>) is left out the same way, since its members could
     // hand out or take the argument's values.
-    bool hidden(const IrType& type) const { return visibility_ && visibility_->internal(type); }
+    bool hidden(const IrType& type) const {
+        return (visibility_ && visibility_->internal(type)) || tagged_type(type);
+    }
+
+    // A standard library declaration tagged `.Internal` cannot be named from
+    // a program (E0911), so reflection treats it as the program sees it: a
+    // tagged type, or one inside a tagged scope, is not in the universe, and a
+    // tagged field, constructor or method is not exported. A project's
+    // `.Internal` limit depends on where a use is written, which reflection
+    // does not know, so it is not applied here.
+    bool library_internal(SymbolId id) const {
+        if (!valid(id)) return false;
+        if (const auto found = instance_of_.find(id); found != instance_of_.end() && found->second->generic != no_symbol)
+            id = found->second->generic;
+        const auto file = source_file(program_, id);
+        if (file == no_symbol || symbol(file).library_path.empty()) return false;
+        for (auto scope = id; valid(scope) && scope != file; scope = symbol(scope).owner) {
+            if (has_tag(symbol(scope), TagId::Internal)) return true;
+            if (symbol(scope).owner == scope) break;
+        }
+        return false;
+    }
+
+    // A type that mentions a tagged declaration, in itself, in a type
+    // argument, or in the signature of a function value's class.
+    bool tagged_type(const IrType& type, int depth = 0) const {
+        if (depth > 64) return false;
+        if (type.kind == TypeKind::Object || type.kind == TypeKind::Enum) {
+            if (library_internal(type.symbol)) return true;
+            if (const auto found = instance_of_.find(type.symbol); found != instance_of_.end() &&
+                std::ranges::any_of(found->second->arguments,
+                                    [&](const IrType& part) { return tagged_type(part, depth + 1); }))
+                return true;
+        }
+        return std::ranges::any_of(type.arguments, [&](const IrType& part) { return tagged_type(part, depth + 1); });
+    }
+
+    // Whether reflection may reach a field, constructor or method.
+    bool exported(SymbolId id) const { return symbol(id).exported && !library_internal(id); }
+
 
     bool reflectable(const IrType& type) const {
         if (!concrete(type) || scope_bound(type) || hidden(type)) return false;
@@ -377,7 +419,7 @@ private:
                 member.symbol = id;
                 member.name = item.name;
                 member.type = item.type;
-                member.exported = item.exported;
+                member.exported = exported(id);
                 member.constant = item.constant;
                 if (const auto* last = find_attribute(item, AttributeId::BindingLast)) {
                     (void)last;
@@ -932,7 +974,7 @@ private:
                 if (symbol(id).kind == SymbolKind::Class && !abstract(id)) {
                     const auto inits = constructors(id);
                     for (std::size_t j = 0; j < inits.size(); ++j)
-                        result += "C\t" + std::to_string(j) + "\t" + (symbol(inits[j]).exported ? "e" : "") + "\n" +
+                        result += "C\t" + std::to_string(j) + "\t" + (exported(inits[j]) ? "e" : "") + "\n" +
                                   params(inits[j]);
                     if (inits.empty()) result += "C\t0\te\n";
                 }
@@ -940,8 +982,8 @@ private:
                     for (const auto method : methods(id)) {
                         const auto& item = symbol(method);
                         std::string flags;
-                        if (item.exported) flags += 'e';
-                        if (item.exported && invocable(method)) flags += 'v';
+                        if (exported(method)) flags += 'e';
+                        if (exported(method) && invocable(method)) flags += 'v';
                         result += "M\t" + escape(item.name) + "\t" + std::to_string(ord_or_any(item.type)) + "\t" +
                                   flags + "\n" + tags(item) + params(method);
                     }
@@ -1531,7 +1573,7 @@ private:
                         kinds.push_back(ord_or_any(symbol(parameter).type));
                         if (!this->usable(symbol(parameter).type)) usable = false;
                     }
-                    if (!usable || !symbol(inits[j]).exported) {
+                    if (!usable || !exported(inits[j])) {
                         statements.push_back(branch(binary("==", load(build.parameters[1]), integer(static_cast<std::int64_t>(j))),
                                                     {trap("reflection: constructor " + std::to_string(j) + " of " + name +
                                                           (usable ? " is not exported" : " cannot be called dynamically"))}));
@@ -1686,7 +1728,7 @@ private:
                 for (std::size_t m = 0; m < all.size(); ++m) {
                     const auto method = all[m];
                     const auto selected = binary("==", load(build.parameters[2]), integer(static_cast<std::int64_t>(m)));
-                    if (!symbol(method).exported) {
+                    if (!exported(method)) {
                         statements.push_back(branch(selected, {trap("reflection: method " + symbol(method).name + " of " +
                                                                     name + " is not exported")}));
                         continue;
