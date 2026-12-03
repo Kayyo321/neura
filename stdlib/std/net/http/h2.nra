@@ -1279,7 +1279,7 @@ export let H2 = module (
     export let client_over = func(transport: Transport<uint8[list], uint8[list]>, authority: string, scheme: string,
         settings: H2Settings) -> Result<H2Client> {
         last opened = new session.Session(transport, false, limits_of(settings));
-        opened.guard = Optional<session.ReadGuard>.Some(new WaitGuard(transport, settings, false, true));
+        opened.guard = Optional<session.TransportGuard>.Some(new WaitGuard(transport, settings, false, true));
         opened.start()?;
         return Result<H2Client>.Ok(new H2Client(Seal.Value, opened, authority, scheme));
     };
@@ -1442,7 +1442,7 @@ export let H2 = module (
     let begin_serving = func(connection: session.Session, transport: Transport<uint8[list], uint8[list]>,
         settings: H2Settings) -> Result<bool> {
         last guard = new WaitGuard(transport, settings, true, true);
-        connection.guard = Optional<session.ReadGuard>.Some(guard);
+        connection.guard = Optional<session.TransportGuard>.Some(guard);
         match (connection.start()) {
             Result.Ok(_) => {},
             Result.Err(problem) => {
@@ -1465,7 +1465,7 @@ export let H2 = module (
     /// them by what is left of it, as well as the TLS writes made meanwhile. Without the clock the limits apply per
     /// read, the preface may take at most 16 reads, and a connection with no stream open at most 64.
     .[Final, NotThreadSafe]
-    let WaitGuard = class implements session.ReadGuard (
+    let WaitGuard = class implements session.TransportGuard (
         last wire: Transport<uint8[list], uint8[list]>;
         last preface: duration.Duration;
         last idle: duration.Duration;
@@ -1477,10 +1477,12 @@ export let H2 = module (
         let idle_since: Optional<duration.Duration> = Optional<duration.Duration>.None;
         /// @brief The wait of the stream whose operation reads, while it reads.
         export let stream_wait: Optional<duration.Duration> = Optional<duration.Duration>.None;
-        /// @brief The deadline of the stream whose operation reads or writes, a monotonic clock reading.
+        /// @brief The deadline of the stream whose operation reads or writes, a monotonic clock reading; set it
+        /// with `set_deadline`.
         export let stream_deadline: Optional<duration.Duration> = Optional<duration.Duration>.None;
-        /// @brief The write timeout a TLS transport had when the connection began, which a deadline only shortens.
-        let tls_write: duration.Duration = duration.of_seconds(30);
+        /// @brief The TLS transport's own write timeout, read when a stream deadline was set, to put back when it
+        /// is lifted; `None` while no deadline is set or the transport is not TLS.
+        let saved_write: Optional<duration.Duration> = Optional<duration.Duration>.None;
 
         /// @brief A guard of `transport` with the timeouts of `settings`; `server` starts in the preface.
         export let init = func(transport: Transport<uint8[list], uint8[list]>, settings: H2Settings, server: bool,
@@ -1491,9 +1493,28 @@ export let H2 = module (
             count_streams = streams_count;
             in_preface = server;
             started = now_reading();
-            if (transport is tls_wire: tls_stream.TlsStream) {
-                tls_write = tls_wire.write_timeout();
+        };
+
+        /// @brief Sets the stream deadline, or lifts it with `None`. Setting it remembers a TLS transport's own write
+        /// timeout, as the caller has it now; lifting it puts that value back. Without a deadline the transport's
+        /// write timeout is left alone.
+        export let set_deadline = func(deadline: Optional<duration.Duration>) {
+            last had = optional.is_some<duration.Duration>(stream_deadline);
+            last has = optional.is_some<duration.Duration>(deadline);
+            if (wire is tls_wire: tls_stream.TlsStream) {
+                if (has && not had) {
+                    saved_write = Optional<duration.Duration>.Some(tls_wire.write_timeout());
+                } else if (had && not has) {
+                    match (saved_write) {
+                        Optional.Some(own) => {
+                            tls_wire.set_write_timeout(own);
+                        },
+                        Optional.None => {},
+                    }
+                    saved_write = Optional<duration.Duration>.None;
+                }
             }
+            stream_deadline = deadline;
         };
 
         /// @brief Ends the preface: from now on the idle timeout applies.
@@ -1579,22 +1600,22 @@ export let H2 = module (
             return bytes.ok();
         };
 
-        /// @brief Bounds a TLS transport's next write by what is left of the stream's deadline, at least a
-        /// millisecond, and never beyond the connection's own write timeout. A plain TCP write has no timeout to
-        /// bound.
+        /// @brief While a stream deadline is set, bounds a TLS transport's next write by what is left of it, at
+        /// least a millisecond, and never beyond the transport's own write timeout. Without a deadline it does
+        /// nothing. A plain TCP write has no timeout to bound.
         export let before_write = func {
-            if (wire is tls_wire: tls_stream.TlsStream) {
-                let timeout = tls_write;
-                match (stream_deadline) {
-                    Optional.Some(at) => {
+            match (stream_deadline) {
+                Optional.Some(at) => {
+                    if (wire is tls_wire: tls_stream.TlsStream) {
+                        let timeout = optional.value_or<duration.Duration>(saved_write, tls_wire.write_timeout());
                         last left = left_until(at);
                         if (left.to_nanos() < timeout.to_nanos()) {
                             timeout = left.to_nanos() < 1000000 ? duration.of_millis(1) : left;
                         }
-                    },
-                    Optional.None => {},
-                }
-                tls_wire.set_write_timeout(timeout);
+                        tls_wire.set_write_timeout(timeout);
+                    }
+                },
+                Optional.None => {},
             }
         };
 
@@ -2156,7 +2177,7 @@ export let H2 = module (
                         guard.stream_wait = wait;
                     }
                     if (optional.is_some<duration.Duration>(deadline)) {
-                        guard.stream_deadline = deadline;
+                        guard.set_deadline(deadline);
                     }
                     return previous;
                 }
@@ -2176,7 +2197,7 @@ export let H2 = module (
                 if (asked is guard: WaitGuard) {
                     let [wait, deadline] = previous;
                     guard.stream_wait = wait;
-                    guard.stream_deadline = deadline;
+                    guard.set_deadline(deadline);
                 }
             },
             Optional.None => {},

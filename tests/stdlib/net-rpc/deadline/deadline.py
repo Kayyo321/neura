@@ -11,6 +11,8 @@ ended (a read, or a TLS write), or complete inside it:
   1,100 ms deadline (about five messages arrive first).
 - prompt: a unary call the peer answers after 700 ms, inside a 1,000 ms deadline: OK.
 - unary-stall: a unary call (the whole-body path); the peer answers the header fields, then nothing.
+- keep-timeout (with --openssl): a write timeout the program set on its TLS stream after the client took it survives
+  a call without a deadline and a call with one (a deadline lowers it only while its call runs).
 - tls-send (with --openssl): the peer advertises the largest windows over TLS and stops reading the socket; the
   client sends 64 KiB messages until its TLS write blocks, and the deadline ends that write.
 
@@ -162,7 +164,7 @@ class Peer:
                 if self.done.wait(0.2):
                     return
                 connection.sendall(frame(DATA, 0, stream, message("tick")))
-        if self.mode == "prompt":
+        if self.mode in ("prompt", "keep-timeout"):
             time.sleep(0.7)
             connection.sendall(frame(HEADERS, END_HEADERS, stream, response_fields()) +
                                frame(DATA, 0, stream, message("pong")) +
@@ -263,6 +265,9 @@ def main():
             context.load_cert_chain(str(certificate), str(key))
             context.set_alpn_protocols(["h2"])
             run_case(args, image, work, "tls-send", "status 4, 0 messages, on time", "TLS write failed", None, context,
+                     str(certificate))
+            run_case(args, image, work, "keep-timeout",
+                     "write timeout 7 s after a call without a deadline, 7 s after one with$", None, 0, context,
                      str(certificate))
         else:
             print("SKIP tls-send: no --openssl")

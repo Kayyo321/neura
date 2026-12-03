@@ -15,7 +15,7 @@ let statuses = import:Std.Net.Rpc.Status;
 /// callbacks: each gets the current status at once and then every change, sent with `try_send`, so a subscriber whose
 /// channel is full misses that change (give the channel room, or call `check`), and one whose channel is closed is
 /// dropped. `register` installs `Check` and `Watch` on a server; `Watch` answers UNIMPLEMENTED with
-/// `Health.WatchUnavailable` in this release, as `Health.register`'s does. A program that imports this module uses the
+/// `Health.WatchUnavailable`, as `Health.register`'s does. A program that imports this module uses the
 /// scheduler (the registry's guard), so it cannot also use native bindings (E0604), as with `Std.Net.Rpc.GrpcServer`;
 /// `Health.HealthService` and `Std.Net.Rpc.Grpc` can.
 /// @see [Std.Net.Rpc.HealthServer](https://github.com/Kayyo321/neura/wiki/Stdlib-Net-Rpc-HealthServer)
@@ -185,7 +185,7 @@ export let HealthServer = module (
     );
 
     /// @brief Installs `Check` over `registry` on `server`, and `Watch`, which answers UNIMPLEMENTED with
-    /// `Health.WatchUnavailable` in this release.
+    /// `Health.WatchUnavailable`.
     export let register = func(registry: HealthRegistry, server: grpc.GrpcServer) {
         server.add_unary(health.check_path(), grpc.unary_handler(new func(request: uint8[list]) -> Result<uint8[list]>
             => answer(registry, request)));

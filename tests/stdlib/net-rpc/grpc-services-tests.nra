@@ -18,8 +18,8 @@ let streams = import:Std.Net.TcpStream;
 let test = import:Std.Test;
 let unit = import:Std.Core.Unit;
 
-// B2 milestone 3: health Check and reflection's ServerReflectionInfo over Std.Net.Http.H2 on loopback, and Watch's
-// typed UNIMPLEMENTED until the started-request select arm.
+// Health Check and reflection's ServerReflectionInfo over Std.Net.Http.H2 on loopback, and Watch's
+// typed UNIMPLEMENTED.
 let GrpcServicesTests = module (
     let none = func -> optional.Optional<duration.Duration> => optional.Optional<duration.Duration>.None;
 

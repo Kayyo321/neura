@@ -10,12 +10,16 @@
 // - trickle: the peer sends a message every 200 ms, each read well inside any per-read bound.
 // - prompt: a unary call the peer answers after 700 ms, inside the deadline.
 // - unary-stall: a unary call; the peer answers the header fields, then nothing.
+// - keep-timeout (with CA): over a TLS stream whose write timeout the program sets to 7 s after the client took it,
+//   a unary call without a deadline and one with a deadline; prints the stream's write timeout after each, which a
+//   deadline only lowers while its call runs.
 // - tcp-send: as send, but the peer advertises the largest windows and stops reading the socket, so the write
 //   itself blocks: it sends 64 KiB messages until one fails, and prints how many went (not bounded: the plain TCP
 //   write has no timeout).
 // - tls-send: tcp-send over TLS, whose writes the deadline bounds; with CA, the peer's certificate authority.
 let calls = import:Std.Net.Rpc.Call;
 let config = import:Std.Net.Tls.TlsConfig;
+let connectors = import:Std.Net.Tls.TlsConnector;
 let console = import:Std.Io.Console;
 let duration = import:Std.Time.Duration;
 let errors = import:Std.Core.Error;
@@ -26,9 +30,11 @@ let meta = import:Std.Net.Rpc.Metadata;
 let optional = import:Std.Core.Optional;
 let program = import:Std.Program;
 let result = import:Std.Core.Result;
+let socket_addr = import:Std.Net.Core.SocketAddr;
 let statuses = import:Std.Net.Rpc.Status;
 let strings = import:Std.Text.Strings;
 let system_clock = import:Std.Time.SystemClock;
+let tls_streams = import:Std.Net.Tls.TlsStream;
 
 // The most messages tcp-send and tls-send send: 256 of 64 KiB, 16 MiB in all, more than the socket buffers hold.
 let FLOOD = 256;
@@ -141,12 +147,49 @@ let finish = func(name: string, call: grpc.ClientCall, payload: uint8[list]) -> 
     return new Outcome(0, messages, sent, "");
 };
 
+// The stream's write timeout in whole seconds.
+let write_seconds = func(stream: tls_streams.TlsStream) -> string => (stream.write_timeout().to_millis() / 1000).to_string();
+
+// keep-timeout: the write timeout of the client's TLS stream after a call without a deadline and after one with.
+let keep_timeout = func(address: string, ca: string) -> result.Result<string> {
+    last builder = config.builder();
+    builder.set_alpn(new(["h2"]));
+    builder.set_ca_file(ca);
+    builder.set_server_name("localhost");
+    builder.set_handshake_timeout(duration.of_seconds(10));
+    last stream = new connectors.TlsConnector(socket_addr.parse(address)?, builder.build_client()?).connect()?;
+    last client = h2.client_over(stream, "localhost", "https", new h2.H2Settings())?;
+    stream.set_write_timeout(duration.of_seconds(7));
+    last channel = grpc.channel_over(client, "proto", 1 << 20);
+    let _ = channel.unary(method_path("Prompt"), strings.to_bytes("ping"), meta.empty(),
+        optional.Optional<duration.Duration>.None)?;
+    last without = write_seconds(stream);
+    let _ = channel.unary(method_path("Prompt"), strings.to_bytes("ping"), meta.empty(),
+        optional.Optional<duration.Duration>.Some(duration.of_seconds(5)))?;
+    last with_deadline = write_seconds(stream);
+    let _ = channel.close();
+    return result.Result<string>.Ok("keep-timeout: write timeout " + without + " s after a call without a deadline, "
+        + with_deadline + " s after one with");
+};
+
 export let Main = module:program.Entry (
     export let.override main = func(args: string[]) -> program.ExitCode {
         last name = args[0];
         last deadline = int64s.parse(args[2]);
         last granularity = int64s.parse(args[3]);
         last ca = args.length > 4 ? args[4] : "";
+        if (name == "keep-timeout") {
+            match (keep_timeout(args[1], ca)) {
+                result.Result.Ok(line) => {
+                    console.print_line(line);
+                    return program.ExitCode.Ok;
+                },
+                result.Result.Err(problem) => {
+                    console.print_line(name + ": failed: " + problem.to_string());
+                    return program.ExitCode.Failure;
+                },
+            }
+        }
         match (channel_to(args[1], ca)) {
             result.Result.Ok(channel) => {
                 last limit = result.expect<int64>(deadline, "the deadline");

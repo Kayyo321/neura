@@ -37,7 +37,7 @@ The following public declarations are taken from the module source; each links t
 - **HealthServer.HealthRegistry** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/health-server.nra#L183)
   The number of registered names.
 - **HealthServer** · [`export let register = func(registry: HealthRegistry, server: grpc.GrpcServer)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/health-server.nra#L189)
-  Installs `Check` over `registry` on `server`, and `Watch`, which answers UNIMPLEMENTED with `Health.WatchUnavailable` in this release.
+  Installs `Check` over `registry` on `server`, and `Watch`, which answers UNIMPLEMENTED with `Health.WatchUnavailable`.
 <!-- END SOURCE API -->
 
 ## Detailed contracts
