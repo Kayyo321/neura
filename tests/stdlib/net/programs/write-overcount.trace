@@ -12,7 +12,7 @@ request neura.net.write 2 [2, "ping"] task 0 tick 2 cancellable
 ok 9
 request neura.console.write_line 1 ["plain write: Other: stream write reported 9 bytes written of 4 (127.0.0.1:37525)"] task 0 tick 3
 ok 0
-request neura.net.write 2 [2, "pong"] task 0 tick 3 cancellable started
+request neura.net.write 3 [2, "pong"] task 0 tick 3 cancellable started
 ok 9
 request neura.console.write_line 1 ["started write: Other: stream write reported 9 bytes written of 4 (127.0.0.1:37525)"] task 0 tick 4
 ok 0

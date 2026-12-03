@@ -3,10 +3,15 @@
 
 loopback/cancel-write.nra cancels a started 4 MiB write to a peer that never
 reads, and its wait() must return reporting the bytes sent; then a started
-4 MiB write to a peer that reads completes in several host writes. Each tier
-setting runs it live with --record and replays the trace with every
-capability denied in the same setting; output and status must be the same
-everywhere.
+4 MiB write to a peer that reads completes. Each started write is one host
+request (neura.net.write version 3). loopback/started-write.nra checks that
+such a request runs to its end: a select arm on it loses to a 300 ms timer
+while the socket has not taken every byte, the write goes on while the task
+waits on something else and while it computes without parking, a close
+settles it with Closed, and after a cancelled partial write the peer holds
+that prefix followed by the next write. Each tier setting runs every program live with --record and replays
+the trace with every capability denied in the same setting; output and
+status must be the same everywhere.
 """
 
 import argparse
@@ -18,6 +23,16 @@ import tempfile
 EXPECTED = ("cancelled write: Cancelled, reports the bytes sent\n"
             "full write: Ok\n"
             "peer received 4194304 of 4194304 bytes\n")
+
+MODES = {
+    "select": "timer arm first\nwrite: Cancelled, reports the bytes sent\n",
+    "slow": "timer arm first\nwrite: Ok\npeer received 4194304 bytes\n",
+    "progress": "peer received 4194304 bytes before wait()\nwrite: Ok\n",
+    "compute": "peer received 4194304 bytes while the task computed\nwrite: Ok\n",
+    "close": "write after the close: Closed\n",
+    "continue": ("write: Cancelled, reports the bytes sent\ntail: Ok\n"
+                 "peer holds a prefix of the data, then TAIL: true\n"),
+}
 
 TIERS = (
     ("tier 0", ["--tier=0"], {}),
@@ -44,6 +59,8 @@ def main():
         root = pathlib.Path(directory)
         image = root / "cancel-write.nvr"
         run([str(args.neura), "build", str(here / "loopback" / "cancel-write.nra"), "-o", str(image)])
+        modes = root / "started-write.nvr"
+        run([str(args.neura), "build", str(here / "loopback" / "started-write.nra"), "-o", str(modes)])
         for label, options, environment in TIERS:
             trace = root / "cancel-write.trace"
             live = run([str(args.neura), "run", "--allow-net", *options, "--record", str(trace), str(image)],
@@ -53,11 +70,22 @@ def main():
                            environment)
             assert replayed == EXPECTED, (label, "replay", replayed)
             writes = sum(1 for line in trace.read_text().splitlines()
-                         if line.startswith("request neura.net.write 2 ") and line.endswith(" started"))
-            assert writes >= 3, (label, "the full write took several started host writes", writes)
-            print(f"  {label}: output and replay identical, {writes} started writes", flush=True)
-        print("PASS a cancelled started write returns, and a full one completes, in every tier with replay",
-              flush=True)
+                         if line.startswith("request neura.net.write ") and line.endswith(" started"))
+            whole = sum(1 for line in trace.read_text().splitlines()
+                        if line.startswith("request neura.net.write 3 ") and line.endswith(" started"))
+            assert writes == whole == 2, (label, "each started write is one version 3 request", writes, whole)
+            for mode, expected in MODES.items():
+                trace = root / f"started-write-{mode}.trace"
+                live = run([str(args.neura), "run", "--allow-net", *options, "--record", str(trace), str(modes), "--",
+                            mode], environment)
+                assert live == expected, (label, mode, live)
+                replayed = run([str(args.neura), "run", "--deny-all", *options, "--replay", str(trace), str(modes),
+                                "--", mode], environment)
+                assert replayed == expected, (label, mode, "replay", replayed)
+            print(f"  {label}: cancel-write and the six started-write modes, output and replay identical",
+                  flush=True)
+        print("PASS a started write is one request to its end: cancel, completion, select, progress, close and "
+              "the stream after a cancel, in every tier with replay", flush=True)
 
 
 if __name__ == "__main__":

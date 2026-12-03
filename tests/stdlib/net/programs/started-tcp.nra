@@ -2,7 +2,9 @@
 // A started TCP exchange (Std.Net.TcpPending) replayed from a checked-in
 // recording, with every capability denied: a started accept answered by a
 // connect, a started write, and a select over a started read and a channel.
-// The trace was recorded with `neura run --allow-net --record`.
+// The trace was recorded with `neura run --allow-net --record`; its started
+// write's line was then moved to version 3 of neura.net.write, which a started
+// write binds since it became one request, with the same answer.
 let channels = import:Std.Concurrent.Channel;
 let console = import:Std.Io.Console;
 let duration = import:Std.Time.Duration;

@@ -1,8 +1,7 @@
 // A started TCP write of 4 MiB to a peer that never reads, cancelled at once:
 // wait() returns, reporting how many bytes went out, which is less than the
 // data. Then a started write of 4 MiB to a peer task that reads everything
-// completes, in as many host writes as the socket takes, and the peer
-// receives every byte. tcp-started.py runs it in every tier setting,
+// completes as one host request, and the peer receives every byte. tcp-started.py runs it in every tier setting,
 // recorded and replayed.
 let console = import:Std.Io.Console;
 let duration = import:Std.Time.Duration;
