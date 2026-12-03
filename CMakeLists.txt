@@ -545,6 +545,7 @@ add_library(neura_compiler STATIC
     src/neura-ir/monitors.cpp
     src/neura-ir/kernel_signature.cpp
     src/neura-ir/verifier.cpp
+    src/neura-ir/visibility.cpp
     src/neura-ir/nir_format.cpp
     src/neura-ir/law_core.cpp
     src/neura-ir/law_program.cpp
@@ -1791,12 +1792,18 @@ if(BUILD_TESTING AND NEURA_SDK)
         endif()
         if(TARGET neura_http2_test_client AND NEURA_SERVER_TEST_OPENSSL)
             # Std.Net.Http.H2's own client and server against nghttp2 (the test client and
-            # neura-server-host --h2c), against each other over h2c and TLS, and against curl.
+            # neura-server-host --h2c), against each other over h2c and TLS, and against curl:
+            # the server host test's curl when it has HTTP/2 (the first curl on a Windows
+            # runner's PATH has none), else whichever the test finds.
+            set(h2_interop_curl)
+            if(neura_server_test_curl_http2)
+                set(h2_interop_curl --curl "${neura_server_test_curl}")
+            endif()
             add_test(NAME stdlib-net-http-h2-interop COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-http-proto/h2-interop.py"
                 --neura "$<TARGET_FILE:neura>" --host "$<TARGET_FILE:neura-server-host>"
                 --source "${CMAKE_CURRENT_SOURCE_DIR}" --openssl "${NEURA_SERVER_TEST_OPENSSL}"
-                --http2-client "$<TARGET_FILE:neura_http2_test_client>")
+                --http2-client "$<TARGET_FILE:neura_http2_test_client>" ${h2_interop_curl})
             set_tests_properties(stdlib-net-http-h2-interop PROPERTIES TIMEOUT 300)
         endif()
     endif()
@@ -2311,6 +2318,11 @@ if(BUILD_TESTING AND NEURA_SDK)
         add_test(NAME backend-${suite}
             COMMAND neura_backend_tests ${suite} "${CMAKE_CURRENT_SOURCE_DIR}")
     endforeach()
+    # Every command that accepts NeuraIR refuses a forged body (docs/Project.md,
+    # NeuraIR and optimization); the forges come from neura_backend_tests.
+    add_test(NAME nir-visibility-routes COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/nir-visibility-routes.py" "$<TARGET_FILE:neura>"
+        "$<TARGET_FILE:neura_backend_tests>" "${CMAKE_CURRENT_SOURCE_DIR}")
     # The sanitizer jobs raise it: backend-tier3 took 5,419 s of its 9,000 there (Tier 2 run 46275845565)
     # and reached the limit when it shared a shard with pointer-qualification (run 46302333378).
     set(NEURA_BACKEND_TIER3_TEST_TIMEOUT 1500 CACHE STRING
