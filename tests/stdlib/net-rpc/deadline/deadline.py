@@ -8,7 +8,7 @@ ended (a read, or a TLS write), or complete inside it:
 - send: the peer never grants flow-control window, so a 200,000-octet message stalls after 65,535 octets.
 - stall: the peer answers the header fields, then nothing.
 - trickle: the peer sends a message every 200 ms, each read inside any per-read bound, while the call passes its
-  1,100 ms deadline (five messages arrive first).
+  1,100 ms deadline (about five messages arrive first).
 - prompt: a unary call the peer answers after 700 ms, inside a 1,000 ms deadline: OK.
 - unary-stall: a unary call (the whole-body path); the peer answers the header fields, then nothing.
 - tls-send (with --openssl): the peer advertises the largest windows over TLS and stops reading the socket; the
@@ -23,6 +23,7 @@ Linux that its threads are asleep, so blocked rather than computing), then stops
 """
 
 import argparse
+import re
 import pathlib
 import platform
 import socket
@@ -38,12 +39,12 @@ DATA, HEADERS, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE = 0, 1, 3, 4, 6
 END_STREAM, END_HEADERS, ACK = 1, 4, 1
 GRANULARITY_MS = 500
 GRACE = 3
-# Each case: its deadline in milliseconds, the client's first line, and the wait its status message must name
-# (None for a call that succeeds).
+# Each case: its deadline in milliseconds, a pattern of the client's first line, and the wait its status message must
+# name (None for a call that succeeds). trickle gets about five messages; one either way is a loaded machine's jitter.
 CASES = {
     "send": (600, "status 4, 0 messages, on time", "stream read failed"),
     "stall": (600, "status 4, 0 messages, on time", "stream read failed"),
-    "trickle": (1100, "status 4, 5 messages, on time", "stream read failed"),
+    "trickle": (1100, r"status 4, [456] messages, on time", "stream read failed"),
     "prompt": (1000, "status 0, 1 messages, inside", None),
     "unary-stall": (600, "status 4, 0 messages, on time", "stream read failed"),
 }
@@ -187,7 +188,7 @@ def run_case(args, image, work, name, expected, cause, deadline=None, context=No
             peer.close()
         assert live.returncode == 0, (name, label, live.stdout, live.stderr)
         lines = live.stdout.strip().split("\n")
-        assert lines[0].startswith(f"{name}: {expected}"), (label, lines, expected)
+        assert re.match(f"{re.escape(name)}: {expected}", lines[0]), (label, lines, expected)
         if cause is None:
             assert len(lines) == 1, (label, lines)
         else:

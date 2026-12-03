@@ -807,7 +807,11 @@ let GrpcStreamTests = module (
                 meta.empty(), none()));
             test.assert_ok<unit.Unit>(unbounded.close_send());
             test.assert_equal<int>(1, code_of(test.assert_err<optional.Optional<uint8[list]>>(unbounded.receive())));
-            test.assert_equal<int>(4, code_of(test.assert_err<optional.Optional<uint8[list]>>(late.receive())));
+            // The CANCEL's mapping, not the deadline's own check: the message says the server cancelled.
+            last late_status = statuses.of_error(test.assert_err<optional.Optional<uint8[list]>>(late.receive()));
+            test.assert_equal<int>(4, statuses.number(late_status.code));
+            test.assert_equal_string("deadline exceeded: the server cancelled the call after its deadline",
+                late_status.message);
             last zipped = test.assert_ok<grpc.ClientCall>(channel.open_call(new calls.MethodPath("raw", "Gzip"),
                 meta.empty(), none()));
             test.assert_ok<unit.Unit>(zipped.close_send());
