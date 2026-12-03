@@ -216,6 +216,8 @@ private:
     void release_region(const ExitWork& entry, const Span& span);
     bool has_cleanup(std::size_t depth = 0) const;
     void return_statement(const IrNode& node);
+    void return_arms(const IrNode& node, const IrNode& select, std::vector<const IrType*> fits);
+    void return_value(Values value, const IrNode& source, const IrNode& node);
     Values pending_values(const IrNode& node);
     // Generators: the resume chain at the start of a `$resume` method, and
     // a Yield, which stores its index and returns true.

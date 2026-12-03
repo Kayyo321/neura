@@ -1974,6 +1974,10 @@ if(BUILD_TESTING AND NEURA_SDK)
     add_test(NAME expressions-string-joins COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/string-joins.py" "$<TARGET_FILE:neura>")
     set_tests_properties(expressions-string-joins PROPERTIES TIMEOUT 300)
+    # A returned conditional runs as a return in each arm (steps, slots, exits).
+    add_test(NAME expressions-returned-conditionals COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/returned-conditionals.py" "$<TARGET_FILE:neura>")
+    set_tests_properties(expressions-returned-conditionals PROPERTIES TIMEOUT 300)
     add_test(NAME records-boundary COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/records/records.py" "$<TARGET_FILE:neura>")
     set_tests_properties(records-boundary PROPERTIES TIMEOUT 300)
