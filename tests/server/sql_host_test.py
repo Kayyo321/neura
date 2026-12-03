@@ -630,6 +630,10 @@ def main():
     parser.add_argument("--postgres-build", action="store_true", help="the host has the PostgreSQL provider")
     parser.add_argument("--only")
     args = parser.parse_args()
+    # The Windows runner's curl is a Cygwin (MSYS2) program. Its runtime reads an argument that starts with "@"
+    # as a file of arguments and globs them, which turns the format file's "\n%{http_code}" into "n%http_code";
+    # with globbing off the format reaches curl unchanged.
+    os.environ["MSYS"] = (os.environ.get("MSYS", "") + " noglob").strip()
     os.makedirs(args.work, exist_ok=True)
     if args.postgres:
         if not args.postgres_build:
