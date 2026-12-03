@@ -227,6 +227,8 @@ class HostRegistry {
 public:
     void add(HostService& service);
     HostService* find(std::string_view name, std::uint32_t version) const;
+    // Every registered service, by name and then version.
+    std::vector<const HostService*> all() const;
 
 private:
     std::map<std::pair<std::string, std::uint32_t>, HostService*, std::less<>> services_;

@@ -7,6 +7,8 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace neura::nvm {
@@ -139,6 +141,24 @@ struct Replay {
     std::string difference;
     Trace trace;
 };
+
+// How a replay reads error 15 (Cancelled) in a failed answer of a service.
+// Only a service registered as overlapping and cancellable answers 15 for a
+// cancel, and every such service is on one of two lists in trace.cpp
+// (backend test host.cancellable_services_are_classified fails when one is
+// not):
+//   own: 15 means that a cancel reached this request. A replay refuses it
+//     when the run did not cancel the request; an image without tasks never
+//     cancels one.
+//   earlier: 15 may also mean that a cancel ended the stream before this
+//     request (the TLS overlapped read, write and write shutdown, which
+//     answer a stream's ending error), so a replay accepts it.
+// Every other service answers in its own error space, where 15 is whatever
+// the service says it is, and a replay accepts it as recorded.
+enum class CancelledAnswer { Own, Earlier, NotCancellable };
+CancelledAnswer cancelled_answer(std::string_view import, std::uint32_t version);
+// The services on the own and earlier lists, by name and version.
+std::vector<std::pair<std::string_view, std::uint32_t>> cancellable_services(CancelledAnswer list);
 
 // Runs `image` answering each host request from `expected` instead of real
 // services, so two images can be compared under identical external

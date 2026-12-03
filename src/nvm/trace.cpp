@@ -391,10 +391,12 @@ Replay replay_tasks(const nvr::Image& image, const Trace& expected, std::span<co
                                                                                     : ", which the run did not do"));
                     }
                     const auto& entry = expected.entries[recorded.request];
-                    // Error 15 means that a cancel reached the operation, so
-                    // it needs a cancel the run sent.
+                    // Error 15 from a service on the own list means that a
+                    // cancel reached the operation, so it needs a cancel the
+                    // run sent.
                     if (!entry.completion.success && !entry.completion.exit_status && entry.completion.value.bits == 15 &&
-                        !found->second.cancelled) {
+                        !found->second.cancelled &&
+                        cancelled_answer(entry.import, entry.version) == CancelledAnswer::Own) {
                         return fail(name_of(recorded.request) + " is answered with error 15 (Cancelled) at tick " +
                                     std::to_string(tick) + ", but the run never cancelled it");
                     }
@@ -462,6 +464,67 @@ Replay replay_tasks(const nvr::Image& image, const Trace& expected, std::span<co
 
 } // namespace
 
+namespace {
+
+struct Classified {
+    std::string_view name;
+    std::uint32_t version;
+    CancelledAnswer list;
+};
+
+// Every service that a provider registers as overlapping and cancellable
+// (docs/runtime/NVM.md), with the version of its cancellable form.
+constexpr Classified cancellable_table[] = {
+    {"neura.clock.sleep", 2, CancelledAnswer::Own},
+    {"neura.console.read", 2, CancelledAnswer::Own},
+    {"neura.http.fetch", 1, CancelledAnswer::Own},
+    {"neura.http.fetch", 2, CancelledAnswer::Own},
+    {"neura.net.accept", 2, CancelledAnswer::Own},
+    {"neura.net.accept", 3, CancelledAnswer::Own},
+    {"neura.net.connect", 2, CancelledAnswer::Own},
+    {"neura.net.quic.accept", 1, CancelledAnswer::Own},
+    {"neura.net.quic.accept_stream", 1, CancelledAnswer::Own},
+    {"neura.net.quic.close", 1, CancelledAnswer::Own},
+    {"neura.net.quic.connect", 1, CancelledAnswer::Own},
+    {"neura.net.quic.stream_read", 1, CancelledAnswer::Own},
+    {"neura.net.quic.stream_read", 2, CancelledAnswer::Own},
+    {"neura.net.quic.stream_write", 1, CancelledAnswer::Own},
+    {"neura.net.raw.receive_from", 2, CancelledAnswer::Own},
+    {"neura.net.read", 2, CancelledAnswer::Own},
+    {"neura.net.send_file", 2, CancelledAnswer::Own},
+    {"neura.net.send_file", 3, CancelledAnswer::Own},
+    {"neura.net.send_zerocopy", 2, CancelledAnswer::Own},
+    {"neura.net.send_zerocopy", 3, CancelledAnswer::Own},
+    {"neura.net.splice", 2, CancelledAnswer::Own},
+    {"neura.net.tls.connect_overlapped", 1, CancelledAnswer::Own},
+    {"neura.net.tls.handshake_overlapped", 1, CancelledAnswer::Own},
+    {"neura.net.tls.read_overlapped", 1, CancelledAnswer::Earlier},
+    {"neura.net.tls.shutdown_write_overlapped", 1, CancelledAnswer::Earlier},
+    {"neura.net.tls.write_overlapped", 1, CancelledAnswer::Earlier},
+    {"neura.net.udp.send_segmented", 2, CancelledAnswer::Own},
+    {"neura.net.unix.seqpacket.connect", 1, CancelledAnswer::Own},
+    {"neura.net.unix.seqpacket.receive", 1, CancelledAnswer::Own},
+    {"neura.net.write", 2, CancelledAnswer::Own},
+    {"neura.net.write", 3, CancelledAnswer::Own},
+};
+
+} // namespace
+
+CancelledAnswer cancelled_answer(std::string_view import, std::uint32_t version) {
+    for (const auto& entry : cancellable_table) {
+        if (entry.name == import && entry.version == version) return entry.list;
+    }
+    return CancelledAnswer::NotCancellable;
+}
+
+std::vector<std::pair<std::string_view, std::uint32_t>> cancellable_services(CancelledAnswer list) {
+    std::vector<std::pair<std::string_view, std::uint32_t>> services;
+    for (const auto& entry : cancellable_table) {
+        if (entry.list == list) services.emplace_back(entry.name, entry.version);
+    }
+    return services;
+}
+
 Replay replay(const nvr::Image& image, const Trace& expected, std::span<const std::string> arguments,
               RunLimits limits, const std::function<void(const TraceEntry&)>& answered) {
     if (image.transferable_layouts) return replay_tasks(image, expected, arguments, limits, answered);
@@ -489,9 +552,12 @@ Replay replay(const nvr::Image& image, const Trace& expected, std::span<const st
             result.difference = replayer.difference;
             return result;
         }
-        // Error 15 means that a cancel reached the operation, and nothing
-        // cancels a request of an image without tasks.
-        if (!completion->success && !completion->exit_status && completion->value.bits == 15) {
+        // Error 15 from a service on the own list means that a cancel
+        // reached the operation, and nothing cancels a request of an image
+        // without tasks.
+        if (!completion->success && !completion->exit_status && completion->value.bits == 15 &&
+            cancelled_answer(expected.entries[index].import, expected.entries[index].version) ==
+                CancelledAnswer::Own) {
             result.difference = "request " + std::to_string(index) + " (" + expected.entries[index].import +
                                 ") is answered with error 15 (Cancelled), but the run never cancelled it";
             return result;

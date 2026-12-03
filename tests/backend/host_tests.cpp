@@ -11,6 +11,7 @@
 #include "nvm/tls_internal.hpp"
 #include "nvm/generation_internal.hpp"
 #include "nvm/secret_services.hpp"
+#include "nvm/sql_services.hpp"
 #include "nvm/providers.hpp"
 #include "nvm/trace.hpp"
 #include "nvm/trace_file.hpp"
@@ -2099,6 +2100,41 @@ export let Check = module:program.Entry (
     secrets.register_all(host.registry);
     nvm::bind(image, host.registry);
     check(image.imports.size() >= 35, "every internal binding is reached: " + std::to_string(image.imports.size()));
+}
+
+// A replay reads error 15 as a cancel only for the services on the lists in
+// trace.cpp, so every service a runner registers as cancellable must be on
+// one, and every listed one must exist.
+NEURA_TEST(host, cancellable_services_are_classified) {
+    Host host(everything());
+    nvm::ApplicationServices application(nullptr, true, true);
+    application.register_all(host.registry);
+    nvm::SqlServices sql(nullptr, true);
+    sql.register_all(host.registry);
+    nvm::SecretServices secrets(true);
+    secrets.register_all(host.registry);
+    std::size_t cancellable = 0;
+    for (const auto* service : host.registry.all()) {
+        const auto& signature = service->signature();
+        if (!service->overlapping() || !service->cancellable()) continue;
+        ++cancellable;
+        check(nvm::cancelled_answer(signature.name, signature.version) != nvm::CancelledAnswer::NotCancellable,
+              signature.name + " version " + std::to_string(signature.version) +
+                  " is cancellable and on neither list in src/nvm/trace.cpp");
+    }
+    std::size_t listed = 0;
+    for (const auto list : {nvm::CancelledAnswer::Own, nvm::CancelledAnswer::Earlier}) {
+        for (const auto& [name, version] : nvm::cancellable_services(list)) {
+            ++listed;
+            check(host.registry.find(name, version) != nullptr,
+                  std::string(name) + " version " + std::to_string(version) + " is listed but not registered");
+        }
+    }
+    check_equal(cancellable, listed, "every listed service is registered as cancellable");
+    check(nvm::cancelled_answer("neura.net.tls.read_overlapped", 1) == nvm::CancelledAnswer::Earlier,
+          "a TLS read may answer the error of a write a cancel ended");
+    check(nvm::cancelled_answer("neura.net.write", 1) == nvm::CancelledAnswer::NotCancellable,
+          "version 1 of an overlapping service is not cancellable");
 }
 
 
