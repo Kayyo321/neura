@@ -563,13 +563,15 @@ jobs:
       - name: Require an MSVC build without Neura compiler warnings
         shell: pwsh
         run: ./.github/scripts/check-msvc-warnings.ps1 build-windows-msvc-tls/build.log
-      # The TLS and HTTP/2 entries, and the Windows crypto host test; the
-      # rest of the suite runs in build-and-test-windows above.
+      # The TLS and HTTP/2 entries, the QUIC loopback test, and the Windows
+      # crypto host test; the rest of the suite runs in build-and-test-windows
+      # above. stdlib-net-dns-doq-loopback is left out: it skips on Windows,
+      # where its SSL_CERT_FILE trust does not reach the certificate store.
       - name: Test the TLS and HTTP/2 entries
         run: >
           ctest --test-dir build-windows-msvc-tls --parallel 6 --no-tests=error
           --output-on-failure --output-junit ctest-junit.xml
-          -R "^(tls-material|stdlib-net-tls|stdlib-net-tls-loopback|stdlib-net-dtls-loopback|server-http-tls|server-http-listeners|server-host|server-host-h2c|hpack-codec|stdlib-net-http-h2-loopback|stdlib-net-http-h2-interop|stdlib-net-http-native-fetch|stdlib-net-http-proto|stdlib-net-rpc|host-windows-secret-memory)$"
+          -R "^(tls-material|stdlib-net-tls|stdlib-net-tls-loopback|stdlib-net-dtls-loopback|server-http-tls|server-http-listeners|server-host|server-host-h2c|hpack-codec|stdlib-net-http-h2-loopback|stdlib-net-http-h2-interop|stdlib-net-http-native-fetch|stdlib-net-http-proto|stdlib-net-rpc|stdlib-net-quic-loopback|host-windows-secret-memory)$"
       # stdlib-net-dtls-loopback skips its interactive OpenSSL-tool cases on
       # Windows (OpenSSL's s_server and s_client read a piped standard input
       # before they look at the socket) and prints the result of a reduced
@@ -590,7 +592,7 @@ jobs:
           if (-not $probe) { "No probe line in $log" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
       - name: Require every selected test to have run
         if: ${{ !cancelled() }}
-        run: python scripts/check-test-report.py build-windows-msvc-tls/ctest-junit.xml --minimum 15
+        run: python scripts/check-test-report.py build-windows-msvc-tls/ctest-junit.xml --minimum 16
       - name: Upload the build and test evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

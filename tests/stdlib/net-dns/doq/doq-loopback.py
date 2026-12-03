@@ -27,8 +27,9 @@ general QUIC provider (doq/client.nra) against doq/responder.nra.
    with every capability denied in the same setting, and the valid exchange
    under the shadow oracle (NEURA_TIER_CHECK=2).
 
-Windows: skipped until a Windows job compiles the general QUIC provider with
-OpenSSL's QUIC stack, which this test needs on the client side.
+Windows: skipped. The client is given its trust through SSL_CERT_FILE, and
+on Windows the provider's system trust is the Windows certificate store, which
+that variable does not reach, so every case that should verify would fail.
 """
 
 import argparse
@@ -128,7 +129,7 @@ def main():
     parser.add_argument("--openssl", type=pathlib.Path, required=True)
     args = parser.parse_args()
     if os.name == "nt":
-        print("SKIP: no Windows job compiles the general QUIC provider with OpenSSL's QUIC stack yet")
+        print("SKIP: the test's trust is SSL_CERT_FILE, and Windows system trust is the certificate store")
         return 77
     assert re.match(r"OpenSSL 4\.1\.0\b", run([str(args.openssl), "version"]).stdout), "requires pinned OpenSSL 4.1.0"
     here = pathlib.Path(__file__).parent

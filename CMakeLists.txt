@@ -2659,10 +2659,9 @@ if(BUILD_TESTING AND NEURA_SDK)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-quic/quic-loopback.py"
             --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}")
         set_tests_properties(stdlib-net-quic-loopback PROPERTIES TIMEOUT 180)
-        # DoqTransport on the general QUIC provider against a Neura responder,
-        # compared with the checked-in image of the exchange before the move;
-        # on Windows the script exits 77 until a Windows job compiles that
-        # provider with OpenSSL's QUIC stack.
+        # DoqTransport on the general QUIC provider against a Neura responder;
+        # on Windows the script exits 77 (its trust is SSL_CERT_FILE, which the
+        # Windows certificate store does not read).
         add_test(NAME stdlib-net-dns-doq-loopback COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-dns/doq/doq-loopback.py"
             --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}")
