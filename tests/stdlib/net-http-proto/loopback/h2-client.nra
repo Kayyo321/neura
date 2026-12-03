@@ -53,7 +53,9 @@ export let H2Client = module:program.Entry (
         builder.set_alpn(new(["h2"]));
         builder.set_ca_file(args[2]);
         builder.set_server_name(args[3]);
-        builder.set_handshake_timeout(duration.of_millis(250));
+        // The refused case waits for the operating system to refuse the connection: at
+        // once on Linux and macOS, later on Windows (h2-loopback.py prints the time).
+        builder.set_handshake_timeout(duration.of_millis(args[0] == "refused" ? 10000 : 250));
         last opened = args[0] == "default-trust" ? h2.connect(args[1], settings)
             : h2.connect_with(args[1], settings, builder.build_client()?);
         last connection = opened?;

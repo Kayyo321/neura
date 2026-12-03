@@ -6,11 +6,14 @@
 #include "pointer_safety.hpp"
 
 #include "reference_storage.hpp"
+#include "host_binding.hpp"
 #include "kernel_signature.hpp"
 #include "scheduler_ops.hpp"
 #include "util/source_map.hpp"
 
 #include <algorithm>
+#include <functional>
+#include <optional>
 #include <stdexcept>
 #include <cstdlib>
 #include <map>
@@ -65,14 +68,16 @@ bool static_field(const IrProgram& program, SymbolId id) {
     return item.kind == SymbolKind::Field && valid(program, item.owner) && is_static_scope(program.symbols[item.owner]);
 }
 
-// Whether a type is, or contains, an array. A tuple holds its elements and an
-// enum its payloads; a class, list or function value holds a reference.
+// Whether a type is, or contains, an array, and whether it is, or contains, a
+// primitive reference (&T). A tuple holds its elements and an enum its
+// payloads; a class, list or function value holds a reference to its object.
+// For a primitive reference an array also holds its elements.
 //
 // Enums that hold one another by value form strongly connected groups, and
-// every enum of a group holds an array exactly when one of them does, or when
-// one of them holds an enum outside the group that does. The answer is
-// computed for each group as a whole, so it does not depend on which enum is
-// asked about first.
+// every enum of a group holds an array (a primitive reference) exactly when
+// one of them does, or when one of them holds an enum outside the group that
+// does. Each answer is computed for each group as a whole, so it does not
+// depend on which enum is asked about first.
 class TypeFacts {
 public:
     explicit TypeFacts(const IrProgram& program) : program_(program) {
@@ -105,8 +110,26 @@ public:
         }
     }
 
-    // What the analysis follows: an array, or a primitive reference.
-    bool tracked(const IrType& type) const { return holds_array(type) || is_primitive_reference(type); }
+    bool holds_reference(const IrType& type) const {
+        if (is_primitive_reference(type)) return true;
+        switch (type.kind) {
+        case TypeKind::Array:
+        case TypeKind::Tuple:
+            return std::ranges::any_of(type.arguments, [&](const IrType& item) { return holds_reference(item); });
+        case TypeKind::Enum: {
+            // An unspecialized instance names its arguments, not its payloads.
+            if (std::ranges::any_of(type.arguments, [&](const IrType& item) { return holds_reference(item); }))
+                return true;
+            const auto found = reference_memo_.find(type.symbol);
+            return found != reference_memo_.end() && found->second;
+        }
+        default: return false;
+        }
+    }
+
+    // What the analysis follows: a type that holds an array or a primitive
+    // reference.
+    bool tracked(const IrType& type) const { return holds_array(type) || holds_reference(type); }
 
     // True when payload `payload` of `variant` is stored in a heap box: its
     // type holds its own enum by value (containment.hpp, recursive_payloads).
@@ -120,15 +143,25 @@ private:
     // any enum, and the enums its payloads hold by value.
     struct Node {
         bool array = false;
+        bool reference = false;
         std::vector<SymbolId> holds;
     };
 
     // Records what a payload type adds to its enum's node, as holds_array
-    // would see it: an array, the elements of a tuple, and an enum with its
-    // type arguments.
+    // and holds_reference would see it: an array (and its elements), a
+    // primitive reference, the elements of a tuple, and an enum with its type
+    // arguments.
     void scan(const IrType& type, Node& node) const {
+        if (is_primitive_reference(type)) {
+            node.reference = true;
+            return;
+        }
         switch (type.kind) {
-        case TypeKind::Array: node.array = true; break;
+        case TypeKind::Array:
+            // An array is one; its elements may hold a primitive reference.
+            node.array = true;
+            for (const auto& item : type.arguments) scan(item, node);
+            break;
         case TypeKind::Tuple:
             for (const auto& item : type.arguments) scan(item, node);
             break;
@@ -166,14 +199,22 @@ private:
         }
         const std::set<SymbolId> members(group.begin(), group.end());
         bool result = false;
+        bool reference = false;
         for (const auto member : group) {
             const auto& node = nodes_[member];
             result = result || node.array;
+            reference = reference || node.reference;
             for (const auto target : node.holds) {
-                if (!members.contains(target)) result = result || enum_holds_array(target);
+                if (members.contains(target)) continue;
+                result = result || enum_holds_array(target);
+                if (const auto found = reference_memo_.find(target); found != reference_memo_.end())
+                    reference = reference || found->second;
             }
         }
-        for (const auto member : group) memo_[member] = result;
+        for (const auto member : group) {
+            memo_[member] = result;
+            reference_memo_[member] = reference;
+        }
     }
 
     bool enum_holds_array(SymbolId id) const {
@@ -190,6 +231,7 @@ private:
     std::set<SymbolId> on_stack_;
     std::size_t next_ = 0;
     std::map<SymbolId, bool> memo_;
+    std::map<SymbolId, bool> reference_memo_;
     mutable std::optional<std::set<RecursivePayload>> boxed_;
 };
 
@@ -386,6 +428,11 @@ private:
             break;
         case IrOp::Field:
             if (facts_.tracked(node.type)) out.insert(field_origin(node));
+            // A captured value that holds a primitive reference, as a
+            // captured reference itself, may borrow the creator's frame.
+            if (!is_primitive_reference(node.type) && facts_.holds_reference(node.type) && known(node.symbol) &&
+                symbol(node.symbol).name.starts_with("$capture"))
+                out.insert(make(Origin::Kind::Local, node.symbol));
             break;
         case IrOp::Index:
             if (!node.operands.empty() && node.operands.front().type.kind == TypeKind::Array) {
@@ -446,7 +493,7 @@ private:
         case IrOp::CallClosure:
         case IrOp::SchedulerCall:
             if (facts_.holds_array(node.type)) out.insert(owned(node, scope));
-            else if (node.op == IrOp::CallClosure && is_primitive_reference(node.type))
+            else if (node.op == IrOp::CallClosure && facts_.holds_reference(node.type))
                 out.insert(make(Origin::Kind::Static));
             break;
         default: break;
@@ -467,17 +514,18 @@ private:
             // All legal implementations of an array-returning Neura
             // signature return an owned result, including function values.
             if (facts_.holds_array(call.type)) return {owned(call, scope)};
-            if (is_primitive_reference(call.type) && call.op == IrOp::VirtualCall)
+            if (facts_.holds_reference(call.type) && call.op == IrOp::VirtualCall)
                 return {make(Origin::Kind::Static)};
             return unknown();
         }
         OriginSet out;
         for (const auto target : targets) {
             const auto* summary = known(target) ? purity_.summary(target) : nullptr;
-            if (is_primitive_reference(call.type) && call.op != IrOp::ExternalCall && known(target) &&
-                symbol(target).has_body) {
-                // The callee is checked independently. Its returned borrow
-                // must have a global or retained object owner.
+            if (facts_.holds_reference(call.type) && !facts_.holds_array(call.type) &&
+                call.op != IrOp::ExternalCall && known(target) && symbol(target).has_body) {
+                // The callee is checked independently. Its returned borrow,
+                // or the borrows its result holds, must have a global or
+                // retained object owner.
                 out.insert(make(Origin::Kind::Static, target));
                 continue;
             }
@@ -649,7 +697,7 @@ private:
             } else {
                 escape_closures(from);
                 if (to.op == IrOp::Index && to.operands.front().type.kind == TypeKind::Array &&
-                    facts_.holds_array(from.type)) {
+                    facts_.tracked(from.type)) {
                     for (const auto& array : origins(to.operands.front(), scope))
                         add_to(elements_[array], origins(from, scope));
                 }
@@ -660,7 +708,7 @@ private:
         case IrOp::RepeatCollection:
             for (const auto& value : node.operands) {
                 escape_closures(value);
-                if (node.type.kind == TypeKind::Array && facts_.holds_array(value.type))
+                if (node.type.kind == TypeKind::Array && facts_.tracked(value.type))
                     add_to(elements_[owned(node, scope)], origins(value, scope));
             }
             break;
@@ -737,6 +785,7 @@ private:
             escape.storage = origin.span;
         }
         escape.target = target;
+        escape.value_type = value.type;
         out_.escapes.push_back(std::move(escape));
     }
 
@@ -747,13 +796,15 @@ private:
         if (!facts_.holds_array(value.type)) return;
         const auto set = origins(value, scope);
         if (set.empty() && value.type.kind == TypeKind::Array) report(kind, at, value, owned(value, scope), target);
-        for (const auto& origin : set) report(kind, at, value, origin, target);
+        // A borrow of frame storage in the same value is references_into's.
+        for (const auto& origin : set)
+            if (origin.kind != Origin::Kind::Local) report(kind, at, value, origin, target);
     }
 
     void references_into(EscapeKind kind, const IrNode& at, const IrNode& value, const StorageOwner& scope,
                          SymbolId target = no_symbol) {
-        if (!is_primitive_reference(value.type)) return;
-        for (const auto& origin : origins(value, scope)) {
+        if (!facts_.holds_reference(value.type)) return;
+        for (const auto& origin : owned_graph(origins(value, scope))) {
             if (origin.kind == Origin::Kind::Local) report(kind, at, value, origin, target);
         }
     }
@@ -801,17 +852,40 @@ private:
         } else if (destination.op == IrOp::Load && local_or_parameter(destination.symbol)) {
             if (is_primitive_reference(destination.type)) return;
             const auto& home = binding_scope(destination.symbol);
-            for (const auto& origin : origins(value, scope)) {
+            const auto set = origins(value, scope);
+            for (const auto& origin : set) {
                 if (origin.kind == Origin::Kind::Owned && home.encloses(origin.scope)) {
                     report(EscapeKind::ArrayAssignedToOuterBinding, at, value, origin, destination.symbol);
+                }
+            }
+            // A borrow of a local of an inner block, held anywhere in the
+            // value, outlives it in a binding of an outer block.
+            if (facts_.holds_reference(value.type)) {
+                for (const auto& origin : owned_graph(set)) {
+                    if (borrows_inner_local(origin, home))
+                        report(EscapeKind::ReferenceAssignedToOuterBinding, at, value, origin, destination.symbol);
                 }
             }
         } else if (destination.op == IrOp::Index && !destination.operands.empty()) {
             if (destination.operands.front().type.kind == TypeKind::List) {
                 arrays_into(EscapeKind::ArrayInListElement, at, value, scope);
-            } else if (facts_.holds_array(value.type)) {
+                references_into(EscapeKind::ReferenceInListElement, at, value, scope);
+            } else if (facts_.tracked(value.type)) {
                 const auto destinations = origins(destination.operands.front(), scope);
-                for (const auto& from : origins(value, scope)) {
+                const auto set = origins(value, scope);
+                for (const auto& from : facts_.holds_reference(value.type) ? owned_graph(set) : set) {
+                    if (from.kind == Origin::Kind::Local) {
+                        // A borrow of a local fits in an array that its own
+                        // block, or a block inside it, owns.
+                        if (!known(from.symbol) || !local_or_parameter(from.symbol)) continue;
+                        const auto& lives = binding_scope(from.symbol);
+                        const bool safe = !destinations.empty() && std::ranges::all_of(destinations, [&](const auto& to) {
+                            return to.kind == Origin::Kind::Owned && (to.scope == lives || lives.encloses(to.scope));
+                        });
+                        if (!safe) report(EscapeKind::ReferenceInLongerLivedElement, at, value, from);
+                        continue;
+                    }
+                    if (!facts_.holds_array(value.type) || !set.contains(from)) continue;
                     const bool safe = !destinations.empty() && std::ranges::all_of(destinations, [&](const auto& to) {
                         if (from == to) return true;
                         if (to.kind != Origin::Kind::Owned) return false;
@@ -822,6 +896,14 @@ private:
                 }
             }
         }
+    }
+
+    // True when `origin` borrows a local or parameter whose block lies inside
+    // `home`, the block of the binding that would keep the borrow.
+    bool borrows_inner_local(const Origin& origin, const StorageOwner& home) const {
+        if (origin.kind != Origin::Kind::Local || !known(origin.symbol) || !local_or_parameter(origin.symbol))
+            return false;
+        return home.encloses(binding_scope(origin.symbol));
     }
 
     void captured(const IrNode& closure, bool task, const StorageOwner& scope) {
@@ -876,7 +958,7 @@ private:
             const auto& argument = call.operands[i];
             if (facts_.holds_array(argument.type) && may_retain(call, i, false))
                 arrays_into(EscapeKind::ArrayRetainedByCall, call, argument, scope, call.symbol);
-            if (is_primitive_reference(argument.type) && may_retain(call, i, true))
+            if (facts_.holds_reference(argument.type) && may_retain(call, i, true))
                 references_into(EscapeKind::ReferenceRetainedByCall, call, argument, scope, call.symbol);
         }
     }
@@ -892,6 +974,7 @@ private:
                 const std::size_t first = node.op == IrOp::RepeatCollection ? 1 : 0;
                 for (std::size_t i = first; i < node.operands.size(); ++i) {
                     arrays_into(EscapeKind::ArrayInListElement, node.operands[i], node.operands[i], scope);
+                    references_into(EscapeKind::ReferenceInListElement, node.operands[i], node.operands[i], scope);
                 }
             }
             break;
@@ -933,6 +1016,7 @@ private:
         case IrOp::Append:
             for (std::size_t i = 1; i < node.operands.size(); ++i) {
                 arrays_into(EscapeKind::ArrayInListElement, node, node.operands[i], scope);
+                references_into(EscapeKind::ReferenceInListElement, node, node.operands[i], scope);
             }
             break;
         case IrOp::Spawn:
@@ -954,8 +1038,9 @@ private:
                                                    "' of a construct of a variant with a boxed payload");
                 }
                 for (std::size_t i = 0; order && i < node.operands.size(); ++i) {
-                    if (facts_.boxed(node.symbol, (*order)[i]))
-                        arrays_into(EscapeKind::ArrayInBoxedPayload, node, node.operands[i], scope);
+                    if (!facts_.boxed(node.symbol, (*order)[i])) continue;
+                    arrays_into(EscapeKind::ArrayInBoxedPayload, node, node.operands[i], scope);
+                    references_into(EscapeKind::ReferenceInBoxedPayload, node, node.operands[i], scope);
                 }
             }
             break;
@@ -1010,19 +1095,30 @@ private:
         const auto& value = node.operands.front();
         const auto set = owned_graph(origins(value, scope));
         out_.returns.push_back({node.span, set});
+        // A primitive reference, or a value that holds one, may not return a
+        // borrow of this frame or of a parameter; an array, or a value that
+        // holds one, may not return storage it does not own. A value that
+        // holds both is held to the array rule first, as before it was
+        // followed for borrows, and to the borrow rule for this frame.
+        const bool reference = facts_.holds_reference(value.type);
+        const bool array = facts_.holds_array(value.type);
         for (const auto& origin : set) {
             const bool borrowed = origin.kind == Origin::Kind::Parameter || origin.kind == Origin::Kind::Global ||
                                   origin.kind == Origin::Kind::Field || origin.kind == Origin::Kind::Static;
-            if (is_primitive_reference(value.type)) {
-                if (origin.kind == Origin::Kind::Local || origin.kind == Origin::Kind::Parameter ||
-                    origin.kind == Origin::Kind::Unknown)
-                    report(EscapeKind::ReferenceReturned, node, value, origin);
-            } else if (origin.kind == Origin::Kind::Field && known(body_.owner) &&
-                       trusted_pointer_declaration(program_, body_.owner)) {
-                // A shared pointer returns the array it keeps, whose allocation
-                // was retained on the managed heap where the pointer was made.
-            } else if (borrowed || origin.kind == Origin::Kind::Unknown) {
-                report(EscapeKind::ArrayReturnedBorrowed, node, value, origin);
+            if (origin.kind == Origin::Kind::Local) {
+                if (reference) report(EscapeKind::ReferenceReturned, node, value, origin);
+            } else if (array) {
+                if (origin.kind == Origin::Kind::Field && known(body_.owner) &&
+                    trusted_pointer_declaration(program_, body_.owner)) {
+                    // A shared pointer returns the array it keeps, whose
+                    // allocation was retained on the managed heap where the
+                    // pointer was made.
+                } else if (borrowed || origin.kind == Origin::Kind::Unknown) {
+                    report(EscapeKind::ArrayReturnedBorrowed, node, value, origin);
+                }
+            } else if (reference &&
+                       (origin.kind == Origin::Kind::Parameter || origin.kind == Origin::Kind::Unknown)) {
+                report(EscapeKind::ReferenceReturned, node, value, origin);
             }
         }
     }
@@ -1084,6 +1180,11 @@ std::string_view describe_storage_class(StorageClass storage) {
     case StorageClass::Borrow: return "borrow";
     }
     return "frame";
+}
+
+HeldStorage held_storage(const IrProgram& program, const IrType& type) {
+    const TypeFacts facts(program);
+    return {facts.holds_array(type), facts.holds_reference(type)};
 }
 
 std::optional<StorageClass> storage_class(const IrProgram& program, SymbolId id) {
@@ -1328,6 +1429,10 @@ std::string_view describe_escape_kind(EscapeKind kind) {
     case EscapeKind::BoundNeedsOwnership: return "escaping bound method requires new bound";
     case EscapeKind::GeneratorNeedsOwnership: return "escaping capturing generator requires new iterator";
     case EscapeKind::ArrayInBoxedPayload: return "array stored in a boxed payload";
+    case EscapeKind::ReferenceInListElement: return "reference to a local stored in a list element";
+    case EscapeKind::ReferenceInBoxedPayload: return "reference to a local stored in a boxed payload";
+    case EscapeKind::ReferenceAssignedToOuterBinding: return "reference to a local assigned to a binding of an outer block";
+    case EscapeKind::ReferenceInLongerLivedElement: return "reference to a local stored in a longer-lived array element";
     }
     return "";
 }
@@ -1369,10 +1474,154 @@ std::set<const IrNode*> retained_view_arrays(const IrProgram& program) {
     return result;
 }
 
+namespace {
+
+std::string type_display(const IrProgram& program, const IrType& type) {
+    if ((type.kind == TypeKind::Array || type.kind == TypeKind::List) && type.arguments.size() == 1)
+        return type_display(program, type.arguments.front()) + (type.kind == TypeKind::Array ? "[]" : "[list]");
+    if (type.kind == TypeKind::Tuple) {
+        std::string text = "[";
+        for (std::size_t i = 0; i < type.arguments.size(); ++i)
+            text += (i ? ", " : "") + type_display(program, type.arguments[i]);
+        return text + "]";
+    }
+    std::string text = valid(program, type.symbol) && (type.kind == TypeKind::Enum || type.kind == TypeKind::Object)
+                           ? program.symbols[type.symbol].name
+                           : type.name;
+    if (!type.arguments.empty()) {
+        text += "<";
+        for (std::size_t i = 0; i < type.arguments.size(); ++i)
+            text += (i ? ", " : "") + type_display(program, type.arguments[i]);
+        text += ">";
+    }
+    return text.size() > 120 ? text.substr(0, 117) + "..." : text;
+}
+
+bool library_code(const IrProgram& program, SymbolId owner) {
+    const auto file = source_file(program, owner);
+    return file != no_symbol && !program.symbols[file].library_path.empty();
+}
+
+bool mentions(const IrType& type, SymbolId symbol) {
+    if (type.symbol == symbol) return true;
+    return std::ranges::any_of(type.arguments, [&](const IrType& item) { return mentions(item, symbol); });
+}
+
+// Where the program's own code reaches the standard-library function
+// `owner`: the nearest call of it outside the library, or else the first
+// node of the program whose type is the library instance that owns it (a
+// method copied for dispatch may never be called). Nothing when neither
+// exists.
+std::optional<Span> user_site(const IrProgram& program, SymbolId owner) {
+    std::map<SymbolId, std::vector<std::pair<SymbolId, Span>>> callers;
+    const std::function<void(SymbolId, const std::vector<IrNode>&)> walk = [&](SymbolId body,
+                                                                              const std::vector<IrNode>& nodes) {
+        for (const auto& node : nodes) {
+            if ((node.op == IrOp::Call || node.op == IrOp::VirtualCall || node.op == IrOp::Allocate) &&
+                valid(program, node.symbol))
+                callers[node.symbol].emplace_back(body, node.span);
+            for (const auto* region : {&node.operands, &node.body, &node.alternative}) walk(body, *region);
+        }
+    };
+    for (const auto& body : program.bodies) walk(body.owner, body.instructions);
+    std::vector<SymbolId> pending{owner};
+    std::set<SymbolId> seen{owner};
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        const auto found = callers.find(pending[i]);
+        if (found == callers.end()) continue;
+        for (const auto& [caller, span] : found->second) {
+            if (!library_code(program, caller) && !span.file.empty()) return span;
+            if (seen.insert(caller).second) pending.push_back(caller);
+        }
+    }
+    const auto instance = valid(program, owner) ? program.symbols[owner].owner : no_symbol;
+    if (!valid(program, instance)) return std::nullopt;
+    std::optional<Span> first;
+    const std::function<void(const std::vector<IrNode>&)> find = [&](const std::vector<IrNode>& nodes) {
+        for (const auto& node : nodes) {
+            if (first) return;
+            if (mentions(node.type, instance) && !node.span.file.empty()) {
+                first = node.span;
+                return;
+            }
+            for (const auto* region : {&node.operands, &node.body, &node.alternative}) find(*region);
+        }
+    };
+    for (const auto& body : program.bodies) {
+        if (first) break;
+        if (!library_code(program, body.owner)) find(body.instructions);
+    }
+    return first;
+}
+
+bool reference_escape(EscapeKind kind) {
+    switch (kind) {
+    case EscapeKind::ReferenceReturned:
+    case EscapeKind::ReferenceInField:
+    case EscapeKind::ReferenceCapturedByClosure:
+    case EscapeKind::ReferenceRetainedByCall:
+    case EscapeKind::ReferenceInListElement:
+    case EscapeKind::ReferenceInBoxedPayload:
+    case EscapeKind::ReferenceAssignedToOuterBinding:
+    case EscapeKind::ReferenceInLongerLivedElement:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool array_escape(EscapeKind kind) {
+    switch (kind) {
+    case EscapeKind::ArrayReturnedBorrowed:
+    case EscapeKind::ArrayInField:
+    case EscapeKind::ArrayInGlobal:
+    case EscapeKind::ArrayInListElement:
+    case EscapeKind::ArrayRetainedByCall:
+    case EscapeKind::ArrayCapturedByClosure:
+    case EscapeKind::ArrayInBoxedPayload:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// An escape inside the standard library, reached from the program with a
+// type argument that is, or holds, an array or a borrow: reported where the
+// program uses it, with the library's operation as a secondary label.
+std::optional<Diagnostic> library_escape(const IrProgram& program, const StorageEscape& escape) {
+    if (!library_code(program, escape.function)) return std::nullopt;
+    const bool reference = reference_escape(escape.kind);
+    if (!reference && !array_escape(escape.kind)) return std::nullopt;
+    const auto site = user_site(program, escape.function);
+    if (!site) return std::nullopt;
+    const auto type = type_display(program, escape.value_type);
+    const bool itself = reference ? is_primitive_reference(escape.value_type) : escape.value_type.kind == TypeKind::Array;
+    const auto what = reference ? (itself ? "is a borrow" : "holds a borrow") : (itself ? "is an array" : "holds an array");
+    const auto message = "the standard library would keep or return a value of type '" + type + "', which " +
+                         std::string(what) + ", beyond its owner's lifetime";
+    auto diagnostic = reference ? Diagnostic(*site, message).with_code("E0452") : Diagnostic(*site, message).with_code("E0451");
+    diagnostic.label("this use instantiates library code with '" + type + "'");
+    const bool returned = escape.kind == EscapeKind::ReferenceReturned || escape.kind == EscapeKind::ArrayReturnedBorrowed;
+    diagnostic.label(escape.operation, returned ? "the library returns the value here, without creating it"
+                                                : "the library keeps the value here");
+    diagnostic.note("a value that " + std::string(reference ? "holds a borrow" : "holds an array") +
+                    " obeys the same rules as the " + (reference ? "borrow" : "array") + " itself, in library code too");
+    return diagnostic.help(reference ? "hold the value itself rather than a borrow of it, or keep the borrow in a type "
+                                       "that this generic does not store or return"
+                                     : "use a list, which library containers may keep");
+}
+
+} // namespace
+
 void check_storage(const IrProgram& program, StorageStage stage) {
     const auto escapes = find_storage_escapes(program, stage);
     for (const auto& escape : escapes) {
-        const auto message = std::string(describe_escape_kind(escape.kind));
+        if (auto diagnostic = library_escape(program, escape)) throw *diagnostic;
+        auto message = std::string(describe_escape_kind(escape.kind));
+        // A value that holds a borrow, rather than one, is named.
+        if (reference_escape(escape.kind) && escape.value_type.kind != TypeKind::Void &&
+            !is_primitive_reference(escape.value_type))
+            message += " (held in a value of type '" + type_display(program, escape.value_type) + "')";
         const auto with_rebuild_hint = [&](Diagnostic result) {
             if (!escape.operation.file.empty() && !escape.operation.file.starts_with('<') &&
                 !SourceMap::global().find(escape.operation.file))
@@ -1400,8 +1649,14 @@ void check_storage(const IrProgram& program, StorageStage stage) {
         case EscapeKind::ReferenceReturned:
         case EscapeKind::ReferenceInField:
         case EscapeKind::ReferenceCapturedByClosure:
-        case EscapeKind::ReferenceRetainedByCall: {
+        case EscapeKind::ReferenceRetainedByCall:
+        case EscapeKind::ReferenceInListElement:
+        case EscapeKind::ReferenceInBoxedPayload:
+        case EscapeKind::ReferenceAssignedToOuterBinding:
+        case EscapeKind::ReferenceInLongerLivedElement: {
             auto diagnostic = with_rebuild_hint(Diagnostic(escape.operation, message).with_code("E0452"));
+            if (escape.kind == EscapeKind::ReferenceInBoxedPayload)
+                diagnostic.label("this payload holds its own enum, so it is kept on the heap");
             if (!escape.storage.file.empty()) diagnostic.label(escape.storage, "borrow starts here");
             throw diagnostic.help("keep the borrow within the binding's lifetime or use a field of a long-lived owner");
         }

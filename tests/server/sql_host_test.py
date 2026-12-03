@@ -18,6 +18,7 @@ build is missing.
 
 import argparse
 import http.client
+import itertools
 import json
 import os
 import shutil
@@ -114,14 +115,33 @@ def run_host(args, image, *options, env=None, timeout=120):
                           timeout=timeout)
 
 
+CURL_CALLS = itertools.count()
+
+
+def curl_text(value):
+    """A quoted value of a curl configuration file, with curl's own escapes."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+
 def call(args, port, method, path, body=None, timeout=CALL_TIMEOUT):
     """One request: with curl when the build found it, otherwise with http.client."""
     if args.curl:
-        command = [args.curl, "-s", "-S", "--max-time", str(timeout), "-X", method, "-o", "-", "-w",
-                   "\n%{http_code}", f"http://127.0.0.1:{port}{path}"]
+        # The request is a configuration file and the body a file beside it, so the command line holds only a
+        # path. The Windows runner's curl is a Cygwin (MSYS2) program, whose runtime rebuilds its arguments
+        # from the Windows command line by rules of its own: it brace-expands "%{http_code}", reads an
+        # argument that starts with "@" as a file of more arguments, and with globbing off (MSYS=noglob)
+        # drops the quotes of a JSON body and keeps their backslashes. curl reads the file itself.
+        stem = Path(args.work) / f"curl-{next(CURL_CALLS)}"
+        options = ["silent", "show-error", f"max-time = {timeout}", f"request = {curl_text(method)}",
+                   'output = "-"', f"write-out = {curl_text(chr(10) + '%{http_code}')}",
+                   f"url = {curl_text(f'http://127.0.0.1:{port}{path}')}"]
         if body is not None:
-            command += ["--data-binary", body]
-        result = subprocess.run(command, capture_output=True, timeout=timeout + 10)
+            stem.with_suffix(".body").write_bytes(body)
+            options.append(f"data-binary = {curl_text('@' + stem.with_suffix('.body').as_posix())}")
+        stem.with_suffix(".config").write_bytes("".join(option + "\n" for option in options).encode())
+        # -q first: no .curlrc of the machine takes part.
+        result = subprocess.run([args.curl, "-q", "--config", stem.with_suffix(".config").as_posix()],
+                                capture_output=True, timeout=timeout + 10)
         text, _, code = result.stdout.rpartition(b"\n")
         return int(code or b"0"), text
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -589,12 +609,18 @@ def test_postgres(args):
                             check(status == 200, f"{label}: a statement over TLS: {status} {body!r}")
                     else:
                         diagnostics = tls.stderr()
-                        # A matching issuer name can make OpenSSL try the
-                        # wrong public key and report the RSA error instead.
-                        rejections = ("certificate verify failed", "invalid padding", "data too large for modulus",
-                                      "rsa lib")
-                        check(not tls.ready and any(f"ssl error: {message}" in diagnostics.lower()
-                                                    for message in rejections),
+                        # The connection must not become ready and libpq must report
+                        # an SSL error for it. An unrelated CA is refused by the
+                        # chain check: "certificate verify failed". A CA with the
+                        # server certificate's issuer name and another key makes
+                        # OpenSSL check the signature with the wrong public key,
+                        # and which RSA error comes out depends on the random key
+                        # bytes ("invalid padding", "data too large for modulus",
+                        # "rsa lib", "block type is not 01", ...), so that case
+                        # accepts any SSL error and the list is only examples.
+                        lowered = diagnostics.lower()
+                        wanted = "ssl error: certificate verify failed" if ca == unrelated_ca else "ssl error:"
+                        check(not tls.ready and wanted in lowered,
                               f"{label}: verify-full refuses {ca.name}: {diagnostics}")
                 finally:
                     tls.stop()

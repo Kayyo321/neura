@@ -307,6 +307,11 @@ struct IrStaticConstant {
     IrNode value;
 };
 
+// The directory of the virtual file names of the modules the C import stage
+// generates: <c-import>/<header's path>.<Module>.nra. A name starting with '<'
+// is synthetic, so no source map takes a directory from it.
+inline constexpr std::string_view c_import_directory = "<c-import>";
+
 // What a C import needs linked into the image (ForeignInterop.md): the
 // header, the static libraries and object files given with it, the C source
 // of wrappers for its static inline functions, and the symbols its

@@ -11,6 +11,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 
 
 def run(command, timeout=30):
@@ -177,7 +178,9 @@ def main():
                         # connection. A bound socket that never listens is refused on Linux, but
                         # macOS drops the SYN and the connect times out.
                         listener.close()
+                        started = time.monotonic()
                         actual = run(runner + arguments)
+                        print(f"h2-refused: {actual.strip()} after {time.monotonic() - started:.2f} s", flush=True)
                     else:
                         listener.listen(1)
                         release = threading.Event()
