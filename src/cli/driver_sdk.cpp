@@ -112,13 +112,16 @@ int options_main(std::vector<std::string> arguments, OptionsCommand command) {
 
 } // namespace
 
-// The command runs on the compiler's thread (tool::run_on_compiler_stack),
-// with its diagnostic sink and its error handling.
-int sdk_protocol_main(const std::vector<std::string>& arguments, ProtocolCommand command) {
+// A compiling command runs on the compiler's thread
+// (tool::run_on_compiler_stack), with its diagnostic sink and its error
+// handling; any other runs here.
+int sdk_protocol_main(const std::vector<std::string>& arguments, ProtocolCommand command, CommandThread thread) {
+    if (thread == CommandThread::caller) return protocol_main(arguments, command);
     return neura::tool::run_on_compiler_stack([&] { return protocol_main(arguments, command); });
 }
 
-int sdk_options_main(std::vector<std::string> arguments, OptionsCommand command) {
+int sdk_options_main(std::vector<std::string> arguments, OptionsCommand command, CommandThread thread) {
+    if (thread == CommandThread::caller) return options_main(std::move(arguments), command);
     return neura::tool::run_on_compiler_stack([&] { return options_main(std::move(arguments), command); });
 }
 

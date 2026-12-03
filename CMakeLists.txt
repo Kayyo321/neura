@@ -1787,6 +1787,14 @@ if(BUILD_TESTING AND NEURA_SDK)
         "${CMAKE_CURRENT_SOURCE_DIR}/stdlib")
     add_test(NAME nir-core-roundtrip COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/nir-core-roundtrip.py" "$<TARGET_FILE:neura>")
+    # When the compiler's thread cannot reserve its stack (an address-space
+    # limit of 1.5 GiB), only the commands that compile fail; the others run
+    # on the calling thread. Only Linux enforces that limit.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME tools-compiler-stack-reserve COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/compiler-stack-reserve.py" "$<TARGET_FILE:neura>")
+        set_tests_properties(tools-compiler-stack-reserve PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    endif()
 
     add_test(NAME typed-numeric-literals COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/typed-numeric-literals.py" "$<TARGET_FILE:neura>")

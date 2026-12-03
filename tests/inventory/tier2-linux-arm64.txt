@@ -416,6 +416,7 @@ tooling-refactor_protocol
 tooling-release_gate
 tooling-test-output
 tooling-test_protocol
+tools-compiler-stack-reserve
 tools-components
 tools-install
 tools-parity

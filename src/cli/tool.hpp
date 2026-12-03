@@ -138,10 +138,12 @@ inline constexpr std::size_t compiler_stack_bytes = std::size_t{1} << 31;
 
 // Runs `body` on a new thread whose stack is compiler_stack_bytes, waits for
 // it, and returns its result; an exception that `body` throws is rethrown
-// here. Every tool that compiles source runs its command through this
-// (cli/driver_sdk.cpp), so that acceptance never depends on the host's
-// default stack. When the thread cannot be started, the tool fails with a
-// message and status 1; it does not fall back to its own stack.
+// here. Every tool that parses or lowers source runs its command through
+// this (cli/driver_sdk.cpp, CommandThread::compiler), so that acceptance
+// never depends on the host's default stack. When the thread cannot be
+// started, the tool fails with a message that says what to raise, and
+// status 1; it does not fall back to its own stack. Tools that never compile
+// do not start the thread, so a refused reservation does not affect them.
 int run_on_compiler_stack(const std::function<int()>& body);
 
 } // namespace neura::tool

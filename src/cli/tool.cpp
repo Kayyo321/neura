@@ -276,7 +276,9 @@ int run_on_compiler_stack(const std::function<int()>& body) {
                                          STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (thread == 0) {
         std::cerr << "neura: error: cannot start the compiler's thread with a stack of 2 GiB: "
-                  << std::strerror(errno) << '\n';
+                  << std::strerror(errno)
+                  << "; the compiler reserves 2 GiB of address space for that stack, so raise the limit that "
+                     "refused it, such as a job object's memory limit\n";
         return 1;
     }
     const auto handle = reinterpret_cast<HANDLE>(thread);
@@ -293,7 +295,8 @@ int run_on_compiler_stack(const std::function<int()>& body) {
     }
     if (error != 0) {
         std::cerr << "neura: error: cannot start the compiler's thread with a stack of 2 GiB: " << std::strerror(error)
-                  << '\n';
+                  << "; the compiler reserves 2 GiB of address space for that stack, so raise the limit that refused "
+                     "it: the virtual memory limit (`ulimit -v`) or a strict overcommit policy\n";
         return 1;
     }
     ::pthread_join(thread, nullptr);
