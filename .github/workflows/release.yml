@@ -384,13 +384,44 @@ jobs:
       # component, which make-archive.sh packs into the target's archives
       # and describes with a manifest (docs/design/Lifecycle030.md).
       # stage-service is empty in a build without neurad.
+      #
+      # --strip removes the symbol tables and debug information from the
+      # installed executables and libraries with the toolchain's strip (on
+      # macOS `-x` for libraries and `-u -r` for executables), keeping the
+      # dynamic symbols they load and export by. The archives need no
+      # symbols, and v0.3.0's carried about 4.9 MB of them on x86-64 Linux.
+      # The Linux launchers are linked with -s already. MSVC has no strip:
+      # the Windows release keeps its symbols in PDBs that are CI artifacts
+      # and never installed (cmake/NeuraWindows.cmake).
       - name: Install into new prefixes
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          cmake --install build --prefix stage
+          cmake --install build --strip --prefix stage
           for component in core sdk service; do
-            cmake --install build --component "$component" --prefix "stage-$component"
+            cmake --install build --strip --component "$component" --prefix "stage-$component"
             mkdir -p "stage-$component"
+          done
+          # The same components without --strip, in a directory of their own, only so the
+          # size report can print what stripping saved from this very build. Nothing
+          # packed, tested or uploaded reads it but that report.
+          if [ "$RUNNER_OS" != Windows ]; then
+            for component in core sdk service; do
+              cmake --install build --component "$component" --prefix "unstripped/stage-$component"
+              mkdir -p "unstripped/stage-$component"
+            done
+          fi
+
+      # Stripping a linker-signed arm64 Mach-O file can leave its ad-hoc
+      # signature invalid, and macOS then refuses to run it: sign again
+      # (ad hoc) every installed file whose signature no longer verifies.
+      - name: Keep the macOS ad-hoc signatures valid after stripping
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.os == 'macOS' }}
+        run: |
+          for file in $(find stage stage-core stage-sdk stage-service -type f \( -perm -u+x -o -name '*.dylib' \) 2> /dev/null); do
+            if file "$file" | grep -q Mach-O && ! codesign --verify "$file" 2> /dev/null; then
+              echo "signing again: $file"
+              codesign --force --sign - "$file"
+            fi
           done
 
       # The archive must run on a machine without a C++ runtime or libffi,
@@ -621,19 +652,43 @@ jobs:
           done
           ls -l dist
 
-      # The size report of the baseline: each executable's and library's
-      # stripped size, and each archive's size (the qualify job checks the
-      # archives against rc.3's).
-      - name: Report the sizes
+      # The size report: the same build packed without and with --strip. The unstripped archives
+      # are made in scratch/ only to be measured (never uploaded, attached or published; the
+      # upload steps name dist/*.tar.gz and sizes.txt). It prints each installed executable's
+      # and library's size before and after, each archive's size before and after, and the ten
+      # largest members of each archive (the qualify job checks the archives against rc.3's).
+      - name: Report the sizes before and after stripping
         if: ${{ runner.os != 'Windows' }}
         run: |
-          mkdir sizes
-          for file in $(find stage-core stage-sdk stage-service -type f \( -perm -u+x -o -name '*.so' -o -name '*.dylib' \) | sort); do
-            cp "$file" sizes/item
-            strip sizes/item 2> /dev/null || true
-            printf '%s %s stripped %s\n' "$file" "$(wc -c < "$file" | tr -d ' ')" "$(wc -c < sizes/item | tr -d ' ')"
-          done | tee sizes.txt
-          ls -l dist | tee -a sizes.txt
+          mkdir scratch
+          # GNU tar, as make-archive.sh requires (gtar on macOS).
+          if command -v gtar > /dev/null 2>&1; then tar_program=gtar; else tar_program=tar; fi
+          set -- sdk runtime legacy
+          for product do
+            case "$product" in
+              runtime) parts="--service unstripped/stage-service" ;;
+              *) parts="--sdk unstripped/stage-sdk" ;;
+            esac
+            SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) sh packaging/make-archive.sh --product "$product" \
+              --core unstripped/stage-core $parts --build "$GITHUB_SHA" scratch "$FULL" "$TRIPLE"
+          done
+          {
+            echo "== files: installed size, unstripped then stripped"
+            for file in $(find stage-core stage-sdk stage-service -type f \( -perm -u+x -o -name '*.so' -o -name '*.dylib' \) | sort); do
+              printf '%s %s -> %s\n' "$file" "$(wc -c < "unstripped/$file" | tr -d ' ')" "$(wc -c < "$file" | tr -d ' ')"
+            done
+            echo "== archives: unstripped then stripped (bytes)"
+            for archive in dist/*.tar.gz; do
+              printf '%s %s -> %s\n' "$(basename "$archive")" "$(wc -c < "scratch/$(basename "$archive")" | tr -d ' ')" "$(wc -c < "$archive" | tr -d ' ')"
+            done
+            for where in scratch dist; do
+              for archive in "$where"/*.tar.gz; do
+                echo "== ten largest members of $archive"
+                "$tar_program" -tvzf "$archive" | awk '{ print $3, $6 }' | sort -rn | head -10
+              done
+            done
+            ls -l dist
+          } | tee sizes.txt
 
       - name: Report the Windows binary and archive sizes
         if: ${{ runner.os == 'Windows' }}
