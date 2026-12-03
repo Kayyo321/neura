@@ -172,11 +172,6 @@ class Relay:
         self.sockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
         for sock in self.sockets:
             sock.bind(("127.0.0.1", 0))
-            if hasattr(socket, "SIO_UDP_CONNRESET"):
-                # Windows reports an ICMP port-unreachable for an earlier send
-                # (the peer's socket was closed or not yet open) as a
-                # WSAECONNRESET on the next receive; the relay must go on.
-                sock.ioctl(socket.SIO_UDP_CONNRESET, False)
         self.destinations = [None, None]
         self.lock = threading.Lock()
         self.mode = handshake
@@ -285,7 +280,17 @@ class Relay:
                     selected.register(sock, selectors.EVENT_READ, side)
                 while not self.stopped.is_set():
                     for key, _ in selected.select(0.05):
-                        data, sender = key.fileobj.recvfrom(65535)
+                        try:
+                            data, sender = key.fileobj.recvfrom(65535)
+                        except ConnectionResetError:
+                            # Windows reports the ICMP port-unreachable of an earlier send (the
+                            # peer's socket is closed or not open yet) as a WSAECONNRESET on this
+                            # socket's next receive (Python does not expose SIO_UDP_CONNRESET to
+                            # turn that off). It says a datagram was lost, not that the relay
+                            # failed: count it and go on.
+                            with self.lock:
+                                self.events["reset"] += 1
+                            continue
                         assert sender[0] == "127.0.0.1", sender
                         with self.lock:
                             side = key.data
