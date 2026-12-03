@@ -14,6 +14,7 @@
 #include "scheduler_ops.hpp"
 #include "integer.hpp"
 #include "ir.hpp"
+#include "library_modules.hpp"
 #include "lifetime.hpp"
 #include "law_program.hpp"
 #include "linker.hpp"
@@ -4497,6 +4498,11 @@ void Lowering::require_scope_local(const IrNode& place, const IrType& stored, co
 // first, as a primitive wrapper's does.
 SymbolId Lowering::library_module(std::string_view path, std::string_view module, const Span& span,
                                   const Context& context, const std::string& message) {
+    // The linker reads the same list (library_modules.hpp) to accept the
+    // dependency below in a library file of a .nir.
+    if (!library_module_listed(path, module))
+        throw Diagnostic(span, "standard library module " + std::string(path) + " is not in library_modules")
+            .with_code("E0899");
     const auto file = library_files_.find(path);
     if (file == library_files_.end()) {
         MissingPrimitiveWrapper missing(span, message, std::string(path));

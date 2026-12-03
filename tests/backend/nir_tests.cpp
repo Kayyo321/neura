@@ -2309,6 +2309,27 @@ NEURA_TEST(nir, nothing_is_declared_under_a_generated_dependency) {
     const auto message = identity_verdict(canonical, forged, library);
     check(message.starts_with("E0707") && message.find("a generated dependency has members") != std::string::npos,
           "a global under a generated dependency: got '" + message + "'");
+    // A module lowering adds no dependency for: a library module that is not a
+    // primitive's companion, named by a `$primitive` dependency.
+    SymbolId stranger = no_symbol;
+    for (SymbolId id = 0; id < honest.symbols.size() && stranger == no_symbol; ++id) {
+        const auto& symbol = honest.symbols[id];
+        const auto file = source_file(honest, id);
+        if (symbol.kind == SymbolKind::Module && file != no_symbol && symbol.owner == file &&
+            !honest.symbols[file].library_path.empty() &&
+            !primitive_companion(honest.symbols[file].library_path, symbol.name) &&
+            id != honest.symbols[dependency].type.symbol)
+            stranger = id;
+    }
+    check(stranger != no_symbol, "the program has a library module that is no companion");
+    auto retargeted = honest;
+    retargeted.symbols[dependency].name = "$primitive";
+    retargeted.symbols[dependency].type = honest.symbols[stranger].type;
+    const auto retargeted_message = identity_verdict(canonical, retargeted, library);
+    check(retargeted_message.starts_with("E0707") &&
+              retargeted_message.find("a generated dependency names a module lowering adds none for") !=
+                  std::string::npos,
+          "a dependency on " + honest.symbols[stranger].name + ": got '" + retargeted_message + "'");
     // Anything of its own beside the module it names.
     auto exported = honest;
     exported.symbols[dependency].exported = true;

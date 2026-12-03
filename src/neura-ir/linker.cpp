@@ -4,6 +4,7 @@
 #include "conformance.hpp"
 #include "host_binding.hpp"
 #include "law_program.hpp"
+#include "library_modules.hpp"
 #include "tags.hpp"
 #include "verifier.hpp"
 
@@ -263,6 +264,32 @@ std::vector<SymbolId> without_generated_dependencies(const IrProgram& program, c
                                                   symbol_difference(added, symbol));
     }
     return kept;
+}
+
+// A generated dependency of a library file of an artifact names a module
+// lowering adds one for: `$primitive` a primitive's companion
+// (conformance.hpp), `$concurrent` a module lowering reaches by path
+// (library_modules.hpp). Another would change the order in which the library
+// files initialize. Whether the file reaches that module is not checked:
+// lowering adds some (a companion's contracts of Std.Core.Arithmetic, a
+// spawn's Std.Concurrent.Task) where nothing the pairing compares names it.
+void check_generated_dependencies(const IrProgram& program, const Span& site) {
+    for (SymbolId id = 0; id < program.symbols.size(); ++id) {
+        const auto& symbol = program.symbols[id];
+        if (!generated_dependency(symbol)) continue;
+        const auto file = source_file(program, id);
+        if (file == no_symbol || program.symbols[file].library_path.empty()) continue;
+        const auto module = symbol.type.symbol;
+        if (module >= program.symbols.size() || program.symbols[module].kind != SymbolKind::Module) continue;
+        const auto owner = source_file(program, module);
+        if (owner == no_symbol) continue;
+        const auto& path = program.symbols[owner].library_path;
+        const auto& name = program.symbols[module].name;
+        if (symbol.name == "$primitive" ? primitive_companion(path, name) : library_module_listed(path, name))
+            continue;
+        conflict(site, program.symbols[file].name, symbol.name,
+                 "a generated dependency names a module lowering adds none for");
+    }
 }
 
 void pair_symbols(const IrProgram& destination, const Index& indexed, const IrProgram& incoming,
@@ -619,6 +646,7 @@ std::vector<SymbolId> link_ir(IrProgram& destination, IrProgram incoming, const 
     if (const auto issues = verify_ir(incoming); !issues.empty())
         throw Diagnostic(import_site, "invalid imported NeuraIR: " + issues.front().message).with_code("E0706");
     check_program_laws(incoming, proof_fuel, LawCheckOrigin::Artifact);
+    check_generated_dependencies(incoming, import_site);
     const auto indexed = index(destination, import_site);
     std::vector<SymbolId> mapping(incoming.symbols.size(), no_symbol);
     for (const auto& [key, current] : imported.files) {
