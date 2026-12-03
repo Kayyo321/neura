@@ -15,7 +15,9 @@ Generates each program here, so no large input is checked in, and checks:
     language server. `neura fmt` does not lower, so past lowering's limit
     it only has to end normally;
   * that NeuraIR one level deeper than a .nir file holds is refused by the
-    writer (E0811) and the deepest that it holds reads back.
+    writer (E0811) and the deepest that it holds reads back;
+  * with --tools, that decompile, disassemble, inspect-image and run finish
+    with a 1 MiB stack on images built at the guaranteed depths.
 
 Usage: nesting_limits.py <neura> [--tools] [--only NAME...]
 """
@@ -278,6 +280,46 @@ def nir_chain(n):
     return "let deep: bool = " + "!" * n + "true;\n"
 
 
+def parens_in_main(n):
+    return entry("let v = " + "(" * n + "1" + ")" * n + "; console.print_line(v.to_string());")
+
+
+# Images built from programs at their guaranteed depths. The tools that read an image run on the calling thread,
+# so each must finish with a 1 MiB stack, Windows' default for a thread (POSIX only: the limit is RLIMIT_STACK).
+# Nested lambdas are left out: at 1,000 their image is 33 MB and building and decompiling it take about a minute.
+IMAGE_SHAPES = [("blocks", blocks, 3000), ("while-loops", while_loops, 4000), ("parens-in-main", parens_in_main, 4000),
+                ("matches", matches, 2000), ("calls", calls, 4000), ("not", not_chain, 4000)]
+IMAGE_TOOLS = [["decompile", "x.nvr"], ["disassemble", "x.nvr"], ["inspect-image", "--json", "x.nvr"],
+               ["run", "x.nvr"]]
+
+
+def small_stack():
+    import resource
+    resource.setrlimit(resource.RLIMIT_STACK, (1 << 20, 1 << 20))
+
+
+def check_image_tools(neura, directory, problems):
+    for name, generate, depth in IMAGE_SHAPES:
+        (directory / "x.nra").write_text(generate(depth))
+        status, _, stderr, seconds = run([neura, "build", "--color=never", "x.nra", "-o", "x.nvr"], directory)
+        print(f"image of {name} at {depth}: build status {status}, {seconds:.1f} s")
+        if status != 0:
+            problems.append(f"image of {name} at {depth}: not built: {first_error(stderr)[:200]}")
+            continue
+        for arguments in IMAGE_TOOLS:
+            env = dict(os.environ, NEURA_GPU="off")
+            start = time.monotonic()
+            result = subprocess.run([neura, *arguments], cwd=directory, capture_output=True, timeout=600, env=env,
+                                    preexec_fn=small_stack if os.name == "posix" else None)
+            print(f"image of {name} at {depth}: {arguments[0]} with a 1 MiB stack: status {result.returncode}, "
+                  f"{time.monotonic() - start:.1f} s")
+            if result.returncode != 0:
+                problems.append(f"image of {name} at {depth}: {arguments[0]} with a 1 MiB stack ended with status "
+                                f"{result.returncode}: {first_error(result.stderr)[:200]}")
+        (directory / "x.nvr").unlink()
+        (directory / "x.nra").unlink()
+
+
 def check_nir_boundary(neura, directory, problems):
     path = directory / "nir.nra"
     written = directory / "out.nir"
@@ -433,6 +475,8 @@ def main():
             check_rejected(neura, directory, name, generate(far), code, tools, problems, f"{name} at {far}")
         if not only or "nir" in only:
             check_nir_boundary(neura, directory, problems)
+        if tools and (not only or "images" in only):
+            check_image_tools(neura, directory, problems)
     for problem in problems:
         print("PROBLEM:", problem)
     print(f"{len(problems)} problems")
