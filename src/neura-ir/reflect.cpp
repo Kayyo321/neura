@@ -301,21 +301,31 @@ private:
     // does not know, so it is not applied here.
     bool library_internal(SymbolId id) const {
         if (!valid(id)) return false;
-        if (const auto found = instance_of_.find(id); found != instance_of_.end() && found->second->generic != no_symbol)
-            id = found->second->generic;
-        const auto file = source_file(program_, id);
+        const auto file = source_file(program_, generic_of(id));
         if (file == no_symbol || symbol(file).library_path.empty()) return false;
-        for (auto scope = id; valid(scope) && scope != file; scope = symbol(scope).owner) {
+        // Each step of the walk can be an instance (a member's owner can be
+        // the instance of a generic class), so each step goes to the generic
+        // it copies, whose tags and enclosing scopes are the declaration's.
+        for (auto scope = generic_of(id); valid(scope) && scope != file; scope = generic_of(symbol(scope).owner)) {
             if (has_tag(symbol(scope), TagId::Internal)) return true;
             if (symbol(scope).owner == scope) break;
         }
         return false;
     }
 
+    // The generic declaration an instance copies, or the symbol itself.
+    SymbolId generic_of(SymbolId id) const {
+        if (const auto found = instance_of_.find(id); found != instance_of_.end() && found->second->generic != no_symbol)
+            return found->second->generic;
+        return id;
+    }
+
     // A type that mentions a tagged declaration, in itself, in a type
     // argument, or in the signature of a function value's class.
+    // Past the depth limit the answer is "hidden": the rule hides, so a type
+    // it cannot decide is left out of the universe.
     bool tagged_type(const IrType& type, int depth = 0) const {
-        if (depth > 64) return false;
+        if (depth > 64) return true;
         if (type.kind == TypeKind::Object || type.kind == TypeKind::Enum) {
             if (library_internal(type.symbol)) return true;
             if (const auto found = instance_of_.find(type.symbol); found != instance_of_.end() &&
