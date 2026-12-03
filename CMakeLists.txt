@@ -2647,6 +2647,16 @@ if(BUILD_TESTING AND NEURA_SDK)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-tls/dtls-loopback.py"
             --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}")
         set_tests_properties(stdlib-net-dtls-loopback PROPERTIES TIMEOUT 180)
+        # Whole-call gRPC deadlines against raw HTTP/2 peers that stop granting window, stall, trickle, or stop
+        # reading the socket, over h2c and TLS, at tier 0 and tier 2, live and replayed. Not on Windows: how its
+        # socket buffers fill under a peer that stops reading is not yet checked there.
+        if(NOT WIN32)
+            add_test(NAME stdlib-net-rpc-deadline COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-rpc/deadline/deadline.py"
+                --neura "$<TARGET_FILE:neura>" --source "${CMAKE_CURRENT_SOURCE_DIR}"
+                --openssl "${NEURA_SERVER_TEST_OPENSSL}")
+            set_tests_properties(stdlib-net-rpc-deadline PROPERTIES TIMEOUT 300)
+        endif()
     endif()
     file(GLOB stdlib_areas LIST_DIRECTORIES true CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/*")

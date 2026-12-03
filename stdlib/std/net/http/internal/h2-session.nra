@@ -253,10 +253,14 @@ export let H2Session = module (
     );
 
     /// @brief Asked before each read of a session's transport: it sets how long the read may wait, or fails it with a
-    /// wait failure (an Io TimedOut), which leaves the connection usable as a read timeout does.
+    /// wait failure (an Io TimedOut), which leaves the connection usable as a read timeout does. Also told before
+    /// each write of a stream's frames, so it can bound how long the write may wait; a write is never failed
+    /// before it starts, since a frame left unsent (a SETTINGS or PING acknowledgement) would break the connection.
     export let ReadGuard = interface (
         /// @brief Prepares the next read, with `open_streams` streams open on the connection.
         let before_read = func(open_streams: int) -> Result<Unit>;
+        /// @brief Prepares the next write.
+        let before_write = func;
     );
 
     /// @brief One HTTP/2 connection, client or server side.
@@ -644,6 +648,12 @@ export let H2Session = module (
         /// @brief Sends `out`; a failed send closes the connection. On a server, a send that found the connection
         /// reset first reads what the client sent before it went, for its GOAWAY (`read_after_reset`).
         let transmit = func(out: uint8[list]) -> Result<Unit> {
+            match (guard) {
+                Optional.Some(asked) => {
+                    asked.before_write();
+                },
+                Optional.None => {},
+            }
             match (wire.send(out)) {
                 Result.Ok(_) => {
                     return bytes.ok();
