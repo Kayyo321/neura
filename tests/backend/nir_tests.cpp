@@ -1573,6 +1573,30 @@ NEURA_TEST(nir, nodes_state_the_type_their_declaration_gives) {
     }
 }
 
+// A reference unpacks from an `any` as the root class; the class test or
+// cast that follows names the class (docs/NirFormat.md).
+NEURA_TEST(nir, a_reference_unpacks_from_any_as_the_root_class) {
+    auto program = lower_files({backend_dir(environment) / "nir-versions" / "any.nra"});
+    check(verify_ir(program).empty(), "the any fixture verifies");
+    SymbolId shape = no_symbol;
+    for (SymbolId id = 0; id < program.symbols.size(); ++id)
+        if (program.symbols[id].name == "Shape" && program.symbols[id].kind == SymbolKind::Class) shape = id;
+    check(shape != no_symbol, "the fixture declares Shape");
+    std::function<IrNode*(std::vector<IrNode>&)> reference_unpack = [&](std::vector<IrNode>& region) -> IrNode* {
+        for (auto& node : region) {
+            if (node.op == IrOp::AnyUnpack && node.type.kind == TypeKind::Object) return &node;
+            for (auto* nested : {&node.operands, &node.body, &node.alternative})
+                if (auto* found = reference_unpack(*nested)) return found;
+        }
+        return nullptr;
+    };
+    auto* unpack = reference_unpack(body_of(program, "Values.describe"));
+    check(unpack != nullptr, "describe unpacks a reference");
+    if (!unpack || shape == no_symbol) return;
+    unpack->type = program.symbols[shape].type;
+    expect_issue(program, "expected the root class");
+}
+
 // ---- Class hooks (docs/design/Hooks030.md) --------------------------------
 //
 // A module that declares a class hook clause is written with the hooks minor

@@ -1196,6 +1196,15 @@ private:
                 report(node.span, "any unpack must produce a value that an any can hold");
                 break;
             }
+            // A reference unpacks as the root class; the class test or cast
+            // that follows names the class.
+            if (node.type.kind == TypeKind::Object &&
+                (symbol(node.type.symbol).name != "$class" || symbol(node.type.symbol).kind != SymbolKind::Class ||
+                 !node.type.arguments.empty())) {
+                report(node.span, "any unpack of a reference has type " + describe(node.type) +
+                                      ", expected the root class");
+                break;
+            }
             const auto& source = node.operands.front();
             const bool local = source.op == IrOp::Load && source.operands.empty() && valid(source.symbol) &&
                                symbol(source.symbol).kind == SymbolKind::Local && symbol(source.symbol).constant &&
