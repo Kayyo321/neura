@@ -143,7 +143,9 @@ def run_browser(browser, work, timeout=45, path='/', fallback=False, handler=Han
         thread.start()
         try:
             # Keep browser profiles and logs outside the served directory.
-            with TemporaryDirectory(prefix='neura-wasm-browser-') as tmp:
+            # On Windows a profile file can stay open for a moment after taskkill ended the browser tree, and
+            # removing it then raises PermissionError: a leftover in the temporary directory is not a failure.
+            with TemporaryDirectory(prefix='neura-wasm-browser-', ignore_cleanup_errors=os.name == 'nt') as tmp:
                 profile = Path(tmp) / 'profile'
                 profile.mkdir()
                 log = Path(tmp) / 'browser.log'
