@@ -1,6 +1,0 @@
-// image: old-client.nvr
-// run-options: --deny-all --replay @AREA_DIR@/images/old-truncated.trace
-// args: 40073 localhost
-// As old-valid.run, recorded against doq/responder.nra in mode "truncated":
-// the service answers error 6, which the old library reports as
-// UnexpectedEnd.

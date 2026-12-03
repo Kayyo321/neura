@@ -1,10 +1,9 @@
 // run-options: --deny-all --replay @AREA_DIR@/programs/doq-mapping.trace
-// How DoqTransport maps the general QUIC provider's answers back to the
-// IoErrorKinds of the exchange before it moved onto that provider, for the
-// answers a loopback server cannot be made to give (doq/doq-loopback.py
-// checks the others live, against the old image). Nine exchanges with
-// 127.0.0.1:853, replayed with every capability denied from a written trace
-// whose requests are the ones the library makes and whose answers are:
+// The IoErrorKinds DoqTransport gives for the general QUIC provider's
+// answers that a loopback server cannot be made to give (doq/doq-loopback.py
+// checks the others live). Nine exchanges with 127.0.0.1:853, replayed with
+// every capability denied from a written trace (doq-mapping-trace.py) whose
+// requests are the ones the library makes and whose answers are:
 //   handshake    connect fails with 12                       TimedOut
 //   alpn         the server selected "h3"                    ConnectionReset
 //   busy         open_stream fails with 17 (stream limit)    ConnectionReset

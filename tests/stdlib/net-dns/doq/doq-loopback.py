@@ -1,24 +1,20 @@
 #!/usr/bin/env python3
 """DNS over QUIC on the loopback interface: Std.Net.Dns.DoqTransport on the
-general QUIC provider, against doq/responder.nra, compared with
-images/old-client.nvr, which is doq/client.nra built before the move and
-calls the service neura.net.quic.dns_exchange.
+general QUIC provider (doq/client.nra) against doq/responder.nra.
 
 1. For every responder mode, and for a name or a trust store the client
-   rejects, the old image and the new client send the same bytes, which the
-   responder prints (the RFC 8484 example query with ID 0 behind its length),
-   and report the same reply or an error of the same kind, the kind CASES
-   lists. Where the server closes the connection, the new message carries the
-   QUIC error's code.
-2. An explicit CA bundle verifies with the file capability, and without it, or
-   without the network capability, both report CapabilityDenied. Both report
-   NotFound for a CA bundle that does not exist, PermissionDenied for one that
-   is not PEM, TimedOut when nothing listens on the port (the old exchange
-   after its 5 s, the new handshake after its 2 s), and ConnectionReset for a
-   server that offers only ALPN "h3".
-3. The old image's exchange is one dns_exchange request; the new client's is
-   QUIC requests (connect, open_stream, stream_write with FIN, stream_read
-   version 2, close) and no dns_exchange.
+   rejects, the client sends the RFC 8484 example query with ID 0 behind its
+   length, which the responder prints, and reports the reply or the error
+   kind CASES lists. Where the server closes the connection, the message
+   carries the QUIC error's code.
+2. An explicit CA bundle verifies with the file capability; without it, or
+   without the network capability, the exchange reports CapabilityDenied. A
+   CA bundle that does not exist gives NotFound, one that is not PEM
+   PermissionDenied, a port nothing listens on TimedOut (after the 5 s
+   handshake limit), and a server that offers only ALPN "h3"
+   ConnectionReset.
+3. The exchange's requests are connect, open_stream, stream_write with FIN,
+   stream_read version 2 and close.
 4. A query in a task lets the main task run while it waits: the main task's
    console line is requested before the query's open_stream, that is while
    its connect is pending (doq/tasks.nra). Cancelling the scope ends the
@@ -26,7 +22,7 @@ calls the service neura.net.quic.dns_exchange.
    second later, which reaches the reply's read, answered with error 15 by a
    silent server and with the bytes it read, ending 5 and code 15, by one
    that sent its reply without the FIN. All recorded and replayed.
-5. The valid and truncated exchanges and both task programs in tiers 0, 1, 2,
+5. The valid and truncated exchanges and the task programs in tiers 0, 1, 2,
    2 with the JIT and NEURA_TIER3=off with the JIT, each recorded and replayed
    with every capability denied in the same setting, and the valid exchange
    under the shadow oracle (NEURA_TIER_CHECK=2).
@@ -136,7 +132,6 @@ def main():
         return 77
     assert re.match(r"OpenSSL 4\.1\.0\b", run([str(args.openssl), "version"]).stdout), "requires pinned OpenSSL 4.1.0"
     here = pathlib.Path(__file__).parent
-    old = here.parent / "images" / "old-client.nvr"
     with tempfile.TemporaryDirectory(prefix="neura-doq-loopback-") as directory:
         root = pathlib.Path(directory)
         cert, key = root / "server.pem", root / "server.key"
@@ -150,66 +145,54 @@ def main():
             run([str(args.neura), "build", str(here / source), "-o", str(image)])
         trusts = {"good": cert, "bad": other_cert}
 
-        # 1. Old and new against every responder mode.
+        # 1. Every responder mode, and the rejected handshakes.
         for mode, name, trust, expected, receives in CASES:
-            seen = {}
-            for label, image in (("old", old), ("new", new)):
-                (kind, message), received, _ = exchange(args.neura, image, responder, cert, key, trusts[trust],
-                                                        mode, name)
-                assert kind == expected, (mode, name, trust, label, kind, message)
-                assert received == (QUERY_HEX if receives else None), (mode, label, received)
-                seen[label] = message
+            (kind, message), received, _ = exchange(args.neura, new, responder, cert, key, trusts[trust], mode,
+                                                    name)
+            assert kind == expected, (mode, name, trust, kind, message)
+            assert received == (QUERY_HEX if receives else None), (mode, received)
             if mode == "close":
-                assert "application error 5" in seen["new"], seen
-            print(f"  {mode}, {name}, {trust} trust: old and new both {expected}; new says: {seen['new']}",
-                  flush=True)
-        print("PASS old and new send the same bytes and report the same outcome in every case", flush=True)
+                assert "application error 5" in message, message
+            print(f"  {mode}, {name}, {trust} trust: {expected}; {message}", flush=True)
+        print("PASS the query's bytes and the outcome of every case", flush=True)
 
-        # 2. An explicit CA bundle, and the capabilities.
-        for label, image in (("old", old), ("new", new)):
-            responder_process = Responder(args.neura, responder, cert, key, "valid")
-            result = run([str(args.neura), "run", "--allow-net", "--allow-fs", str(image), "--",
-                          responder_process.port, "localhost", str(cert)], {"SSL_CERT_FILE": str(other_cert)})
-            assert outcome(result.stdout) == (REPLY, ""), (label, result.stdout)
-            assert responder_process.finish() == QUERY_HEX, label
-            # neura run grants files and the network unless --deny-all takes them away.
-            for options in (["--deny-all", "--allow-net"], ["--deny-all", "--allow-fs"]):
-                denied = run([str(args.neura), "run", *options, str(image), "--", "853", "localhost", str(cert)])
-                assert outcome(denied.stdout)[0] == "CapabilityDenied", (label, options, denied.stdout)
-        print("PASS an explicit CA bundle verifies with the file capability; without it or the network, "
-              "CapabilityDenied", flush=True)
-
-        # Failures at or before the handshake.
+        # 2. An explicit CA bundle, the capabilities, and failures at or before the handshake.
+        responder_process = Responder(args.neura, responder, cert, key, "valid")
+        result = run([str(args.neura), "run", "--allow-net", "--allow-fs", str(new), "--", responder_process.port,
+                      "localhost", str(cert)], {"SSL_CERT_FILE": str(other_cert)})
+        assert outcome(result.stdout) == (REPLY, ""), result.stdout
+        assert responder_process.finish() == QUERY_HEX
+        # neura run grants files and the network unless --deny-all takes them away.
+        for options in (["--deny-all", "--allow-net"], ["--deny-all", "--allow-fs"]):
+            denied = run([str(args.neura), "run", *options, str(new), "--", "853", "localhost", str(cert)])
+            assert outcome(denied.stdout)[0] == "CapabilityDenied", (options, denied.stdout)
         closed = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         closed.bind(("127.0.0.1", 0))
         closed_port = str(closed.getsockname()[1])
         closed.close()
         not_pem = root / "not-pem.pem"
         not_pem.write_text("not a certificate\n")
-        for label, image in (("old", old), ("new", new)):
-            kinds = []
-            for extra in ([], [str(root / "missing.pem")], [str(not_pem)]):
-                result = run([str(args.neura), "run", "--allow-net", "--allow-fs", str(image), "--", closed_port,
-                              "localhost", *extra], {"SSL_CERT_FILE": str(cert)})
-                kinds.append(outcome(result.stdout)[0])
-            assert kinds == ["TimedOut", "NotFound", "PermissionDenied"], (label, kinds)
-            other = Responder(args.neura, responder, cert, key, "valid", "h3")
-            result = run([str(args.neura), "run", "--allow-net", str(image), "--", other.port, "localhost"],
-                         {"SSL_CERT_FILE": str(cert)})
-            assert outcome(result.stdout)[0] == "ConnectionReset", (label, result.stdout)
-            assert other.finish() is None, label
-        print("PASS a closed port, a missing or unreadable CA bundle and a server without doq keep their kinds",
-              flush=True)
+        kinds = []
+        for extra in ([], [str(root / "missing.pem")], [str(not_pem)]):
+            result = run([str(args.neura), "run", "--allow-net", "--allow-fs", str(new), "--", closed_port,
+                          "localhost", *extra], {"SSL_CERT_FILE": str(cert)})
+            kinds.append(outcome(result.stdout)[0])
+        assert kinds == ["TimedOut", "NotFound", "PermissionDenied"], kinds
+        other = Responder(args.neura, responder, cert, key, "valid", "h3")
+        result = run([str(args.neura), "run", "--allow-net", str(new), "--", other.port, "localhost"],
+                     {"SSL_CERT_FILE": str(cert)})
+        assert outcome(result.stdout)[0] == "ConnectionReset", result.stdout
+        assert other.finish() is None
+        print("PASS an explicit CA bundle, the capabilities, a closed port, a missing or unreadable CA bundle and "
+              "a server without doq", flush=True)
 
-        # 3. The requests each image makes.
-        old_trace, new_trace = root / "old.trace", root / "new.trace"
-        exchange(args.neura, old, responder, cert, key, cert, "valid", "localhost", old_trace)
-        exchange(args.neura, new, responder, cert, key, cert, "valid", "localhost", new_trace)
-        assert requests(old_trace) == ["neura.net.quic.dns_exchange 2"], requests(old_trace)
-        assert requests(new_trace) == ["neura.net.quic.connect 1", "neura.net.quic.open_stream 1",
-                                       "neura.net.quic.stream_write 1", "neura.net.quic.stream_read 2",
-                                       "neura.net.quic.close 1"], requests(new_trace)
-        print("PASS the old image makes one dns_exchange request, the new client QUIC requests", flush=True)
+        # 3. The requests of one exchange.
+        trace = root / "exchange.trace"
+        exchange(args.neura, new, responder, cert, key, cert, "valid", "localhost", trace)
+        assert requests(trace) == ["neura.net.quic.connect 1", "neura.net.quic.open_stream 1",
+                                   "neura.net.quic.stream_write 1", "neura.net.quic.stream_read 2",
+                                   "neura.net.quic.close 1"], requests(trace)
+        print("PASS one exchange makes the QUIC requests", flush=True)
 
         # 4 and 5. Tasks and every tier setting, recorded and replayed.
         for label, options, environment in TIERS:

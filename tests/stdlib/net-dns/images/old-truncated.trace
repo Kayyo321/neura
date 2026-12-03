@@ -1,6 +1,0 @@
-neura-trace 1
-request neura.net.quic.dns_exchange 2 ["127.0.0.1", 40073, "localhost", "\x00!\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x07example\x03com\x00\x00\x01\x00\x01", 0]
-error 6
-request neura.console.write_line 1 ["error UnexpectedEnd: DoQ exchange failed (127.0.0.1:40073)"]
-ok 0
-outcome completed 0

@@ -1,4 +1,4 @@
-handshake: TimedOut: DoQ exchange failed: the handshake did not complete within 2 s (127.0.0.1:853)
+handshake: TimedOut: DoQ exchange failed: the handshake did not complete within 5 s (127.0.0.1:853)
 alpn: ConnectionReset: DoQ exchange failed: the server selected ALPN "h3" (127.0.0.1:853)
 busy: ConnectionReset: DoQ exchange failed: opening a stream (127.0.0.1:853)
 write-reset: ConnectionReset: DoQ exchange failed: the server reset the stream with application error 4 (127.0.0.1:853)

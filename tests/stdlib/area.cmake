@@ -36,12 +36,6 @@
 #                          lines (status defaults to 0) and a .out file. Each
 #                          image also round-trips through disassemble and
 #                          assemble byte for byte, and decompile runs on it.
-#   <area>/images/*.run    Checked-in images (.nvr) built by an earlier
-#                          compiler, run as they are, never rebuilt: each
-#                          .run file names its image with `// image: <file>`
-#                          and has the program header lines; <name>.out holds
-#                          the stdout. They keep the runtime's promise to
-#                          images and traces made before a library change.
 #   <name>.windows.out     Replaces <name>.out on Windows, for a program or
 #                          trap whose output shows the host's C data model.
 # Header lines are read with file(STRINGS), which drops carriage returns, so a
@@ -227,26 +221,3 @@ check_programs(programs 0)
 # A trap's status depends on its class (nvm::exit_status), so each trap
 # program states it.
 check_programs(traps "")
-
-file(GLOB image_runs "${area_dir}/images/*.run")
-list(SORT image_runs)
-foreach(run_file IN LISTS image_runs)
-    get_filename_component(name "${run_file}" NAME_WE)
-    file(STRINGS "${run_file}" image_line REGEX "^// image: ")
-    string(REGEX REPLACE "^// image: " "" image "${image_line}")
-    if(image STREQUAL "" OR NOT EXISTS "${area_dir}/images/${image}")
-        message(FATAL_ERROR "${AREA}/images/${name}: '// image:' names no image in images/")
-    endif()
-    file(READ "${area_dir}/images/${name}.out" expected)
-    read_header(header "${run_file}" 0)
-    set(run_dir "${TEST_DIR}/images-${name}")
-    file(MAKE_DIRECTORY "${run_dir}")
-    neura(result "${run_dir}" run ${header_options} "${area_dir}/images/${image}" -- ${header_args})
-    if(NOT result_status STREQUAL header_status OR NOT result_stdout STREQUAL expected
-       OR (header_stderr STREQUAL "" AND NOT result_stderr STREQUAL "")
-       OR (NOT header_stderr STREQUAL "" AND NOT result_stderr MATCHES "${header_stderr}"))
-        message(FATAL_ERROR "${AREA}/images/${name}: expected status ${header_status}, got ${result_status}\n"
-                            "expected stdout:\n${expected}\nactual:\n${result_stdout}\nstderr:\n${result_stderr}")
-    endif()
-    message(STATUS "${AREA}/images/${name}: status ${header_status}")
-endforeach()

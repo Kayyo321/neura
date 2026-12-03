@@ -3,9 +3,6 @@
 // first argument, verifying the server name of the second, with the CA file of
 // the optional third (otherwise the system trust, which SSL_CERT_FILE sets).
 // Prints the decoded reply, or the error with its kind.
-//
-// images/old-client.nvr is this program built before DoqTransport moved onto
-// the general QUIC provider: it calls the service neura.net.quic.dns_exchange.
 let console = import:Std.Io.Console;
 let doq = import:Std.Net.Dns.DoqTransport;
 let errors = import:Std.Core.Error;

@@ -1433,7 +1433,6 @@ StandardServices::StandardServices(ConsoleSink& output, ConsoleSink& error, Cons
     };
     add_seqpacket_services(adder, fetch_adder, *tables_, capabilities_);
     add_tls_services(adder, fetch_adder, *tables_, capabilities_, prefixes_);
-    add_doq_services(adder, capabilities_, prefixes_);
     const QuicAdder quic_adder = [this](HostSignature signature, FunctionService::Handler handler,
                                         BackgroundWork* work) {
         auto service = std::make_unique<FunctionService>(std::move(signature), std::move(handler));

@@ -258,8 +258,6 @@ void add_ebpf_services(const Adder& add, StandardServices::Tables& tables, const
 void close_ebpf(StandardServices::Tables& tables);
 // The hand-off of accepted connections between tasks (neura.net.handoff.*).
 void add_handoff_services(const Adder& add, StandardServices::Tables& tables, const Capabilities& capabilities);
-void add_doq_services(const Adder& add, const Capabilities& capabilities,
-                      const std::vector<ResolvedPath>& prefixes);
 
 } // namespace provider
 } // namespace neura::nvm

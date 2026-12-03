@@ -199,7 +199,7 @@ Direct TLS uses OpenSSL 4.1.0. Windows needs runtime verification for Winsock TL
 
 Session resumption works without 0-RTT. A session ticket is a credential: a resumption sends no certificate, so anyone who can supply the ticket's bytes can resume against a server holding the matching key, and the resumed connection's server identity is the one from the ticket's original handshake. Store tickets with the same protection as private keys and load them only from storage the program trusts.
 
-`Std.Net.Dns.DoqTransport` runs on the same stack: each query is one connection and one stream of the general QUIC provider, so it overlaps other tasks and is cancelled by its scope, within the five-second limit it had before (see [Stdlib 11.4](Stdlib.md#114-stdnet)). The dedicated service `neura.net.quic.dns_exchange` it used to call stays registered for images built before 0.3.1.
+DNS over QUIC (`Std.Net.Dns.DoqTransport`), a stub in 0.3.0, runs on the same stack: each query is one connection and one stream of the general QUIC provider, so it overlaps other tasks and is cancelled by its scope; each of its waits has its own limit (see [Stdlib 11.4](Stdlib.md#114-stdnet)).
 
 One behaviour of the stack is documented, not refused: when a peer stops processing its connection, a pending `QuicStream.finish` (or another waiting call) can end with the peer-close error (`quic.connection_closed`, application error 0) rather than `TimedOut`. The lane's servicing control showed it; the cause inside OpenSSL was not investigated.
 

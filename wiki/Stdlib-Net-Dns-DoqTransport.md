@@ -18,9 +18,9 @@ These declarations are extracted from the module source. Notes reproduce adjacen
 <!-- BEGIN SOURCE API -->
 The following public declarations are taken from the module source; each links to its definition. Notes reproduce adjacent source comments where present. Inherited members are documented on their declaring types. Consult the contracts and source for behavior, preconditions, and failures that are not stated here.
 
-- **DoqTransport** · [`export const DoqPort: int = 853`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/dns/doq-transport.nra#L35)
+- **DoqTransport** · [`export const DoqPort: int = 853`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/dns/doq-transport.nra#L36)
   The DoQ port (RFC 9250 section 4.1.1, "Port Selection").
-- **DoqTransport** · [`export const Alpn = "doq"`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/dns/doq-transport.nra#L37)
+- **DoqTransport** · [`export const Alpn = "doq"`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/dns/doq-transport.nra#L38)
   The ALPN token (RFC 9250 section 4.1).
 - **DoqTransport** · [`export let DoqTransport = class implements transports.DnsTransport`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/dns/doq-transport.nra#L55)
   A DoQ transport. Tagged `#Final`, `#NotThreadSafe`.
@@ -36,7 +36,7 @@ The following public declarations are taken from the module source; each links t
   One exchange on a new QUIC connection and stream.
 - **DoqTransport.DoqTransport** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/dns/doq-transport.nra#L82)
   Text such as "DoqTransport(192.0.2.53:853)".
-- **DoqTransport** · [`export let stream_payload = func(query: messages.Message) -> Result<uint8[list]>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/dns/doq-transport.nra#L215)
+- **DoqTransport** · [`export let stream_payload = func(query: messages.Message) -> Result<uint8[list]>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/dns/doq-transport.nra#L214)
   What a DoQ client writes on its stream: the query with ID 0 (RFC 9250 section 4.2.1, "DNS Message IDs") behind its two-byte length (section 4.2). Tagged `#NoDiscard`.
 <!-- END SOURCE API -->
 

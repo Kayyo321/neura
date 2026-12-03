@@ -303,7 +303,6 @@ set(neura_nvm_sources
     src/nvm/providers.cpp
     src/nvm/scalar_text.cpp
     src/nvm/socket_provider.cpp
-    src/nvm/doq_provider.cpp
     src/nvm/quic_provider.cpp
     src/nvm/tls_provider.cpp
     src/nvm/client_socket.cpp
