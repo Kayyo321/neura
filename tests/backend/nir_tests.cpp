@@ -1477,6 +1477,48 @@ NEURA_TEST(nir, any_round_trips_as_version_1_12_and_its_unpack_needs_a_tag_test)
     found->type = IrType{TypeKind::Float, "float64", no_symbol, {}};
     expect_issue(wrong, "is not inside a region selected by a test of its tag 13");
 
+    // The tested local is a deferred `last` binding. It receives its value
+    // by stores, which the verifier does not count, so a store between the
+    // test and the unpack could replace the value the test saw (an object
+    // tested, then an integer stored, then unpacked as the object): a test
+    // of such a local selects nothing. Here the match's copy of its subject
+    // becomes one, declared and then stored once.
+    auto deferred = program;
+    auto& stored = body_of(deferred, "Values.describe");
+    const auto* tested_unpack = find_node(stored, IrOp::AnyUnpack);
+    check(tested_unpack != nullptr && !tested_unpack->operands.empty(), "describe unpacks a local");
+    const auto subject = tested_unpack->operands.front().symbol;
+    set_attribute(deferred.symbols[subject], AttributeId::BindingLast, attribute_bool(true));
+    std::function<bool(std::vector<IrNode>&)> defer = [&](std::vector<IrNode>& region) {
+        for (std::size_t i = 0; i < region.size(); ++i) {
+            auto& node = region[i];
+            if (node.op == IrOp::Initialize && node.symbol == subject && node.operands.size() == 1) {
+                IrNode place{};
+                place.op = IrOp::Load;
+                place.type = deferred.symbols[subject].type;
+                place.span = node.span;
+                place.symbol = subject;
+                IrNode store{};
+                store.op = IrOp::Store;
+                store.type = IrType{TypeKind::Void, "void", no_symbol, {}};
+                store.span = node.span;
+                store.symbol = no_symbol;
+                store.operands = {std::move(place), std::move(node.operands.front())};
+                node.operands.clear();
+                region.insert(region.begin() + static_cast<std::ptrdiff_t>(i) + 1, std::move(store));
+                return true;
+            }
+            for (auto* nested : {&node.operands, &node.body, &node.alternative})
+                if (defer(*nested)) return true;
+        }
+        return false;
+    };
+    check(defer(stored), "describe initializes the local it unpacks");
+    expect_issue(deferred, "is not inside a region selected by a test of its tag");
+    for (const auto& issue : verify_ir(deferred))
+        check(issue.message.find("is not inside a region selected by a test of its tag") != std::string::npos,
+              "the deferred subject is otherwise valid NeuraIR: " + issue.message);
+
     // A pack of a value an any cannot hold.
     auto packed = program;
     auto* pack = find_node(body_of(packed, "Values.main"), IrOp::AnyPack);
