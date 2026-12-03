@@ -5,7 +5,10 @@
 `generate-wiki.py`, `check-doc-examples.py`, `check-diagnostics.py`, and
 `build-site.py` gate pull
 requests, so each must accept valid input and reject each kind of problem it
-exists to find. This script runs them on small inputs built in a temporary
+exists to find. The migration scripts (`check-expectation-shift.py`, the image
+reading of `check-migration-images.py`, and the source finding and report
+reading of `migrate.py`) are tested here on their own
+inputs, which need no build. This script runs them on small inputs built in a temporary
 directory and compares the exit status and the reported problem.
 
 The exit status is 0 when every case behaves as expected and 1 otherwise.
@@ -18,6 +21,7 @@ import importlib.util
 import io
 import json
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -162,6 +166,8 @@ def load_script(name: str):
     """Import a script whose file name has a hyphen."""
     spec = importlib.util.spec_from_file_location(name.replace("-", "_"), SCRIPTS / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
+    # Data classes look their module up while it loads.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -655,6 +661,140 @@ def release_tag(label: str, tag: str, version: str, changelog: str, problem: str
                                          "--no-ancestry"], problem)
 
 
+SHIFT_OLD_SOURCE = "let f = func(x: bool) -> int {\n    if (not x) { return undefined_name + 1; }\n    return 0;\n};\n"
+SHIFT_NEW_SOURCE = SHIFT_OLD_SOURCE.replace("not x", "!x")
+SHIFT_OLD = """error[E0304]: unknown name 'undefined_name'
+ --> $DIR/t.nra:2:25
+  |
+2 |     if (not x) { return undefined_name + 1; }
+  |                         ^^^^^^^^^^^^^^ not found in this scope
+
+For more information about this error, try `neura explain E0304`.
+"""
+SHIFT_NEW = """error[E0304]: unknown name 'undefined_name'
+ --> $DIR/t.nra:2:22
+  |
+2 |     if (!x) { return undefined_name + 1; }
+  |                      ^^^^^^^^^^^^^^ not found in this scope
+
+For more information about this error, try `neura explain E0304`.
+"""
+
+
+def expectation_shift() -> None:
+    """A re-blessed `.stderr` may change only with the source it quotes."""
+    module = load_script("check-expectation-shift")
+    shifts = {"$DIR/t.nra": module.SourceShift(SHIFT_OLD_SOURCE, SHIFT_NEW_SOURCE)}
+
+    def case(label: str, new: str, problem: str | None) -> None:
+        problems = module.UiStderr().check("t.stderr", SHIFT_OLD, new, shifts)
+        got = "pass" if not problems else problems[0]
+        wanted = "pass" if problem is None else problem
+        same(f"expectation shift: {label}", got if problem is None or problem not in got else problem, wanted)
+
+    case("a location, a quoted line and markers that moved with the source", SHIFT_NEW, None)
+    case("an expectation left as it was after the source moved", SHIFT_OLD, "unchanged, but the source edits move it")
+    unmoved = {"$DIR/t.nra": module.SourceShift(SHIFT_OLD_SOURCE, SHIFT_OLD_SOURCE)}
+    same("expectation shift: an unchanged expectation of an unchanged source",
+         str(module.UiStderr().check("t.stderr", SHIFT_OLD, SHIFT_OLD, unmoved)), "[]")
+    case("a location moved by the wrong width", SHIFT_NEW.replace("t.nra:2:22", "t.nra:2:23"),
+         "not explained by the source edits")
+    case("markers that did not move", SHIFT_NEW.replace("  |                      ^", "  |                         ^"),
+         "unchanged, but the source edits move it")
+    case("a location that did not move", SHIFT_NEW.replace("t.nra:2:22", "t.nra:2:25"),
+         "unchanged, but the source edits move it")
+    case("a changed label", SHIFT_NEW.replace("not found in this scope", "not found here"),
+         "not explained by the source edits")
+    case("a changed message", SHIFT_NEW.replace("unknown name", "unknown identifier"),
+         "not explained by the source edits")
+    case("a quoted line that is not the new source", SHIFT_NEW.replace("if (!x)", "if (! x)"),
+         "not explained by the source edits")
+    case("a line added", SHIFT_NEW.replace("\nFor more", "\nnote: more\nFor more"), "lines added or removed")
+
+    # A line inserted before the error moves its line number and leaves its
+    # column; a position inside an edit cannot be moved.
+    moved = module.SourceShift("a;\nb;\n", "x;\na;\nb;\n")
+    same("expectation shift: a line inserted before", str(moved.position(2, 1)), "(3, 1)")
+    inside = module.SourceShift("if (not x) {}\n", "if (!x) {}\n")
+    same("expectation shift: a column inside an edit", str(inside.position(1, 7)), "None")
+    same("expectation shift: the start of an edit", str(inside.position(1, 5)), "(1, 5)")
+    same("expectation shift: a column after the edits", str(inside.position(1, 12)), "(1, 9)")
+    # Columns count bytes, as the lexer does.
+    wide = module.SourceShift("let é = not x;\n", "let é = !x;\n")
+    same("expectation shift: columns in bytes", str(wide.position(1, 14)), "(1, 11)")
+
+
+def migration_images() -> None:
+    """The image comparison reads the section directory and the source map."""
+    module = load_script("check-migration-images")
+    smap = struct.pack("<I", 2) + struct.pack("<III", 0, 0, 5) + b"a.nra" + struct.pack("<II", 3, 9) \
+        + struct.pack("<III", 1, 2, 5) + b"a.nra" + struct.pack("<II", 4, 1)
+    moved = struct.pack("<I", 2) + struct.pack("<III", 0, 0, 5) + b"a.nra" + struct.pack("<II", 3, 7) \
+        + struct.pack("<III", 1, 2, 5) + b"a.nra" + struct.pack("<II", 5, 1)
+
+    def image(sections: dict[bytes, bytes]) -> bytes:
+        header_size = 24 + 24 * len(sections)
+        body = b""
+        directory = b""
+        for tag, data in sorted(sections.items()):
+            directory += struct.pack("<4sIQQ", tag, 1, header_size + len(body), len(data))
+            body += data
+        return struct.pack("<4sHHIIQ", b"NEUR", 1, 7, 1, len(sections), header_size + len(body)) + directory + body
+
+    base = image({b"FUNC": b"\x01\x02", b"SMAP": smap})
+    tip = image({b"FUNC": b"\x01\x02", b"SMAP": moved})
+    changed = image({b"FUNC": b"\x01\x03", b"SMAP": smap})
+    other_path = image({b"FUNC": b"\x01\x02", b"SMAP": smap.replace(b"a.nra", b"b.nra")})
+    digests = lambda data, exact=False, ignored=frozenset(): module.image_digests(data, exact, set(ignored))
+    same("migration images: positions aside", str(module.compare_digests(digests(base), digests(tip))), "[]")
+    same("migration images: exact source map", str(module.compare_digests(digests(base, True), digests(tip, True))),
+         "['SMAP']")
+    same("migration images: a changed section", str(module.compare_digests(digests(base), digests(changed))),
+         "['FUNC']")
+    same("migration images: a changed source path", str(module.compare_digests(digests(base), digests(other_path))),
+         "['SMAP']")
+    same("migration images: an ignored section",
+         str(module.compare_digests(digests(base, True, {"SMAP"}), digests(tip, True, {"SMAP"}))), "[]")
+    try:
+        module.sections(base[:-1])
+        truncated = "read"
+    except module.ImageError as error:
+        truncated = str(error)
+    same("migration images: a truncated image", truncated, "not an NVR image")
+    problems, counts = module.compare({"a.nra": ("ok", "x", {}, ""), "b.nra": ("fail", None, None, "e"),
+                                       "c.nra": ("ok", "y", {}, "")},
+                                      {"a.nra": ("ok", "x", {}, ""), "b.nra": ("fail", None, None, "e"),
+                                       "c.nra": ("fail", None, None, "error: E0272")})
+    same("migration images: counts", str(counts), "{'both': 1, 'neither': 1, 'one': 1, 'plain': 0, 'mapped': 0}")
+    same("migration images: a program built at one revision only", problems[0],
+         "c.nra: builds only at BASE: error: E0272")
+
+
+def migrate_reading() -> None:
+    """migrate.py finds embedded Neura source and reads check --fix reports."""
+    module = load_script("migrate")
+    cmake = 'file(WRITE x.nra [=[\nlet a = 1;\n]=])\nset(X [[not neura]])\n'
+    blocks = list(module.embedded_blocks("tests/a.cmake", cmake))
+    same("migrate: a CMake bracket argument", str([(b[2], b[3]) for b in blocks]), "[('let a = 1;\\n', True)]")
+    python = 'A = """let a = 1;\n"""\nB = """let b = "\\\\n";\n"""\nC = r"""let c = 2;"""\nD = """plain text"""\n'
+    blocks = list(module.embedded_blocks("tests/a.py", python))
+    same("migrate: Python strings, with and without escapes",
+         str([b[3] for b in blocks]), "[True, False, True]")
+    cpp = 'auto s = R"neura(let a = 1;)neura"; auto t = R"(func)";\n'
+    blocks = list(module.embedded_blocks("tests/a.cpp", cpp))
+    same("migrate: C++ raw strings", str([b[2] for b in blocks]), "['let a = 1;', 'func']")
+    report = module.Report()
+    report.read("a.nra", "edit E0201 a.nra:1:10 9+0 \";\"\nedit E0201 a.nra:2:10 19+0 \";\" round=2\n"
+                "nofix E0204 a.nra:3:1 no machine-applicable fix: expected an expression\n"
+                "refused std/x.nra it is a standard library file\nsummary: ...\n")
+    same("migrate: a dry-run report", f"{report.edits} {report.hands} {sorted(report.refused)}",
+         "{'E0201': 2} ['a.nra: E0204 a.nra:3:1 no machine-applicable fix: expected an expression'] "
+         "['a.nra: std/x.nra it is a standard library file']")
+    same("migrate: skipped paths", str([module.skipped(module.CATEGORIES["missing-semicolon"], path)
+                                         for path in ("tests/ui/parser/a.nra", "tests/b.nra", "CHANGELOG.md")]),
+         "[True, False, True]")
+
+
 def main() -> int:
     released = "# Changelog\n\n## Unreleased\n\n## [1.2.3] - 2026-01-02\n\n### Added\n"
     release_tag("a release candidate", "v1.2.3-rc.2", "1.2.3", "# Changelog\n\n## Unreleased\n", None)
@@ -944,6 +1084,9 @@ def main() -> int:
     redirects()
     numeric_source_syntax()
     site_build()
+    expectation_shift()
+    migration_images()
+    migrate_reading()
 
     print(f"{failures} unexpected results.")
     return 1 if failures else 0
