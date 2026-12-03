@@ -2043,7 +2043,14 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
                honest.symbols[node.symbol].name == "mix";
     });
     check(mix.has_value(), "random.nra calls its mix");
-    if (mix) refused(fixture.with_statement(with_literals(*mix)), "private call", "Random.mix");
+    if (mix) {
+        // In main, the call names the Random module, as a call through the
+        // module from outside it is written; main's own receiver is Main.
+        auto call = with_literals(*mix);
+        for (auto& operand : call.operands)
+            if (operand.op == IrOp::Receiver) operand.op = IrOp::Reference;
+        refused(fixture.with_statement(std::move(call)), "private call", "Random.mix");
+    }
 
     // 3. A value of the seal made from nothing: an integer, a nil or a
     // conversion typed as the enum (the verifier refuses each shape), or a
@@ -2748,6 +2755,83 @@ IrProgram constructorless_timed(const VisibilityFixture& fixture) {
         literal(IrOp::Allocate, fixture.honest.symbols[timed].type, "", fixture.honest.symbols[fixture.main].span));
 }
 
+// Functions that reach a member of the program's own class Box through
+// `box`; a forge gives each of them the library object it takes first as the
+// receiver instead.
+constexpr const char* member_receiver_library = R"nra(let random = import:Std.Random.Random;
+let ui = import:Std.Ui;
+let secret = import:Std.Crypto.Core.SecretBytes;
+
+export let Lib = module (
+    export let Box = class (
+        export let text: string = "";
+        export let word: uint64 = 1;
+        export let bytes: uint8[list] = new;
+
+        export let peek = func -> string => "box " .. word.to_string();
+    );
+
+    export let write_url = func(url: ui.Url, box: Box) {
+        box.text = "javascript:alert(1)";
+    };
+
+    export let write_random = func(generator: random.Random, box: Box) {
+        box.word = 0;
+    };
+
+    export let read_secret = func(key: secret.SecretBytes, box: Box) -> int => box.bytes.length;
+
+    export let call_peek = func(generator: random.Random, box: Box) -> string => box.peek();
+);
+)nra";
+
+constexpr const char* member_receiver_main = R"nra(let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let random = import:Std.Random.Random;
+let ui = import:Std.Ui;
+let secret = import:Std.Crypto.Core.SecretBytes;
+let lib = import:LIB;
+
+export let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        last box = new lib.Box();
+        lib.write_url(ui.url("https://example.org/"), box);
+        lib.write_random(random.seeded(1), box);
+        console.print_line(lib.read_secret(new secret.SecretBytes(new([1 as uint8, 2, 3])), box).to_string());
+        console.print_line(lib.call_peek(random.seeded(1), box));
+        console.print_line(box.text .. " " .. box.word.to_string());
+        return program.ExitCode.Ok;
+    };
+);
+)nra";
+
+// In the body of `function`, the receiver `box` of each field access and
+// virtual call becomes the function's first parameter. Returns the number of
+// receivers replaced.
+std::size_t swap_member_receivers(IrProgram& program, std::string_view function) {
+    std::size_t replaced = 0;
+    for (auto& body : program.bodies) {
+        if (body.owner >= program.symbols.size() || program.symbols[body.owner].name != function ||
+            library_declaration(program, body.owner) || program.symbols[body.owner].parameters.empty())
+            continue;
+        const auto first = program.symbols[body.owner].parameters.front();
+        std::function<void(IrNode&)> walk = [&](IrNode& node) {
+            if ((node.op == IrOp::Field || node.op == IrOp::VirtualCall) && !node.operands.empty() &&
+                node.operands.front().op == IrOp::Load && in_range(program, node.operands.front().symbol) &&
+                program.symbols[node.operands.front().symbol].name == "box") {
+                auto& receiver = node.operands.front();
+                receiver.symbol = first;
+                receiver.type = program.symbols[first].type;
+                ++replaced;
+            }
+            for (auto* region : {&node.operands, &node.body, &node.alternative})
+                for (auto& child : *region) walk(child);
+        };
+        for (auto& node : body.instructions) walk(node);
+    }
+    return replaced;
+}
+
 void write_bytes(const fs::path& path, const std::vector<std::uint8_t>& bytes) {
     std::ofstream output(path, std::ios::binary);
     output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -2832,6 +2916,103 @@ NEURA_TEST(nir, an_allocation_without_a_constructor_needs_a_chain_without_argume
             if (body.owner == fixture.main) body.instructions.insert(body.instructions.begin(), std::move(discard));
         expect_refused(program, "a class under Timed without a constructor", "Timed");
     }
+}
+
+// A member is reached only through a receiver that has the member's owner
+// among its nominal views. The converter reads and writes a field, and
+// dispatches a method, by its index in the owner, so a program's own field
+// read through a library object reads that object's private or `last` field.
+// Each forge is refused in a .nir built directly and in an artifact a
+// program imports.
+NEURA_TEST(nir, a_member_is_reached_only_through_a_receiver_of_its_owner) {
+    const auto directory = fs::temp_directory_path() / "neura-nir-member-receiver";
+    fs::remove_all(directory);
+    fs::create_directories(directory);
+    const auto library = fs::canonical(environment.source_dir / "stdlib");
+    std::ofstream(directory / "lib.nra") << member_receiver_library;
+    const auto with_import = [](std::string_view path) {
+        std::string text = member_receiver_main;
+        for (auto at = text.find("LIB"); at != std::string::npos; at = text.find("LIB", at + path.size()))
+            text.replace(at, 3, path);
+        return text;
+    };
+    std::ofstream(directory / "main.nra") << with_import("Lib");
+    std::ofstream(directory / "imports.nra") << with_import("\"lib.nir\".Lib");
+    const auto main_source = fs::canonical(directory / "main.nra");
+    const auto honest = lower_sources({main_source}, {directory}, library);
+    check(verify_ir(honest).empty(), "the honest program is valid NeuraIR");
+    const auto honest_artifact = lower_sources({fs::canonical(directory / "lib.nra")}, {directory}, library);
+    check(verify_ir(honest_artifact).empty(), "the honest artifact is valid NeuraIR");
+
+    const std::vector<std::pair<std::string, std::string>> forges{
+        {"write_url", "field of %"}, {"write_random", "field of %"}, {"read_secret", "field of %"},
+        {"call_peek", "virtual call of %"}};
+    for (const auto& [function, what] : forges) {
+        const auto expect_issue = [&](const std::string& message, const std::string& label) {
+            check(message.find(what) != std::string::npos && message.find("has a receiver of type") != std::string::npos &&
+                      message.find("which is not a %") != std::string::npos && message.find("'Box'") != std::string::npos,
+                  label + ": " + message);
+        };
+        // A .nir given to the build.
+        {
+            auto program = honest;
+            check(swap_member_receivers(program, function) == 1, function + ": one receiver replaced in the program");
+            const auto issues = verify_ir(program);
+            check(!issues.empty(), function + ": the verifier accepts the program");
+            if (!issues.empty()) expect_issue(issues.front().message, function + " (program)");
+            try {
+                backend::build(read_nir(write_nir(program), "forged.nir"));
+                fail(function + ": the forged .nir was built");
+            } catch (const Diagnostic& error) {
+                check_equal(std::string(error.code()), std::string("E0899"), error.what());
+                expect_issue(error.what(), function + " (program build)");
+            }
+        }
+        // An artifact the program imports.
+        {
+            auto artifact = honest_artifact;
+            check(swap_member_receivers(artifact, function) == 1, function + ": one receiver replaced in the artifact");
+            write_bytes(directory / "lib.nir", write_nir(artifact));
+            try {
+                backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+                fail(function + ": a program importing the forged artifact was built");
+            } catch (const Diagnostic& error) {
+                expect_issue(error.what(), function + " (imported artifact, " + std::string(error.code()) + ")");
+            }
+        }
+    }
+    // The receiver of a body names the body's owner: in a function of Lib, a
+    // Receiver of Box, which the converter would take as Lib's own object.
+    {
+        auto program = honest;
+        std::size_t replaced = 0;
+        for (auto& body : program.bodies) {
+            if (body.owner >= program.symbols.size() || program.symbols[body.owner].name != "write_random") continue;
+            std::function<void(IrNode&)> walk = [&](IrNode& node) {
+                if (node.op == IrOp::Field && node.operands.size() == 1 && node.operands.front().op == IrOp::Load) {
+                    auto& receiver = node.operands.front();
+                    receiver.op = IrOp::Receiver;
+                    receiver.symbol = receiver.type.symbol;
+                    ++replaced;
+                }
+                for (auto* region : {&node.operands, &node.body, &node.alternative})
+                    for (auto& child : *region) walk(child);
+            };
+            for (auto& node : body.instructions) walk(node);
+        }
+        check(replaced == 1, "one receiver replaced by a Receiver of Box");
+        const auto issues = verify_ir(program);
+        check(!issues.empty() && issues.front().message.find("'s body names %") != std::string::npos,
+              issues.empty() ? std::string("a Receiver of Box in Lib's function is accepted") : issues.front().message);
+    }
+    // The honest artifact is accepted by the same route.
+    write_bytes(directory / "lib.nir", write_nir(honest_artifact));
+    try {
+        backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+    } catch (const Diagnostic& error) {
+        fail(std::string("the honest artifact was refused: ") + error.what());
+    }
+    fs::remove_all(directory);
 }
 
 // The forges the CLI route test (tests/tools/nir-visibility-routes.py) runs

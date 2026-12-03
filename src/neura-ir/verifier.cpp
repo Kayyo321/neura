@@ -1244,6 +1244,8 @@ private:
             if (node.operands.size() > 1) {
                 report(node.span, "field access has more than one receiver");
             }
+            if (node.operands.empty()) report(node.span, "field access has no receiver");
+            else if (node.operands.size() == 1) check_member_receiver(node, node.operands.front(), "field");
             break;
         case IrOp::Index:
             if (expect_operands(node, 2, "index")) {
@@ -1266,7 +1268,8 @@ private:
             break;
         case IrOp::Receiver:
             expect_operands(node, 0, "receiver");
-            check_symbol_kind(node, {SymbolKind::Class, SymbolKind::Interface, SymbolKind::Module}, "receiver");
+            if (check_symbol_kind(node, {SymbolKind::Class, SymbolKind::Interface, SymbolKind::Module}, "receiver"))
+                check_receiver(node, context);
             break;
         case IrOp::Collection:
             if (!is_collection(node.type)) {
@@ -1420,6 +1423,7 @@ private:
             }
             check_arity(node, 1);
             check_type_arguments(node);
+            if (!node.operands.empty()) check_member_receiver(node, node.operands.front(), "virtual call");
             break;
         case IrOp::ConformanceCall:
             check_conformance_call(node);
@@ -1545,6 +1549,40 @@ private:
     // The receiver of the base initialization being checked: it is typed as
     // the base it initializes and is not a value.
     const IrNode* base_receiver_ = nullptr;
+
+    // A member is reached through a receiver that has the member's owner
+    // among its nominal views: the converter reads and writes a field, and
+    // dispatches a method, by its index in the owner, whatever object the
+    // receiver holds.
+    void check_member_receiver(const IrNode& node, const IrNode& receiver, std::string_view what) {
+        if (!valid(node.symbol)) return;
+        const auto owner = symbol(node.symbol).owner;
+        if (!valid(owner)) return;
+        const auto kind = symbol(owner).kind;
+        if (kind != SymbolKind::Class && kind != SymbolKind::Interface) return;
+        if (!view_arguments(owner, receiver.type))
+            report(node.span, std::string(what) + " of " + name(node.symbol) + " has a receiver of type " +
+                                  describe(receiver.type) + ", which is not a " + name(owner));
+    }
+
+    // The receiver of a body is the object or module whose member the body
+    // is: it names the body's owner or one of the owner's views, and its type
+    // is one the owner is assignable to (a base, an interface, or the
+    // function type of a closure environment).
+    void check_receiver(const IrNode& node, const Context& context) {
+        auto self = valid(context.function) ? symbol(context.function).owner : context.owner;
+        while (valid(self) && is_static_scope(symbol(self))) self = symbol(self).owner;
+        if (!valid(self)) {
+            report(node.span, "a receiver appears outside a member body");
+            return;
+        }
+        const auto views = nominal_views(program_, symbol(self).type);
+        if (self != node.symbol && std::ranges::find(views, node.symbol, &IrType::symbol) == views.end())
+            report(node.span, "the receiver of " + name(self) + "'s body names " + name(node.symbol));
+        const bool closure_value = symbol(self).name.starts_with("$closure") && is_function_value(node.type);
+        if (!closure_value && !assignable(symbol(self).type, node.type))
+            report(node.span, "the receiver of " + name(self) + "'s body has type " + describe(node.type));
+    }
 
     // The type arguments of `owner`'s generics in a value of type `type`,
     // when one of its views is `owner`.
