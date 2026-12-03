@@ -43,25 +43,18 @@
 #include <sys/syscall.h>
 #endif
 #include <unistd.h>
+#else
+#include <process.h>
 #endif
 
 namespace neura::testing {
 namespace {
 
-#ifndef _WIN32
+// The helpers above the platform guard below are used by the tests at the end
+// of this file, which every platform compiles.
 
-namespace host_error = nvm::host_error;
 using nvm::HostCompletion;
 using nvm::HostValue;
-
-HostValue text(std::string value) { return HostValue{0, std::move(value), {}}; }
-HostValue bytes(std::string value) { return text(std::move(value)); }
-HostValue i32(std::int32_t value) { return HostValue{static_cast<std::uint32_t>(value), {}, {}}; }
-HostValue i64(std::int64_t value) { return HostValue{static_cast<std::uint64_t>(value), {}, {}}; }
-HostValue boolean(bool value) { return HostValue{value ? 1u : 0u, {}, {}}; }
-
-std::int32_t as_i32(const HostValue& value) { return static_cast<std::int32_t>(static_cast<std::uint32_t>(value.bits)); }
-std::int64_t as_i64(const HostValue& value) { return static_cast<std::int64_t>(value.bits); }
 
 // The standard services with in-memory console streams.
 struct Host {
@@ -87,6 +80,63 @@ struct Host {
     }
 };
 
+// This process's id, which keeps the directories of concurrent runs apart.
+auto process_id() {
+#ifdef _WIN32
+    return _getpid();
+#else
+    return ::getpid();
+#endif
+}
+
+// A fresh directory below the system temporary directory, removed with
+// everything in it when the test ends.
+class TemporaryDirectory {
+public:
+    explicit TemporaryDirectory(std::string_view name) {
+        path_ = fs::temp_directory_path() /
+                ("neura-host-" + std::string(name) + "-" + std::to_string(process_id()));
+        fs::remove_all(path_);
+        fs::create_directories(path_);
+        path_ = fs::canonical(path_);
+    }
+    ~TemporaryDirectory() {
+        std::error_code ignored;
+        fs::remove_all(path_, ignored);
+    }
+    const fs::path& path() const { return path_; }
+    std::string operator/(std::string_view child) const { return (path_ / child).string(); }
+
+private:
+    fs::path path_;
+};
+
+void write_text_file(const fs::path& path, std::string_view contents) {
+    std::ofstream out(path, std::ios::binary);
+    out << contents;
+}
+
+// Builds a program with the installed standard library from the source tree.
+nvr::Image build_with_library(const Environment& environment, const fs::path& file) {
+    const auto canonical = fs::canonical(file);
+    auto program = neura::lower(
+        neura::read_sources({canonical}, {canonical.parent_path()}, environment.source_dir / "stdlib"));
+    return nvr::load(nvr::encode(backend::build(std::move(program), {}).image));
+}
+
+#ifndef _WIN32
+
+namespace host_error = nvm::host_error;
+
+HostValue text(std::string value) { return HostValue{0, std::move(value), {}}; }
+HostValue bytes(std::string value) { return text(std::move(value)); }
+HostValue i32(std::int32_t value) { return HostValue{static_cast<std::uint32_t>(value), {}, {}}; }
+HostValue i64(std::int64_t value) { return HostValue{static_cast<std::uint64_t>(value), {}, {}}; }
+HostValue boolean(bool value) { return HostValue{value ? 1u : 0u, {}, {}}; }
+
+std::int32_t as_i32(const HostValue& value) { return static_cast<std::int32_t>(static_cast<std::uint32_t>(value.bits)); }
+std::int64_t as_i64(const HostValue& value) { return static_cast<std::int64_t>(value.bits); }
+
 nvm::Capabilities everything() {
     nvm::Capabilities capabilities;
     capabilities.fs = capabilities.net = capabilities.env = capabilities.clock = capabilities.entropy = true;
@@ -109,33 +159,6 @@ void expect_error(const HostCompletion& completion, std::uint32_t code, std::str
                  std::to_string(completion.value.bits),
              where);
     }
-}
-
-// A fresh directory below the system temporary directory, removed with
-// everything in it when the test ends.
-class TemporaryDirectory {
-public:
-    explicit TemporaryDirectory(std::string_view name) {
-        path_ = fs::temp_directory_path() /
-                ("neura-host-" + std::string(name) + "-" + std::to_string(::getpid()));
-        fs::remove_all(path_);
-        fs::create_directories(path_);
-        path_ = fs::canonical(path_);
-    }
-    ~TemporaryDirectory() {
-        std::error_code ignored;
-        fs::remove_all(path_, ignored);
-    }
-    const fs::path& path() const { return path_; }
-    std::string operator/(std::string_view child) const { return (path_ / child).string(); }
-
-private:
-    fs::path path_;
-};
-
-void write_text_file(const fs::path& path, std::string_view contents) {
-    std::ofstream out(path, std::ios::binary);
-    out << contents;
 }
 
 // The system libraries the native interop tests open by name. macOS has no
@@ -819,14 +842,6 @@ NEURA_TEST(host, trace_files_round_trip) {
     rejects("neura-trace 1\noutcome trap mystery 0 \"\"\n", 2, "unknown trap kind");
     rejects("neura-trace 1\noutcome completed 0\noutcome completed 0\n", 3, "after the outcome");
     rejects("neura-trace 1\nreply 1\n", 2, "expected 'request' or 'outcome'");
-}
-
-// Builds a program with the installed standard library from the source tree.
-nvr::Image build_with_library(const Environment& environment, const fs::path& file) {
-    const auto canonical = fs::canonical(file);
-    auto program = neura::lower(
-        neura::read_sources({canonical}, {canonical.parent_path()}, environment.source_dir / "stdlib"));
-    return nvr::load(nvr::encode(backend::build(std::move(program), {}).image));
 }
 
 NEURA_TEST(host, library_programs_record_and_replay) {
@@ -3241,7 +3256,6 @@ NEURA_TEST(host, tls_accept_default_bounds_a_stalled_handshake) {
 
 #endif
 
-} // namespace
 // Gap 34: the run that a clamped parallel item ends is recorded and replays.
 // A trace of such a run holds the trap as its outcome; a replay under the same
 // limit reproduces it. A trace recorded before the clamp of a run that did not
@@ -3338,4 +3352,5 @@ let Main = module : program.Entry (
     }
 }
 
+} // namespace
 } // namespace neura::testing
