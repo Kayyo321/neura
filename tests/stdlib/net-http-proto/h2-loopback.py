@@ -43,8 +43,18 @@ def serve(listener, context, case, release):
         if case in {"handshake-timeout", "cancel-connect"}:
             assert release.wait(10), "harness did not release silent peer"
             return
+        # In wrong-alpn the client finishes its handshake, sees that h2 was not selected, sends close_notify and
+        # closes without reading the rest (TLS 1.3 session tickets the server writes after the client's Finished).
+        # Closing a socket with unread data resets the connection, so the server's ticket write or its read can
+        # fail with a reset (Windows reports it as WinError 10053, ConnectionAbortedError): that only means the
+        # client left. The case's checks are the client's result (h2.alpn) and that no preface arrived; a clean
+        # end must be a close_notify (ragged EOFs are not suppressed for this case).
+        left = (ConnectionAbortedError, ConnectionResetError) if case == "wrong-alpn" else ()
         try:
-            connection = context.wrap_socket(accepted, server_side=True)
+            connection = context.wrap_socket(accepted, server_side=True,
+                                              suppress_ragged_eofs=case != "wrong-alpn")
+        except left:
+            return
         except ssl.SSLError:
             if case in {"wrong-hostname", "untrusted", "default-trust"}:
                 return
@@ -53,7 +63,10 @@ def serve(listener, context, case, release):
             if case in {"wrong-hostname", "untrusted", "default-trust"}:
                 raise AssertionError("unverified connection completed")
             if case == "wrong-alpn":
-                assert connection.recv(1) == b"", "preface sent without h2 ALPN"
+                try:
+                    assert connection.recv(1) == b"", "preface sent without h2 ALPN"
+                except left:
+                    pass
                 return
             assert connection.selected_alpn_protocol() == "h2"
             assert receive_exact(connection, 24) == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
