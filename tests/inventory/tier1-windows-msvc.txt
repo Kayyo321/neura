@@ -193,6 +193,7 @@ nil-conditions
 nir-link
 nir-library-identity
 nir-core-roundtrip
+nir-corpus-subset
 parallel-step-clamp
 parallel-heap-clamp
 nvm-wait-source
