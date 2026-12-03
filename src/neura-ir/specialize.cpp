@@ -23,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <functional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -1389,9 +1390,54 @@ private:
         return true;
     }
 
+    // A range literal is a scoped value that allocates its list, `$range_items`, fills it in a loop and ends with a load
+    // of it (lowering.cpp, `range`). It is fresh when nothing else can name the list: in the body the symbol is
+    // initialized once, at the top, from a RepeatCollection; it is used as the list of an element store, and as the
+    // final load; any other mention of it, such as a load mid-body, a store of it or a capture, makes it not fresh.
+    // The test is structural, since NeuraIR from a .nir file can carry any shape; every route to an image runs it,
+    // because the check is part of specialization.
+    bool private_range(const IrNode& value) const {
+        if (value.body.empty() || value.body.back().op != IrOp::Load) return false;
+        const auto items = value.body.back().symbol;
+        if (items >= program_.symbols.size() || program_.symbols[items].name != "$range_items") return false;
+        std::size_t allocations = 0;
+        for (const auto& statement : value.body) {
+            if (statement.op == IrOp::Initialize && statement.symbol == items && !statement.operands.empty() &&
+                statement.operands.back().op == IrOp::RepeatCollection) {
+                ++allocations;
+            }
+        }
+        if (allocations != 1) return false;
+        // The loads that are allowed: the last statement, and the list operand of the destination of a store.
+        std::set<const IrNode*> allowed{&value.body.back()};
+        const std::function<void(const IrNode&)> allow = [&](const IrNode& node) {
+            if (node.op == IrOp::Store && !node.operands.empty() && node.operands.front().op == IrOp::Index &&
+                !node.operands.front().operands.empty()) {
+                const auto& list = node.operands.front().operands.front();
+                if (list.op == IrOp::Load && list.symbol == items) allowed.insert(&list);
+            }
+            for (const auto* region : {&node.operands, &node.body, &node.alternative})
+                for (const auto& child : *region) allow(child);
+        };
+        for (const auto& statement : value.body) allow(statement);
+        bool private_list = true;
+        const std::function<void(const IrNode&, bool)> scan = [&](const IrNode& node, bool top) {
+            if (node.symbol == items && !allowed.contains(&node) &&
+                !(top && node.op == IrOp::Initialize && !node.operands.empty() &&
+                  node.operands.back().op == IrOp::RepeatCollection)) {
+                private_list = false;
+            }
+            for (const auto* region : {&node.operands, &node.body, &node.alternative})
+                for (const auto& child : *region) scan(child, false);
+        };
+        for (const auto& statement : value.body) scan(statement, true);
+        return private_list;
+    }
+
     bool fresh_value(const IrNode& value, std::string& why) {
         if (value.op == IrOp::Collection || value.op == IrOp::RepeatCollection) return true;
         if (value.op == IrOp::Allocate) return !keeps_receiver(value, why);
+        if (value.op == IrOp::ScopedValue) return private_range(value);
         return false;
     }
 

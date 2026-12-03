@@ -231,12 +231,9 @@ void Lowering::check_module_conformance(SymbolId id) {
     if (decl) {
         for (const auto& syntax : decl->interfaces) contracts.emplace_back(syntax, syntax.span);
     } else {
-        std::vector<std::string> names;
-        if (primitive->kind == TypeKind::Integer) names = {"Additive", "Multiplicative", "Ordered", "Parseable"};
-        else if (primitive->kind == TypeKind::Float) names = {"Additive", "Multiplicative", "Parseable"};
-        else if (primitive->kind == TypeKind::Bool) names = {"Ordered", "Parseable"};
-        for (const auto& name : names) {
-            TypeSyntax syntax{at, name, {}, {}};
+        // The list the linker shares (conformance.hpp, companion_contract_names).
+        for (const auto name : companion_contract_names(*primitive)) {
+            TypeSyntax syntax{at, std::string(name), {}, {}};
             syntax.arguments.push_back(TypeSyntax{at, primitive->name, {}, {}});
             contracts.emplace_back(std::move(syntax), at);
         }

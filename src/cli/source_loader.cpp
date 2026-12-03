@@ -709,13 +709,9 @@ struct ArtifactInput {
     std::map<std::string, Span> selectors{};
 };
 
-ArtifactInput read_artifact(const fs::path& path, const Span& span, std::size_t proof_fuel) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw Diagnostic(span, "cannot read NeuraIR artifact '" + path_name(path) + "'")
-        .with_code("E0706");
-    const std::vector<std::uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
-    if (input.bad()) throw Diagnostic(span, "error reading NeuraIR artifact '" + path_name(path) + "'")
-        .with_code("E0706");
+// Parses the bytes of a NeuraIR artifact. `path` names it in diagnostics.
+ArtifactInput parse_artifact(const fs::path& path, const Span& span, std::span<const std::uint8_t> bytes,
+                             std::size_t proof_fuel) {
     try {
         ArtifactInput artifact{path, span, {}};
         artifact.program = read_nir(bytes, path_name(path), &artifact.minor_version, proof_fuel);
@@ -723,6 +719,16 @@ ArtifactInput read_artifact(const fs::path& path, const Span& span, std::size_t 
     } catch (const NirError& error) {
         throw Diagnostic(span, error.what()).with_code("E0706");
     }
+}
+
+ArtifactInput read_artifact(const fs::path& path, const Span& span, std::size_t proof_fuel) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw Diagnostic(span, "cannot read NeuraIR artifact '" + path_name(path) + "'")
+        .with_code("E0706");
+    const std::vector<std::uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
+    if (input.bad()) throw Diagnostic(span, "error reading NeuraIR artifact '" + path_name(path) + "'")
+        .with_code("E0706");
+    return parse_artifact(path, span, bytes, proof_fuel);
 }
 
 std::vector<ParsedFile> read_sources_impl(const std::vector<fs::path>& files, const std::vector<fs::path>& roots,
@@ -938,8 +944,13 @@ SymbolId artifact_module(const ArtifactInput& artifact, std::string_view selecto
     throw Diagnostic(span, "ambiguous module in artifact '" + path + "'").with_code("E0703");
 }
 
-IrProgram lower_with_artifacts(std::vector<ParsedFile> parsed, std::vector<ArtifactInput> artifacts,
-                                const fs::path& library, std::size_t proof_fuel) {
+// Links the artifacts onto the installed standard library files they name.
+// The identity an artifact gives its library files is not trusted: each file is
+// rebuilt from `library`, and the linker rejects an artifact definition that
+// differs from it (E0706 for an identity that is not an installed file of the
+// library, E0707 for a definition that differs).
+LinkedImports link_artifacts(const std::vector<ParsedFile>& parsed, std::vector<ArtifactInput>& artifacts,
+                             const fs::path& library, std::size_t proof_fuel) {
     // Rebuild embedded standard library files from the trusted tree. Linker
     // comparisons make sure an artifact cannot replace the installed definitions.
     std::vector<fs::path> trusted_files;
@@ -1010,6 +1021,12 @@ IrProgram lower_with_artifacts(std::vector<ParsedFile> parsed, std::vector<Artif
         for (const auto& [selector, id] : selectors)
             linked.modules.emplace(std::pair{path, selector}, remap[id]);
     }
+    return linked;
+}
+
+IrProgram lower_with_artifacts(std::vector<ParsedFile> parsed, std::vector<ArtifactInput> artifacts,
+                                const fs::path& library, std::size_t proof_fuel) {
+    auto linked = link_artifacts(parsed, artifacts, library, proof_fuel);
     std::set<std::string_view> embedded;
     for (const auto& symbol : linked.program.symbols) {
         if (symbol.kind == SymbolKind::File && symbol.library_path.empty()) embedded.insert(symbol.name);
@@ -1024,6 +1041,20 @@ IrProgram lower_with_artifacts(std::vector<ParsedFile> parsed, std::vector<Artif
 }
 
 } // namespace
+
+void check_artifact_library(const fs::path& file, std::span<const std::uint8_t> bytes, const fs::path& library,
+                            std::size_t proof_fuel) {
+    const Span site{path_name(file)};
+    std::vector<ArtifactInput> artifacts;
+    artifacts.push_back(parse_artifact(file, site, bytes, proof_fuel));
+    const auto named = std::ranges::any_of(artifacts.front().program.symbols, [](const IrSymbol& symbol) {
+        return symbol.kind == SymbolKind::File && !symbol.library_path.empty();
+    });
+    // A file that names no library file has nothing to vouch for.
+    if (!named) return;
+    const auto trusted = library.empty() ? fs::path{} : fs::canonical(library);
+    link_artifacts({}, artifacts, trusted, proof_fuel);
+}
 
 SourceOverlayScope::SourceOverlayScope(const std::map<std::string, std::string, std::less<>>& sources,
                                        bool allow_c_imports, const std::set<std::string>* hidden_sources)

@@ -154,6 +154,12 @@ def main():
                              "a get (0) or a set (1)"),
             "a missing argument": (balanced.replace(f"arguments [ constant:{u32}:{policy} slot:{handle}:0 ]", f"arguments [ slot:{handle}:0 ]", 1),
                                    "argument"),
+            "a policy word that is not a uint32": (balanced.replace(f"constant:{u32}:{policy} slot:{handle}:0", f"slot:{handle}:0 slot:{handle}:0", 1),
+                                                    "argument 0 must be a uint32 policy word"),
+            "a receiver that is not a class": (balanced.replace(f"constant:{u32}:{policy} slot:{handle}:0", f"constant:{u32}:{policy} constant:{u32}:{policy}", 1),
+                                               "argument 1 must be a class reference"),
+            "a policy name that is not text": (balanced.replace(f"constant:{u32}:{policy} slot:{handle}:0", f"constant:{u32}:{policy} slot:{handle}:0 constant:{u32}:{policy}", 1),
+                                               "argument 2 has the wrong type"),
             "a result": (balanced.replace("hook-leave immediate 0 arguments [ ] result -", "hook-leave immediate 0 arguments [ ] result 1", 1),
                          "result"),
         }
