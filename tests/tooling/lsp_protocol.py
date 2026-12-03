@@ -258,6 +258,45 @@ class LanguageServerTests(unittest.TestCase):
         self.client.notify('textDocument/didClose', {'textDocument': {'uri': template.as_uri()}})
         self.assertEqual(self.template_diagnostics(template)[-1], [])
 
+    # Which documents are roots, analyzed as programs of their own: one the client opened as languageId "neura",
+    # and one the server learns of in another way whose path ends in .nra. Any other file is analyzed only through
+    # the programs that import it, whatever its extension.
+    def test_a_template_with_another_extension_opened_first_waits_for_its_importer(self):
+        template = self.root / 't.view'
+        template.write_text('<p>{missing}</p>\n')
+        self.client.notify('textDocument/didOpen', {'textDocument': {'uri': template.as_uri(), 'languageId': 'html',
+                           'version': 1, 'text': '<p>{missing}</p>\n'}})
+        self.assertFalse([d for d in self.template_diagnostics(template) if d])
+        path = self.root / 'app.nra'
+        source = 'let view = html() from "./t.view";\n'
+        path.write_text(source)
+        self.client.open(path, source)
+        [diagnostic] = self.template_diagnostics(template)[-1]
+        self.assertEqual(diagnostic['code'], 'E0304')
+
+    def test_a_nra_file_learned_of_without_didopen_is_a_root(self):
+        # Saved without being opened: its own errors are published. A file of another extension is not analyzed.
+        program = self.root / 'saved.nra'
+        program.write_text('let x: int32 = missing;\n')
+        other = self.root / 'saved.view'
+        other.write_text('let x: int32 = missing;\n')
+        for path in (program, other):
+            self.client.notify('textDocument/didSave', {'textDocument': {'uri': path.as_uri()}})
+        [diagnostic] = self.template_diagnostics(program)[-1]
+        self.assertEqual(diagnostic['code'], 'E0304')
+        self.assertFalse([d for d in self.template_diagnostics(other) if d])
+        # An open program stays a root when a watched file changes: it is analyzed again and its error goes.
+        opened = self.root / 'opened.nra'
+        opened.write_text('let lib = import:Lib;\nlet x = lib.value();\n')
+        module = self.root / 'lib.nra'
+        module.write_text(self.BROKEN_MODULE)
+        self.client.open(opened, opened.read_text())
+        self.assertTrue(self.template_diagnostics(module)[-1])
+        module.write_text(self.BROKEN_MODULE.replace('missing', '1'))
+        self.client.notify('workspace/didChangeWatchedFiles', {'changes': [{'uri': module.as_uri(), 'type': 2}]})
+        self.assertEqual(self.template_diagnostics(module)[-1], [])
+        self.assertEqual(self.template_diagnostics(opened)[-1], [])
+
     # An imported user .nra file the editor has not opened is published the same way.
     BROKEN_MODULE = 'let Lib = module (\n    export let value = func -> int32 => missing;\n);\n'
 

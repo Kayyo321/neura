@@ -234,6 +234,22 @@ class Server {
     // The imported files, not open in the editor, whose diagnostics were
     // last published non-empty: they are published again, empty, to clear.
     std::set<std::string> unopened_published_;
+    // The languageId each document was opened with, by path (by URI for a
+    // document without a file, such as `untitled:`). A document is a root,
+    // analyzed as a program of its own, when it was opened as "neura"; a
+    // document the server learns of in another way is a root when its path
+    // ends in `.nra`. Any other file reaches analysis through the programs
+    // that import it.
+    std::map<std::string, std::string> language_ids_;
+    static std::string document_key(const std::string &uri) {
+        auto path = uri_path(uri);
+        return path.empty() ? uri : path;
+    }
+    bool root(const std::string &uri) const {
+        if (const auto found = language_ids_.find(document_key(uri)); found != language_ids_.end())
+            return found->second == "neura";
+        return fs::path(uri_path(uri)).extension() == ".nra";
+    }
     // A user file a program depends on that the editor has not opened: an
     // imported `.nra` file, an external template (`html() from "./t.html"`)
     // or a stylesheet (`css from "./s.css"`), never a library file. Its
@@ -288,18 +304,12 @@ class Server {
     void publish(const std::string &uri) {
         const auto changed = uri_path(uri);
         std::set<std::string> roots;
-        bool imported = false;
         for (const auto &[root_uri, dependencies] : dependencies_)
-            if (dependencies.contains(changed)) {
+            if (dependencies.contains(changed))
                 roots.insert(root_uri);
-                imported = true;
-            }
         // A template or stylesheet open in the editor is analyzed through the
         // programs that import it, never as a program of its own.
-        const auto extension = fs::path(changed).extension();
-        const bool external = extension == ".html" || extension == ".htm" || extension == ".css" ||
-                              (imported && extension != ".nra");
-        if (!external)
+        if (root(uri))
             roots.insert(uri);
         for (const auto &root_uri : roots) {
             session_.analyze(root_uri);
@@ -912,6 +922,7 @@ class Server {
         }
         if (method == "textDocument/didOpen") {
             const auto &item = params["textDocument"];
+            language_ids_[document_key(item["uri"].string())] = item["languageId"].string();
             auto &doc = session_.open(item["uri"].string(), item["text"].string(), item["version"].integer());
             publish(doc.uri);
             return Json{};
@@ -930,6 +941,7 @@ class Server {
                 if (root_uri != uri && dependencies.contains(uri_path(uri)))
                     importers.push_back(root_uri);
             session_.close(uri);
+            language_ids_.erase(document_key(uri));
             dependencies_.erase(uri);
             diagnostic_reports_.erase(uri);
             Json clear{{"uri", uri}, {"diagnostics", Json::Array{}}};
