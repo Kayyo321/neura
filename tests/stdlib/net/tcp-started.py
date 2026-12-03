@@ -34,12 +34,15 @@ MODES = {
                  "peer holds a prefix of the data, then TAIL: true\n"),
 }
 
+# Windows has no JIT, and --jit=on is refused there: its two JIT legs run
+# tier 2 with the JIT left automatic, which takes the interpreter.
+JIT = [] if os.name == "nt" else ["--jit=on"]
 TIERS = (
     ("tier 0", ["--tier=0"], {}),
     ("tier 1", ["--tier=1"], {}),
     ("tier 2", ["--tier=2", "--jit=off"], {}),
-    ("tier 2 with the JIT", ["--tier=2", "--jit=on"], {}),
-    ("NEURA_TIER3=off, tier 2 with the JIT", ["--tier=2", "--jit=on"], {"NEURA_TIER3": "off"}),
+    ("tier 2 with the JIT", ["--tier=2", *JIT], {}),
+    ("NEURA_TIER3=off, tier 2 with the JIT", ["--tier=2", *JIT], {"NEURA_TIER3": "off"}),
 )
 
 
