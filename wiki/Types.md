@@ -797,6 +797,13 @@ adds frames for each level it visits, so a value deeper than the frame limit
 (`--max-frames`, 10,000 by default) ends in the frame-limit trap, the same one
 in every tier.
 
+Reflection sees a boxed payload as one reference word of the variant's layout,
+and the payload's descriptor names the enum itself. `Std.Reflect.Dynamic.Variant`
+reads, builds and encodes a recursive value through its boxes as a program
+does, but its walk recurses for every level, so encoding a value deeper than
+the frame limit with `Std.Reflect.Codec.JsonBridge` ends in the frame-limit
+trap.
+
 A box is heap storage, so a boxed payload cannot keep an array, a global one
 included: that is [E0451](https://github.com/Kayyo321/neura/blob/main/docs/diagnostics/E0451.md) at the construction, as for
 a class field. A list is the owned alternative. Nor can a boxed payload keep a
