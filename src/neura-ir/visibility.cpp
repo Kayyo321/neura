@@ -13,9 +13,14 @@
 
 // The rule's switches over IrOp and SymbolKind name every enumerator and
 // have no default: an enumerator added without a decision here is a compile
-// error with GCC and Clang (MSVC only warns).
+// error. GCC and Clang (clang-cl too) name it -Wswitch; MSVC names it C4062,
+// a level-4 warning that is off by default, so it is turned on at level 1
+// before it is made an error.
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic error "-Wswitch"
+#elif defined(_MSC_VER)
+#pragma warning(1 : 4062)
+#pragma warning(error : 4062)
 #endif
 
 namespace neura {
