@@ -378,6 +378,14 @@ struct IrNilResult {
     Span nil_return;
 };
 
+// A specialized instance of a generic declaration, or a function-value class
+// (generic no_symbol) with its signature's types (IrProgram::instances).
+struct IrInstance {
+    SymbolId instance = no_symbol;
+    SymbolId generic = no_symbol;
+    std::vector<IrType> arguments;
+};
+
 struct IrProgram {
     std::vector<IrSymbol> symbols;
     std::vector<IrBody> bodies;
@@ -417,6 +425,15 @@ struct IrProgram {
     // carries after specialization. Set by specialization; not part of a
     // .nir file, which holds IR as lowered.
     std::vector<std::pair<SymbolId, IrType>> pointer_pointees{};
+    // Each specialized instance of a generic class, interface or enum, with
+    // the generic declaration it copies and its type arguments, which the
+    // instance's own type no longer carries, and each class that holds a
+    // function value of one signature, with no generic declaration and the
+    // signature's parameter and result types. Set by specialization;
+    // reflection keeps an instance of a library-internal declaration or with
+    // a library-internal argument out of its universe. Not part of a .nir
+    // file.
+    std::vector<IrInstance> instances{};
 };
 
 // The source loader can supply this trusted library file and retry lowering.

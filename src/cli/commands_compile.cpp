@@ -248,7 +248,7 @@ int emit_ir(const Options& options) {
     auto program = load_program(options);
     if (options.output) {
         // .nir holds NeuraIR as lowered, before optimization.
-        neura::require_valid_ir(program, "before writing .nir");
+        neura::require_valid_lowered_ir(program, "before writing .nir");
         write_file(options.output.value(), neura::write_nir(program));
         return 0;
     }
@@ -256,7 +256,7 @@ int emit_ir(const Options& options) {
     // that IR produced by a faulty lowering can still be inspected. The
     // default listing is what conversion receives: specialized and optimized.
     if (options.optimize) {
-        neura::require_valid_ir(program, "before specialization");
+        neura::require_valid_lowered_ir(program, "before specialization");
         neura::specialize(program);
         neura::check_using_results(program);
         neura::check_storage(program, neura::StorageStage::Specialized);
@@ -471,7 +471,7 @@ namespace {
 // The analysis runs on the specialized program, so a generic function is
 // listed once for each specialization the program uses.
 int task_safety_report(neura::IrProgram program) {
-    neura::require_valid_ir(program, "before specialization");
+    neura::require_valid_lowered_ir(program, "before specialization");
     neura::specialize(program);
     neura::check_using_results(program);
     neura::check_storage(program, neura::StorageStage::Specialized);
@@ -540,7 +540,7 @@ int task_safety_report(neura::IrProgram program) {
 }
 
 int check_program(neura::IrProgram program) {
-    neura::require_valid_ir(program, "before specialization");
+    neura::require_valid_lowered_ir(program, "before specialization");
     neura::specialize(program);
     neura::check_using_results(program);
     neura::check_storage(program, neura::StorageStage::Specialized);
@@ -793,7 +793,7 @@ int prove(const Options& options) {
     const auto format = options.diagnostics.format;
     try {
         const auto program = load_program(options);
-        neura::require_valid_ir(program, "after proof checking");
+        neura::require_valid_lowered_ir(program, "after proof checking");
         Json::Array verdicts;
         std::int64_t proven = 0;
         std::int64_t abstract = 0;
