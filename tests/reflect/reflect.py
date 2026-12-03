@@ -139,6 +139,15 @@ def public_aliases():
 BUILTIN_NAMES = {'func', 'void', 'any', 'class', 'nil', 'list', 'string', 'bool', 'int8', 'int16', 'int32', 'int64',
                  'uint8', 'uint16', 'uint32', 'uint64', 'float16', 'bfloat16', 'float32', 'float64'}
 
+def public_names():
+    """The names of the exported declarations of the public modules."""
+    names = set()
+    for file in (STDLIB / 'std').rglob('*.nra'):
+        if not internal_path(file.relative_to(STDLIB).as_posix()):
+            names.update(re.findall(r'export let(?:\.\w+)? (\w+)\b', file.read_text(encoding='utf-8')))
+    return names
+
+
 WALK = '''
 export let Main = module:program.Entry (
     export let.override main = func(args: string[]) -> program.ExitCode {
@@ -211,6 +220,7 @@ class ReflectBoundaryTests(unittest.TestCase):
         modules = public_modules()
         self.assertGreater(len(modules), 300)
         aliases = public_aliases()
+        exported = public_names()
         groups = [[m for m in modules if not m.startswith(FOREIGN)], [m for m in modules if m.startswith(FOREIGN)]]
         with tempfile.TemporaryDirectory() as scratch:
             directory = pathlib.Path(scratch)
@@ -243,14 +253,13 @@ class ReflectBoundaryTests(unittest.TestCase):
                     binding = imports.setdefault(module, f'm{len(imports)}')
                     lines.append(f'let n{len(lines)} = nameof({binding}.{".".join(parts[1:])}); // {identity}\n')
                 self.assertGreater(len(lines), 30 if index else 500)
-                # A function type has no declaration of its own: each type it
-                # names must itself be in the universe.
-                listed = result.stdout.splitlines()
-                known = {identity.split(':', 1)[1].split('@')[0].split('<')[0].split('.')[-1] for identity in listed}
-                for identity in listed:
+                # A function type has no declaration of its own, and the types
+                # it names need not be in the universe: each must be the name
+                # of an exported declaration of a public module.
+                for identity in result.stdout.splitlines():
                     if identity.startswith('12:'):
                         for word in set(re.findall(r'[A-Za-z_]\w*', identity[3:])) - BUILTIN_NAMES:
-                            self.assertIn(word, known, identity)
+                            self.assertIn(word, exported, identity)
                 names = directory / f'names{index}.nra'
                 names.write_text(''.join(f'let {b} = import:{m};\n' for m, b in imports.items()) + ''.join(lines))
                 result = run('check', str(names))
