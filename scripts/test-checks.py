@@ -652,6 +652,10 @@ def emsdk() -> None:
         same("emcc: no version on stdout is refused", str(refused.startswith("refused: could not read the compiler")), "True")
         same("emcc: the refusal carries the standard error",
              str("shared:INFO: (Emscripten: Running sanity checks)" in refused), "True")
+        stand_in(f"echo '{version_line}'\necho 'shared:ERROR: broken' >&2\nexit 3\n")
+        failed = identity()
+        same("emcc: a version line from an emcc that exits nonzero is refused",
+             str(failed.startswith("refused:") and "exit 3" in failed and "shared:ERROR: broken" in failed), "True")
         stand_in("echo 'emcc something 7.0.0 (not-a-revision)'\n")
         same("emcc: a malformed revision is refused", str(identity().startswith("refused:")), "True")
         # The whole script: the stand-in's compiler passes, so the first mismatch is the SDK revision of the

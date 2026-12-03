@@ -14,13 +14,14 @@ def compiler_identity(emcc):
 
     A freshly activated SDK makes emcc write its first-run sanity-check line ("shared:INFO: (Emscripten:
     Running sanity checks)") to standard error, so the two streams are read apart and only standard output
-    is matched. Raises ValueError, with the standard error and the output in the message, when no line of
-    standard output names the compiler."""
+    is matched. Raises ValueError, with the exit status, the standard output and the standard error in the
+    message, when emcc exits nonzero or no line of standard output names the compiler."""
     result = subprocess.run([emcc, "--version"], capture_output=True, text=True, check=False)
-    for line in result.stdout.splitlines():
-        match = re.fullmatch(r"emcc .+ ([\d.]+) \(([0-9a-f]{40})\)", line)
-        if match:
-            return match.groups()
+    if result.returncode == 0:
+        for line in result.stdout.splitlines():
+            match = re.fullmatch(r"emcc .+ ([\d.]+) \(([0-9a-f]{40})\)", line)
+            if match:
+                return match.groups()
     raise ValueError(f"could not read the compiler version and revision from {emcc} (exit {result.returncode}): "
                      f"stdout {result.stdout.strip()!r}, stderr {result.stderr.strip()!r}")
 
