@@ -68,6 +68,16 @@ A tool started by a `neura` of another build refuses to run, so a directory of t
 
 The tools share their code through two libraries in `lib/neura`, named with the full version: `libneura-core-<version>` (the image format, the runner and every execution tier) and `libneura-sdk-<version>` (the compiler, the decompiler, and the editor tools), which needs the core library. Each tool finds them relative to its own executable, so an installation can be moved as a whole, and the build directory holds them in its own `lib/neura`. The tools form three install components. The **core** (`neura`, `neura-run`, `neura-inspect`, `neura-doctor`, `neura-update`, `neura-uninstall`, and `libneura-core`) runs images and loads no compiler code; on Linux and macOS it also holds `neura-server-host` ([Server host](../runtime/ServerHost.md)), the core tool that `neura serve` starts from beside `neura-run`; it serves no `neura` command of its own, and an installation links it like the other tools. The **SDK** adds the compiler and the other tools, `libneura-sdk`, the standard library, and the native launchers. The **service** is `neurad`, the resident runtime service, which a build has only when its target exists. `cmake --install build --component core --prefix <dir>` installs only the core; without `--component`, the core and the SDK are installed, and `--component service` adds `neurad`. Configuring with `-DNEURA_SDK=OFF` builds only the core, without the libclang submodule. A release installs the products Neura-sdk (`core` and `sdk`) and Neura-runtime (`core` and `service`), alone or together, and links every tool in one bin directory ([Install](../Install.md#layout)). Each tool of an installed generation holds a lease on it while it runs, so an update leaves a running tool's generation in place ([generations in use](../Install.md#generations-in-use)).
 
+### The compiler's thread
+
+The commands that parse or lower source, `check`, `build`, `emit-ir`, `prove`, `test`, `fmt`, `docs`, `lsp`, `rename` and `debug`, run their work on a thread whose stack is 2 GiB on every platform, so that a program's acceptance depends only on its text ([Limits](CoreLanguage.md#limits)). The thread belongs to the tool that runs the command (`neurac`, `neura-test`, `neura-fmt`, `neura-doc`, `neura-lsp` or `neura-debug`), whether `neura` starts it or it is run directly; `neura` itself does not start one. The other commands run on the tool's own thread: the runtime's tools such as `run` and `inspect-image`, and the SDK commands that never compile, `explain`, `tags`, `disassemble`, `decompile`, `assemble` and `c-bindings`. The stack is reserved, not committed; a program uses only the pages its nesting needs. When the system refuses to reserve it, a compiling command fails with status 1:
+
+```text
+neura: error: cannot start the compiler's thread with a stack of 2 GiB: Resource temporarily unavailable; the compiler reserves 2 GiB of address space for that stack, so raise the limit that refused it: the virtual memory limit (`ulimit -v`) or a strict overcommit policy
+```
+
+On Windows the message names a job object's memory limit instead. The commands that do not compile run as usual under such a limit.
+
 ## Build and run executables
 
 ```sh
