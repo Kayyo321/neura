@@ -1527,6 +1527,52 @@ NEURA_TEST(nir, any_round_trips_as_version_1_12_and_its_unpack_needs_a_tag_test)
     expect_issue(packed, "any pack requires a value that an any can hold");
 }
 
+// A node whose value comes from a declaration states the type that the
+// declaration gives (docs/NirFormat.md): each such node of the records
+// fixture and the library it uses, retyped alone.
+NEURA_TEST(nir, nodes_state_the_type_their_declaration_gives) {
+    const auto program = lower_files({backend_dir(environment) / "nir-versions" / "records.nra"});
+    check(verify_ir(program).empty(), "the records fixture verifies");
+    const IrType boolean{TypeKind::Bool, "bool", no_symbol, {}};
+    const IrType integer{TypeKind::Integer, "int64", no_symbol, {}};
+    const auto declared = [&](const IrNode& node, IrOp op) {
+        if (node.op != op) return false;
+        const auto kind = [&](SymbolKind expected) {
+            return node.symbol < program.symbols.size() && program.symbols[node.symbol].kind == expected;
+        };
+        switch (op) {
+        case IrOp::Field: return kind(SymbolKind::Field);
+        case IrOp::Call: case IrOp::VirtualCall: case IrOp::ExternalCall: return kind(SymbolKind::Function);
+        case IrOp::Load: return kind(SymbolKind::Global);
+        default: return true;
+        }
+    };
+    for (const auto op : {IrOp::Field, IrOp::Call, IrOp::VirtualCall, IrOp::ExternalCall, IrOp::ConformanceCall,
+                          IrOp::Load, IrOp::Receiver, IrOp::Append, IrOp::RemoveAt}) {
+        auto forged = program;
+        IrNode* found = nullptr;
+        // A base initialization's receiver is typed as the base, not a value.
+        std::function<void(std::vector<IrNode>&)> search = [&](std::vector<IrNode>& region) {
+            for (auto& node : region) {
+                if (found) return;
+                if (declared(node, op)) {
+                    found = &node;
+                    return;
+                }
+                if (node.op != IrOp::BaseInitialize) search(node.operands);
+                search(node.body);
+                search(node.alternative);
+            }
+        };
+        for (auto& body : forged.bodies) search(body.instructions);
+        const auto name = "operation " + std::to_string(static_cast<int>(op));
+        check(found != nullptr, "the fixture has a node of " + name);
+        if (!found) continue;
+        found->type = found->type == boolean ? integer : boolean;
+        expect_issue(forged, " gives ");
+    }
+}
+
 // ---- Class hooks (docs/design/Hooks030.md) --------------------------------
 //
 // A module that declares a class hook clause is written with the hooks minor

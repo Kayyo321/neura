@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstddef>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -1131,6 +1132,7 @@ private:
             report(node.span, "expression has a region it does not use");
         }
         for (const auto& operand : node.operands) {
+            if (node.op == IrOp::BaseInitialize && &operand == &node.operands.front()) base_receiver_ = &operand;
             check_value(operand, context);
         }
         switch (node.op) {
@@ -1518,6 +1520,87 @@ private:
         default:
             break;
         }
+        check_stated_type(node);
+    }
+
+    // The receiver of the base initialization being checked: it is typed as
+    // the base it initializes and is not a value.
+    const IrNode* base_receiver_ = nullptr;
+
+    // The type arguments of `owner`'s generics in a value of type `type`,
+    // when one of its views is `owner`.
+    std::optional<std::vector<IrType>> view_arguments(SymbolId owner, const IrType& type) const {
+        for (const auto& view : nominal_views(program_, type))
+            if (view.symbol == owner) return view.arguments;
+        return std::nullopt;
+    }
+
+    // A node whose value comes from a declaration states the type that
+    // declaration gives, through its receiver's view and its type arguments:
+    // a field, a call of each kind, a global, a receiver. Append and
+    // remove_at give nothing.
+    void check_stated_type(const IrNode& node) {
+        const IrType void_type{TypeKind::Void, "void", no_symbol, {}};
+        const auto through_owner = [&](IrType type, SymbolId owner, const IrNode* receiver) {
+            if (!valid(owner) || symbol(owner).generics.empty() || !receiver) return type;
+            if (const auto arguments = view_arguments(owner, receiver->type))
+                return substitute_type(std::move(type), symbol(owner).generics, *arguments);
+            return type;
+        };
+        const IrNode* receiver = node.operands.empty() ? nullptr : &node.operands.front();
+        std::optional<IrType> given;
+        std::string_view role;
+        std::string_view source = "its declaration";
+        switch (node.op) {
+        case IrOp::Field:
+            if (!valid(node.symbol) || symbol(node.symbol).kind != SymbolKind::Field) return;
+            given = through_owner(symbol(node.symbol).type, symbol(node.symbol).owner, receiver);
+            role = "field";
+            break;
+        case IrOp::Call:
+        case IrOp::VirtualCall:
+        case IrOp::ExternalCall: {
+            if (!valid(node.symbol) || symbol(node.symbol).kind != SymbolKind::Function) return;
+            const auto& function = symbol(node.symbol);
+            given = substitute_type(function.type, function.generics, node.type_arguments);
+            if (node.op == IrOp::VirtualCall) given = through_owner(std::move(*given), function.owner, receiver);
+            role = node.op == IrOp::Call ? "call" : node.op == IrOp::VirtualCall ? "virtual call" : "external call";
+            break;
+        }
+        case IrOp::ConformanceCall: {
+            if (!valid(node.symbol) || node.type_arguments.size() != 1 || !valid(symbol(node.symbol).owner)) return;
+            const auto interface = symbol(symbol(node.symbol).owner).owner;
+            if (!valid(interface)) return;
+            given = symbol(node.symbol).type;
+            if (const auto arguments = view_arguments(interface, node.type_arguments.front()))
+                given = substitute_type(std::move(*given), symbol(interface).generics, *arguments);
+            role = "conformance call";
+            break;
+        }
+        case IrOp::Load:
+            if (!valid(node.symbol) || symbol(node.symbol).kind != SymbolKind::Global) return;
+            given = through_owner(symbol(node.symbol).type,
+                                  valid(symbol(node.symbol).owner) ? symbol(symbol(node.symbol).owner).owner : no_symbol,
+                                  receiver);
+            role = "global";
+            break;
+        case IrOp::Receiver:
+            if (&node == base_receiver_ || !valid(node.symbol)) return;
+            given = symbol(node.symbol).type;
+            role = "receiver";
+            break;
+        case IrOp::Append:
+        case IrOp::RemoveAt:
+            given = void_type;
+            role = node.op == IrOp::Append ? "append" : "remove_at";
+            source = "the operation";
+            break;
+        default:
+            return;
+        }
+        if (node.type != *given)
+            report(node.span, std::string(role) + " has type " + describe(node.type) + ", but " + std::string(source) +
+                                  " gives " + describe(*given));
     }
 
     bool check_symbol_kind(const IrNode& node, std::initializer_list<SymbolKind> kinds,
