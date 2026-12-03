@@ -27,11 +27,12 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-// The order of src/platform/windows.hpp, which src/nvm/socket_provider.cpp includes before <mstcpip.h>.
+// The headers and order of src/platform/windows.hpp, through which src/nvm/socket_provider.cpp gets
+// SIO_UDP_CONNRESET: <mswsock.h> declares it, after the Winsock definitions and before <windows.h>.
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include <windows.h>
-#include <mstcpip.h>
 #else
 #include <arpa/inet.h>
 #include <sys/select.h>
