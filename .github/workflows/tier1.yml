@@ -227,6 +227,67 @@ jobs:
           fi
           grep -F "part of the Neura-sdk component" build/missing.txt
 
+  # The browser runtime (nvm.wasm and nvm.mjs) of the wasm-runtime preset,
+  # built with the Emscripten SDK that packaging/components.lock.toml pins
+  # (configure checks the SDK revision and compiler with scripts/check-emsdk.py).
+  # The Windows shards register the browser checks with it and run them in
+  # Edge and Chrome (docs/ContinuousIntegration.md, "Browsers on Windows").
+  browser-runtime:
+    name: Browser runtime (wasm32)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ninja-build
+      - name: Read the pinned Emscripten SDK
+        id: emsdk
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'EOF'
+          import tomllib
+          lock = tomllib.load(open("packaging/components.lock.toml", "rb"))["toolchains"]["emscripten"]
+          print(f"version={lock['version']}")
+          print(f"revision={lock['sdk_revision']}")
+          print(f"source={lock['source']}")
+          EOF
+      - name: Restore the Emscripten SDK
+        id: emsdk-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/emsdk
+          key: emsdk-${{ runner.os }}-${{ steps.emsdk.outputs.revision }}-${{ steps.emsdk.outputs.version }}
+      - name: Install the Emscripten SDK
+        if: ${{ steps.emsdk-cache.outputs.cache-hit != 'true' }}
+        env:
+          SOURCE: ${{ steps.emsdk.outputs.source }}
+          REVISION: ${{ steps.emsdk.outputs.revision }}
+          VERSION: ${{ steps.emsdk.outputs.version }}
+        run: |
+          git clone --no-checkout "$SOURCE" ~/emsdk
+          git -C ~/emsdk checkout --detach "$REVISION"
+          ~/emsdk/emsdk install "$VERSION"
+          ~/emsdk/emsdk activate "$VERSION"
+      - name: Build the browser runtime
+        run: |
+          NEURA_EMSDK="$HOME/emsdk" cmake --preset wasm-runtime -DNEURA_WASM_HOST=ON
+          cmake --build build/wasm-runtime --target neura_wasm --parallel "$(nproc)"
+          ls -l build/wasm-runtime/nvm.wasm build/wasm-runtime/nvm.mjs
+          sha256sum build/wasm-runtime/nvm.wasm build/wasm-runtime/nvm.mjs
+      - name: Upload the browser runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-runtime
+          path: |
+            build/wasm-runtime/nvm.wasm
+            build/wasm-runtime/nvm.mjs
+          if-no-files-found: error
+          retention-days: 14
+
   # Interpreter-only Windows uses the same scale as macOS/arm64. The suite
   # is split into four jobs of one build each (docs/ContinuousIntegration.md,
   # "Test inventories"): shards 1 and 2 share the entries by their measured
@@ -234,6 +295,7 @@ jobs:
   # on Windows before 0.3.1, whose times are still estimates.
   build-and-test-windows:
     name: Build and test (Windows x86-64, shard ${{ matrix.shard }} of 4)
+    needs: browser-runtime
     runs-on: windows-2022
     timeout-minutes: 360
     strategy:
@@ -329,11 +391,32 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { Stop-Unready 'the locked Electron archive could not be fetched, verified or unpacked.' }
           "ready=true" >> $env:GITHUB_OUTPUT
+      - name: Download the browser runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: browser-runtime
+          path: build/wasm-runtime
+      # The web checks run in the runner's Edge and Chrome; their versions go
+      # into the job's log and evidence.
+      - name: Find Edge and Chrome
+        shell: pwsh
+        run: |
+          $browsers = @(
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+            "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+          )
+          foreach ($browser in $browsers) {
+            if (-not (Test-Path -LiteralPath $browser)) { throw "Missing browser: $browser" }
+            $info = (Get-Item -LiteralPath $browser).VersionInfo
+            "$($info.ProductName) $($info.ProductVersion): $browser" | Tee-Object -Append build/browsers.txt
+          }
+          "NEURA_TEST_BROWSERS=$($browsers -join ';')" >> $env:GITHUB_ENV
       - name: Configure
         shell: pwsh
         run: >
           cmake --preset windows-msvc -DNEURA_TEST_TIMEOUT_SCALE=12 -DNEURA_TEST_FRAME_HOOKS=ON
           "-DNEURA_DESKTOP_ENGINE=$env:NEURA_DESKTOP_ENGINE"
+          "-DNEURA_TEST_BROWSERS=$env:NEURA_TEST_BROWSERS"
       # The configured CTest inventory, for the expected-inventory check
       # (docs/ContinuousIntegration.md, "Test inventories").
       - name: Save the test inventory
@@ -407,6 +490,7 @@ jobs:
         with:
           name: tier1-windows-shard-${{ matrix.shard }}
           path: |
+            build/browsers.txt
             build-windows-msvc/build.log
             build-windows-msvc/ctest-inventory.json
             build-windows-msvc/ctest-junit.xml
@@ -733,6 +817,7 @@ jobs:
       - repository
       - build-and-test
       - runtime-only
+      - browser-runtime
       - build-and-test-windows
       - runtime-only-windows
     runs-on: ubuntu-24.04

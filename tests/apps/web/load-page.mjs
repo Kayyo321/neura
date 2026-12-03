@@ -7,7 +7,7 @@
 //
 // The expression is evaluated in the page every 200 ms; the wait ends when it returns something other than null,
 // undefined or false, or at the deadline, which is not an error: the value is then the last one seen.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -114,7 +114,9 @@ async function attempt(budget) {
         return { value, html };
     } finally {
         try {
-            process.kill(-child.pid, 'SIGKILL');
+            // Windows has no process groups to signal; taskkill /T ends the browser's process tree.
+            if (process.platform === 'win32') spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)]);
+            else process.kill(-child.pid, 'SIGKILL');
         } catch {
             // Already gone.
         }

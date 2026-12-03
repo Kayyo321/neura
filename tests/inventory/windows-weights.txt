@@ -58,11 +58,13 @@ hook-references 316  # measured: Tier 1 Windows shards, run 46216583896 (a664b73
 doc-examples 315  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 ir-optimization-structure 310  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lifecycle-bootstrap 306  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
+project-web-browser 300  # estimated: unmeasured on Windows; neura new, build and dev in two browsers
 backend-conversion 260  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lifecycle-update 258  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 concurrency-tiers-parallel 256  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-console 248  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lift-floats 242  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
+app-web-browser 240  # estimated: unmeasured on Windows; five journeys and the bundle in two browsers
 decompiler-behavior-scalar-equivalence 239  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 tooling-formatter_tests 217  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lifecycle-install 209  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
@@ -86,6 +88,7 @@ lift-overflow 142  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-nil-warnings 129  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 parameters-equivalence 123  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 desktop-package 121  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
+app-web-backend 120  # estimated: unmeasured on Windows; one bundle and a server host in two browsers
 decompiler-lossless 120  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-regex 114  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 concurrency-tiers-monitors 110  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
