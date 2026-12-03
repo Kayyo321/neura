@@ -161,6 +161,40 @@ int sink_suite() {
     CHECK(std::string(tags.entries().at(mark + 1).what()) == "other");
     CHECK(std::string(tags.entries().at(1).what()) == "before");
 
+    // A retired form is a deferred error: reported without stopping, kept by
+    // take_errors (which the tag checks call before lowering ends), dropped
+    // with an abandoned speculative path, and taken only by take_deferred.
+    // Without a sink it is thrown at once.
+    bool thrown = false;
+    try {
+        report_retired_form(Diagnostic(at("b.nra", 1, 1, 0, 3), "retired").with_code("E0201"));
+    } catch (const Diagnostic& error) {
+        thrown = error.deferred() && error.severity() == Severity::Error;
+    }
+    CHECK(thrown);
+    DiagnosticSink retired;
+    {
+        const DiagnosticSinkScope scope(retired);
+        report_retired_form(Diagnostic(at("b.nra", 1, 1, 0, 3), "kept").with_code("E0201"));
+        {
+            SpeculativeDiagnostics speculative;
+            report_retired_form(Diagnostic(at("b.nra", 1, 5, 4, 1), "abandoned").with_code("E0201"));
+        }
+        report_retired_form(Diagnostic(at("b.nra", 1, 1, 0, 3), "kept").with_code("E0201"));
+        auto also_denied = Diagnostic::warning(at("b.nra", 1, 9, 8, 1), "experimental", "denied").with_code("W0002");
+        also_denied.edit().severity = Severity::Error;
+        report_warning(also_denied);
+    }
+    CHECK(retired.size() == 3);
+    retired.deduplicate(0);
+    CHECK(retired.size() == 2);
+    const auto denied_only = retired.take_errors(0);
+    CHECK(denied_only.size() == 1 && std::string(denied_only.front().what()) == "denied");
+    CHECK(retired.size() == 1 && retired.entries().front().deferred());
+    const auto deferred = retired.take_deferred(0);
+    CHECK(deferred.size() == 1 && std::string(deferred.front().what()) == "kept");
+    CHECK(retired.size() == 0);
+
     // Warning codes are registered with their names, and explain finds them.
     CHECK(find_warning("deprecated") && find_warning("deprecated")->code == "W0001");
     CHECK(find_warning("W0003") && find_warning("W0003")->name == "unused-result");

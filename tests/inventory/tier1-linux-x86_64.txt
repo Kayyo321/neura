@@ -81,6 +81,7 @@ decompiler-behavior-scalar-equivalence
 decompiler-behavior-trace-replay
 decompiler-lift
 decompiler-lossless
+diagnostics-fix-retired
 diagnostics-unit-edits
 diagnostics-unit-render
 diagnostics-unit-sink

@@ -71,6 +71,7 @@ desktop-app
 desktop-native-child
 desktop-package
 desktop-shell
+diagnostics-fix-retired
 diagnostics-unit-edits
 diagnostics-unit-render
 diagnostics-unit-sink

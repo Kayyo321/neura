@@ -55,6 +55,11 @@
 namespace neura {
 namespace {
 
+// Called with each expression that lowering lowers; set only by tests
+// (set_lowering_probe_for_testing), to report retired forms without a
+// language rule.
+void (*lowering_probe)(const Expr& expr) = nullptr;
+
 using Names = std::map<std::string, SymbolId, std::less<>>;
 using Substitution = std::map<SymbolId, IrType>;
 using ExprKind = Expr::Kind;
@@ -3939,6 +3944,7 @@ IrNode Lowering::concatenation_assignment(const Statement& stmt, Context& contex
 
 IrNode Lowering::expression(const Expr& expr, Context& context, const IrType* expected, bool call_argument,
                             ValueUse use) {
+    if (lowering_probe) lowering_probe(expr);
     if (expr.kind == ExprKind::Binary && expr.text == "!==") {
         // docs/design/Expressions030.md, Value inequality: `a !== b` is
         // `!(a === b)`, lowered as that form so it builds the same image.
@@ -6131,9 +6137,14 @@ IrProgram Lowering::run(const std::vector<ParsedFile>& files, LinkedImports link
         }
     }
     analyze_nil_references(program_, linked_bodies);
+    // Warnings that #Deny made errors, and the retired forms reported on the
+    // way (report_retired_form), end lowering here: a program with either is
+    // never returned.
     if (auto* sink = DiagnosticSink::current()) {
         sink->deduplicate(warning_mark);
         auto errors = sink->take_errors(warning_mark);
+        auto deferred = sink->take_deferred(warning_mark);
+        errors.insert(errors.end(), std::make_move_iterator(deferred.begin()), std::make_move_iterator(deferred.end()));
         if (!errors.empty()) {
             auto error = std::move(errors.front());
             for (std::size_t index = 1; index < errors.size(); ++index) error.also(std::move(errors[index]));
@@ -6607,9 +6618,30 @@ IrProgram lower(const std::vector<ParsedFile>& files) {
 }
 
 IrProgram lower(const std::vector<ParsedFile>& files, LinkedImports linked, std::size_t proof_fuel) {
-    auto program = Lowering{}.run(files, std::move(linked), proof_fuel);
-    insert_polls(program);
-    return program;
+    auto* sink = DiagnosticSink::current();
+    const auto mark = sink ? sink->size() : 0;
+    try {
+        auto program = Lowering{}.run(files, std::move(linked), proof_fuel);
+        insert_polls(program);
+        return program;
+    } catch (const MissingPrimitiveWrapper&) {
+        // The source loader adds the wrapper and lowers again, which reports
+        // the retired forms again.
+        throw;
+    } catch (Diagnostic& error) {
+        // An error that stops lowering carries the retired forms reported
+        // before it, each once, so that they are not lost and not printed
+        // again from the sink.
+        if (sink) {
+            sink->deduplicate(mark);
+            for (auto& deferred : sink->take_deferred(mark)) error.also(std::move(deferred));
+        }
+        throw;
+    }
+}
+
+void set_lowering_probe_for_testing(void (*probe)(const Expr& expr)) {
+    lowering_probe = probe;
 }
 
 IrProgram builtin_class_ir() {
