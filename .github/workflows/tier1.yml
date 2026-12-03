@@ -570,6 +570,24 @@ jobs:
           ctest --test-dir build-windows-msvc-tls --parallel 6 --no-tests=error
           --output-on-failure --output-junit ctest-junit.xml
           -R "^(tls-material|stdlib-net-tls|stdlib-net-tls-loopback|stdlib-net-dtls-loopback|server-http-tls|server-http-listeners|server-host|server-host-h2c|hpack-codec|stdlib-net-http-h2-loopback|stdlib-net-http-h2-interop|stdlib-net-http-native-fetch|stdlib-net-http-proto|stdlib-net-rpc|host-windows-secret-memory)$"
+      # stdlib-net-dtls-loopback skips its interactive OpenSSL-tool cases on
+      # Windows (OpenSSL's s_server and s_client read a piped standard input
+      # before they look at the socket) and prints the result of a reduced
+      # interop probe. This step shows both in the annotations and the summary;
+      # it never fails the job (docs/ContinuousIntegration.md).
+      - name: Report the DTLS interoperability exception
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $log = 'build-windows-msvc-tls/Testing/Temporary/LastTest.log'
+          $lines = if (Test-Path -LiteralPath $log) { @(Select-String -LiteralPath $log -Pattern '^(SKIP: public-|PROBE openssl-server-reduced)' | ForEach-Object { $_.Line }) } else { @() }
+          $skipped = @($lines | Where-Object { $_ -like 'SKIP:*' })
+          $probe = @($lines | Where-Object { $_ -like 'PROBE*' })
+          "::warning::DTLS interoperability with OpenSSL's command-line tool is not checked on Windows ($($skipped.Count) cases skipped: $(($skipped -replace '^SKIP: public-([^:]*):.*','$1') -join ', ')); the Neura-to-Neura DTLS cases run."
+          "DTLS interop with OpenSSL's tool skipped on Windows: $($skipped.Count) cases" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          foreach ($line in $probe) { $line; "Reduced interop probe: $line" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
+          if (-not $probe) { "No probe line in $log" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
       - name: Require every selected test to have run
         if: ${{ !cancelled() }}
         run: python scripts/check-test-report.py build-windows-msvc-tls/ctest-junit.xml --minimum 15
