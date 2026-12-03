@@ -14,6 +14,7 @@
 #include "neura-ir/verifier.hpp"
 #include "nvr/format.hpp"
 #include "nvr/names.hpp"
+#include "nvm/tier1.hpp"
 #include "parser/syntax.hpp"
 #include "platform/text.hpp"
 
@@ -2386,6 +2387,97 @@ NEURA_TEST(nir, nothing_is_declared_under_a_generated_dependency) {
     // The law check of the artifact refuses it before the pairing.
     check(law_message.starts_with("E1409") && law_message.find("invalid or repeated law record") != std::string::npos,
           "a law owned by a generated dependency: got '" + law_message + "'");
+}
+
+// The half of the generated-dependency rule that is open (Tooling.md): whether
+// the library file that holds a dependency reaches the module it names is not
+// checked, so a .nir can give a library file a dependency on a listed module
+// it never uses. That changes only the order in which the program's files
+// initialize, and with it the start function's startup sequence. Pinned here
+// so that closing the half is a visible change: such a forge is accepted, the
+// image differs only in its start function, and the run is the honest run.
+NEURA_TEST(nir, an_unused_generated_dependency_changes_only_the_startup_order) {
+    const auto canonical = fs::canonical(environment.source_dir / "examples/concurrency/ui-command.nra");
+    const auto library = environment.source_dir / "stdlib";
+    const auto honest = lower_sources({canonical}, {canonical.parent_path()}, library);
+    SymbolId model = no_symbol;
+    SymbolId error_file = no_symbol;
+    SymbolId console = no_symbol;
+    for (SymbolId id = 0; id < honest.symbols.size(); ++id) {
+        const auto& symbol = honest.symbols[id];
+        if (model == no_symbol && symbol.kind == SymbolKind::Import && symbol.name == "$concurrent") model = id;
+        if (symbol.kind == SymbolKind::File && symbol.library_path == "std/core/error.nra") error_file = id;
+        if (symbol.kind == SymbolKind::Module && symbol.name == "Console" &&
+            library_file_of(honest, id) == "std/io/console.nra")
+            console = id;
+    }
+    check(model != no_symbol && error_file != no_symbol && console != no_symbol,
+          "the program has a generated dependency, std/core/error.nra and Console");
+    if (model == no_symbol || error_file == no_symbol || console == no_symbol) return;
+    for (SymbolId id = 0; id < honest.symbols.size(); ++id)
+        check(!(honest.symbols[id].kind == SymbolKind::Import && honest.symbols[id].type.symbol == console &&
+                source_file(honest, id) == error_file),
+              "std/core/error.nra does not depend on Console");
+    auto forged = honest;
+    auto dependency = honest.symbols[model];
+    dependency.owner = error_file;
+    dependency.span = honest.symbols[error_file].span;
+    dependency.type = honest.symbols[console].type;
+    forged.symbols.push_back(std::move(dependency));
+    check_equal(identity_verdict(canonical, forged, library), std::string(), "the forged dependency is accepted");
+
+    std::vector<std::uint8_t> honest_bytes;
+    std::vector<std::uint8_t> forged_bytes;
+    check_equal(built_image(honest, honest_bytes), std::string(), "the honest artifact builds");
+    check_equal(built_image(forged, forged_bytes), std::string(), "the forged artifact builds");
+    if (honest_bytes.empty() || forged_bytes.empty()) return;
+    const auto honest_image = nvr::load(honest_bytes);
+    const auto forged_image = nvr::load(forged_bytes);
+    check(honest_bytes != forged_bytes, "the image differs");
+    // What differs: the start function runs the startup items in the new
+    // order, and the converter numbers types, constants, layouts, globals and
+    // functions as it first meets them, starting with that function. So the
+    // tables hold the same entries in another numbering: the same counts, the
+    // same type shapes and constant payloads, and the same graphs, imports
+    // and callbacks.
+    check_equal(forged_image.graphs == honest_image.graphs, true, "the same graphs");
+    check_equal(forged_image.imports == honest_image.imports, true, "the same imports");
+    check_equal(forged_image.callbacks == honest_image.callbacks, true, "the same callbacks");
+    check_equal(forged_image.types.size(), honest_image.types.size(), "as many types");
+    check_equal(forged_image.constants.size(), honest_image.constants.size(), "as many constants");
+    check_equal(forged_image.layouts.size(), honest_image.layouts.size(), "as many layouts");
+    check_equal(forged_image.globals.size(), honest_image.globals.size(), "as many globals");
+    check_equal(forged_image.functions.size(), honest_image.functions.size(), "as many functions");
+    const auto shapes = [](const nvr::Image& image) {
+        std::multiset<std::pair<int, int>> result;
+        for (const auto& type : image.types) result.emplace(static_cast<int>(type.kind), type.width);
+        return result;
+    };
+    const auto payloads = [](const nvr::Image& image) {
+        std::vector<std::string> result;
+        for (const auto& constant : image.constants) result.emplace_back(constant.payload.begin(), constant.payload.end());
+        std::ranges::sort(result);
+        return result;
+    };
+    check(shapes(forged_image) == shapes(honest_image), "the same type shapes");
+    check(payloads(forged_image) == payloads(honest_image), "the same constant payloads");
+
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}}) {
+        const auto run_at = [&](const nvr::Image& image) {
+            nvm::TierCache cache(image, {});
+            nvm::RunLimits limits;
+            limits.tier = tier;
+            limits.tier_cache = tier == 0 ? nullptr : &cache;
+            return run_captured(image, limits);
+        };
+        const auto expected = run_at(honest_image);
+        const auto actual = run_at(forged_image);
+        const auto label = "tier " + std::to_string(tier);
+        check(expected.result.completed && expected.result.status == 0, label + ": the honest run completes");
+        check_equal(describe_trap(actual.result, forged_image), describe_trap(expected.result, honest_image),
+                    label + ": the same outcome");
+        check_equal(actual.output, expected.output, label + ": the same output");
+    }
 }
 
 namespace {
