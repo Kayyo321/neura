@@ -2643,9 +2643,16 @@ if(BUILD_TESTING AND NEURA_SDK)
         add_test(NAME stdlib-net-tls-loopback COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-tls/loopback.py"
             --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}")
+        # The DTLS 1.3 client that requests a key update in the key-update cases, over the pinned OpenSSL
+        # library (OpenSSL's s_client takes the update as a typed command, which a pipe cannot give it on
+        # Windows).
+        add_executable(neura_dtls_key_update_peer tests/host-standalone/dtls-key-update-peer.cpp)
+        target_link_libraries(neura_dtls_key_update_peer PRIVATE neura_openssl)
+        neura_target_defaults(neura_dtls_key_update_peer)
         add_test(NAME stdlib-net-dtls-loopback COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-tls/dtls-loopback.py"
-            --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}")
+            --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}"
+            --key-update-peer "$<TARGET_FILE:neura_dtls_key_update_peer>")
         set_tests_properties(stdlib-net-dtls-loopback PROPERTIES TIMEOUT 180)
         # Whole-call gRPC deadlines against raw HTTP/2 peers that stop granting window, stall, trickle, or stop
         # reading the socket, over h2c and TLS, at tier 0 and tier 2, live and replayed. Not on Windows: how its
