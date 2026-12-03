@@ -63,6 +63,8 @@ def dump(browser, root, path, wasm_type, until=COUNTER_UP, seconds=60, page='ind
                                     capture_output=True, text=True, timeout=seconds * 4 + 120)
             if result.returncode != 0:
                 raise RuntimeError(f'{browser} did not load the page: {result.stderr.strip()[-500:]}')
+            if result.stderr.strip():
+                print(result.stderr.strip()[-6000:], file=sys.stderr, flush=True)
             return json.loads(result.stdout)['html']
         finally:
             server.shutdown()
