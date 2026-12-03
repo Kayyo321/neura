@@ -1,0 +1,8 @@
+// image: old-client.nvr
+// run-options: --deny-all --replay @AREA_DIR@/images/old-valid.trace
+// args: 48779 localhost
+// doq/client.nra built before DoqTransport moved onto the general QUIC
+// provider, so its exchange is one request of the service
+// neura.net.quic.dns_exchange version 2, which stays registered for such
+// images. Recorded against doq/responder.nra in mode "valid" with
+// `neura run --allow-net --record`, and replayed with every capability denied.

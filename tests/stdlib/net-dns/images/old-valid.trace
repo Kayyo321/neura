@@ -1,0 +1,6 @@
+neura-trace 1
+request neura.net.quic.dns_exchange 2 ["127.0.0.1", 48779, "localhost", "\x00!\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x07example\x03com\x00\x00\x01\x00\x01", 0]
+ok "\x00\x00\x81\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x07example\x03com\x00\x00\x01\x00\x01"
+request neura.console.write_line 1 ["reply id 4660, response true, questions 1, answers 0, rcode 0"]
+ok 0
+outcome completed 0
