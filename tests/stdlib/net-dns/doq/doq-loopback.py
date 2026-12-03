@@ -15,8 +15,13 @@ calls the service neura.net.quic.dns_exchange.
 3. The old image's exchange is one dns_exchange request; the new client's is
    QUIC requests (connect, open_stream, stream_write with FIN, stream_read
    version 2, close) and no dns_exchange.
-4. A query in a task lets the main task run while it waits, and cancelling the
-   scope ends it with Cancelled (doq/tasks.nra); both recorded and replayed.
+4. A query in a task lets the main task run while it waits: the main task's
+   console line is requested before the query's open_stream, that is while
+   its connect is pending (doq/tasks.nra). Cancelling the scope ends the
+   query with Cancelled: at once, which reaches the connect, and half a
+   second later, which reaches the reply's read, answered with error 15 by a
+   silent server and with the bytes it read, ending 5 and code 15, by one
+   that sent its reply without the FIN. All recorded and replayed.
 5. The valid and truncated exchanges and both task programs in tiers 0, 1, 2,
    2 with the JIT and NEURA_TIER3=off with the JIT, each recorded and replayed
    with every capability denied in the same setting, and the valid exchange
@@ -191,22 +196,38 @@ def main():
                 replayed = run([str(args.neura), "run", "--deny-all", *options, "--replay", str(trace), str(new),
                                 "--", responder_process.port, "localhost"], environment)
                 assert replayed.stdout == live.stdout, (label, mode, live.stdout, replayed.stdout)
-            for variant, last in (("plain", "asker: " + REPLY.split(", questions")[0]),
-                                  ("cancel", "asker: error Cancelled: ")):
-                trace = root / f"tier-tasks-{variant}.trace"
-                responder_process = Responder(args.neura, responder, cert, key, "silent" if variant == "cancel"
-                                              else "valid")
+            for variant, mode in (("plain", "valid"), ("cancel", "silent"), ("late", "silent"), ("late", "nofin")):
+                trace = root / f"tier-tasks-{variant}-{mode}.trace"
+                responder_process = Responder(args.neura, responder, cert, key, mode)
                 live = run([str(args.neura), "run", "--allow-net", *options, "--record", str(trace), str(tasks),
                             "--", responder_process.port, "localhost", variant],
                            {**environment, "SSL_CERT_FILE": str(cert)})
                 responder_process.finish()
                 lines = live.stdout.splitlines()
                 assert lines[0] == "main runs while the asker is asking", (label, variant, lines)
-                assert lines[-1].startswith(last), (label, variant, lines)
+                recorded = trace.read_text().splitlines()
+                if variant == "plain":
+                    assert lines[-1] == "asker: reply id 4660, response true", (label, variant, lines)
+                    main_line = next(i for i, line in enumerate(recorded) if "main runs while" in line)
+                    opened = next(i for i, line in enumerate(recorded)
+                                  if line.startswith("request neura.net.quic.open_stream "))
+                    assert main_line < opened, (label, "the main task ran only after the connect")
+                else:
+                    assert lines[-1].startswith("asker: error Cancelled: "), (label, variant, lines)
+                    assert any(line.endswith(" cancelled") for line in recorded if line.startswith("deliver ")), label
+                if variant == "late":
+                    read = next(i for i, line in enumerate(recorded)
+                                if line.startswith("request neura.net.quic.stream_read 2 "))
+                    answer = recorded[read + 1]
+                    if mode == "silent":
+                        assert answer == "error 15", (label, mode, answer)
+                    else:
+                        assert answer.startswith("ok [") and answer.endswith(", 5, 15]"), (label, mode, answer)
                 replayed = run([str(args.neura), "run", "--deny-all", *options, "--replay", str(trace), str(tasks),
                                 "--", responder_process.port, "localhost", variant], environment)
                 assert replayed.stdout == live.stdout, (label, variant, live.stdout, replayed.stdout)
-            print(f"  {label}: valid, truncated, a query in a task and a cancelled one, each replayed", flush=True)
+            print(f"  {label}: valid, truncated, a query in a task, and cancels at the connect and at the reply, "
+                  f"each replayed", flush=True)
         responder_process = Responder(args.neura, responder, cert, key, "valid")
         shadow = run([str(args.neura), "run", "--allow-net", str(new), "--", responder_process.port, "localhost"],
                      {"NEURA_TIER_CHECK": "2", "SSL_CERT_FILE": str(cert)})

@@ -2,10 +2,13 @@
 // main task it is about to query, then calls DoqTransport.exchange against
 // 127.0.0.1 at the port of the first argument, verifying the name of the
 // second. The main task runs while the query waits; with the third argument
-// "cancel" it then cancels the scope, which ends the query with Cancelled.
+// "cancel" it then cancels the scope, which ends the query with Cancelled,
+// and with "late" it first sleeps half a second, so the cancel reaches the
+// query while it waits for the reply.
 let channels = import:Std.Concurrent.Channel;
 let console = import:Std.Io.Console;
 let doq = import:Std.Net.Dns.DoqTransport;
+let durations = import:Std.Time.Duration;
 let errors = import:Std.Core.Error;
 let ipv4 = import:Std.Net.Core.Ipv4Addr;
 let messages = import:Std.Net.Dns.Message;
@@ -13,6 +16,7 @@ let names = import:Std.Net.Dns.Name;
 let program = import:Std.Program;
 let result = import:Std.Core.Result;
 let socket_addr = import:Std.Net.Core.SocketAddr;
+let system_clock = import:Std.Time.SystemClock;
 
 let ask = func(port: int, server_name: string, ready: channels.Sender<string>) -> string {
     let transport = new doq.DoqTransport(socket_addr.of_v4(ipv4.localhost(), port), server_name);
@@ -37,7 +41,10 @@ export let Main = module:program.Entry (
                 },
                 _ => {},
             }
-            if (args.length > 2 && args[2] == "cancel") {
+            if (args.length > 2 && (args[2] == "cancel" || args[2] == "late")) {
+                if (args[2] == "late") {
+                    let _ = system_clock.create().sleep(durations.of_millis(500));
+                }
                 group.cancel();
                 console.print_line("main cancelled the scope");
             }
