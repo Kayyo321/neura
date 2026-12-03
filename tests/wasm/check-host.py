@@ -77,6 +77,22 @@ def make_fixtures(neura, wasm, work):
     (work / 'oracles.json').write_text(json.dumps(oracles))
 
 
+# The media types of the files a page and its modules are made of, fixed here: a test's file host must not take
+# them from the machine's tables (on Windows `mimetypes` reads the registry, where an entry can serve a module
+# script as text/plain, which a browser refuses without any error in the page). The real hosts set these types
+# themselves: the bundle's media table (src/app/project.cpp, `media_types`, recorded in bundle.json) is what
+# `neura dev` sends (src/app/dev.cpp, the Content-Type header of its responses).
+MEDIA_TYPES = {'.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
+               '.wasm': 'application/wasm', '.css': 'text/css', '.json': 'application/json'}
+
+
+class FixedMediaTypes:
+    """Mixin for a SimpleHTTPRequestHandler: the types of MEDIA_TYPES, whatever the machine's tables say."""
+
+    def guess_type(self, path):
+        return MEDIA_TYPES.get(os.path.splitext(str(path))[1].lower()) or super().guess_type(path)
+
+
 class Recording:
     """Mixin for a file host that remembers each response (method, path, status, media type) in
     `server.served`, so a page that never reports can be told from one whose files were not served as
@@ -106,7 +122,7 @@ def served_text(server):
     return 'the host served:\n  ' + ('\n  '.join(lines[-60:]) if lines else '(nothing: the page never asked)')
 
 
-class Handler(Recording, SimpleHTTPRequestHandler):
+class Handler(FixedMediaTypes, Recording, SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
 

@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / 'tests/wasm'))
 host_check = import_module('check-host')
 
 
-class Handler(host_check.Recording, SimpleHTTPRequestHandler):
+class Handler(host_check.FixedMediaTypes, host_check.Recording, SimpleHTTPRequestHandler):
     def __init__(self, *args, wasm_type, fallback=None, **kwargs):
         self.wasm_type = wasm_type
         self.fallback = fallback
