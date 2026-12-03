@@ -221,4 +221,34 @@ let f = func(h: Holder) -> Box { h.all.append(h.item); return h.all[0]; };
     error = run("check", "--nil-table", path, expect=1).stderr
     assert "--nil-table applies only to emit-ir" in error, error
 
+# The report script adds the tables of several programs, counting a
+# declaration once and keeping only the files asked for.
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "nil-inference.py"
+with tempfile.TemporaryDirectory(prefix="neura-nil-table-") as temporary:
+    directory = Path(temporary)
+    (directory / "a.nra").write_text(PRELUDE + """
+let Holder = class (
+    export let item: Box = nil;
+    export let count: int;
+    export let init = func() { };
+);
+let read = func(h: Holder) -> int => h.item.v;
+""", encoding="utf-8")
+    (directory / "b.nra").write_text(PRELUDE + """
+let make = func() -> Box => nil;
+let keep = func() { let b = make(); let c: Box = new Box(); };
+""", encoding="utf-8")
+    (directory / "broken.nra").write_text("let = ;\n", encoding="utf-8")
+    result = subprocess.run([sys.executable, SCRIPT, "--neura", NEURA, "--only", directory, "--list",
+                             directory / "a.nra", directory / "b.nra", directory / "broken.nra"],
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result
+    report = result.stdout
+    assert "programs analyzed: 2\n" in report and "programs that did not compile: 1\n" in report, report
+    # Box.v is not a reference; a.nra: Holder.item (seed). b.nra: make's result (seed), b (flow).
+    assert "marked (would become optional): 3\n" in report, report
+    assert "  seeds: 2; through a flow: 1\n" in report, report
+    assert "need a narrowing, ?. or as C: 1\n" in report, report
+    assert "fields a constructor path leaves unassigned (R1): reference 0, value 1\n" in report, report
+
 print("nil-table: ok")
