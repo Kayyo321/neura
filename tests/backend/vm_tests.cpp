@@ -1130,6 +1130,10 @@ NEURA_TEST(vm, sizes_refused_before_allocation_end_as_internal_errors) {
     for (const std::uint32_t workers : {1U, 2U}) {
         nvm::RunLimits limits;
         limits.parallel_workers = workers;
+        // An item's heap budget is the fewer of its declared cells (2^62 here) and the cells the run
+        // has left (gap 35), so the run's limit must admit the size for the refusal to be the
+        // heap's arithmetic and not the heap limit, as in tests/backend/host-memory.nvra.
+        limits.max_heap_cells = std::uint64_t{1} << 62;
         const auto ended = in_child([&] {
             platform::end_process_when_host_memory_runs_out();
             run_captured(image, limits);
