@@ -33,7 +33,8 @@ bool library_declaration(const IrProgram& program, SymbolId id);
 // counts. A variant follows its enum; a parameter, local or type parameter
 // follows its owner; the `$static` scope of a class is transparent. A
 // specialized instance follows the generic declaration it copies, and is
-// library-internal as well when one of its type arguments is. Program
+// library-internal as well when one of its type arguments is; the class of a
+// function value is library-internal when a parameter or result type is. Program
 // declarations, and compiler-made symbols that belong to no file, are never
 // library-internal. `#Internal` is not part of this rule: the frontend
 // enforces it (E0911).

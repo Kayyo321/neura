@@ -617,6 +617,7 @@ private:
             symbol(method_id).parameters.push_back(id);
         }
         callable_methods_.emplace(layout_id, method_id);
+        program_.instances.push_back({layout_id, no_symbol, signature.arguments});
         return symbol(layout_id).type;
     }
 
