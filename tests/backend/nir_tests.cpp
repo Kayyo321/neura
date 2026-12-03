@@ -23,6 +23,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <cstdlib>
 #include <iterator>
 #include <optional>
 #include <tuple>
@@ -1726,9 +1727,17 @@ struct VisibilityFixture {
 let program = import:Std.Program;
 let random = import:Std.Random.Random;
 let string_maps = import:Std.Collections.StringMap;
+let stopwatches = import:Std.Time.Stopwatch;
+let clocks = import:Std.Time.Clock;
 let.promote _ = import:Std.Core.Optional;
 
 let work = func(x: int) -> int => x + 1;
+
+let Timed = class : stopwatches.Stopwatch (
+    export let init = func(clock: clocks.Clock) {
+        super.init(clock);
+    };
+);
 
 export let Main = module : program.Entry (
     export let.override main = func(args: string[]) -> program.ExitCode {
@@ -1825,6 +1834,16 @@ IrNode with_literals(IrNode node) {
     }
     for (auto& operand : node.operands) operand = with_literals(std::move(operand));
     return node;
+}
+
+IrNode with_discard(IrNode value) {
+    IrNode discard{};
+    discard.op = IrOp::Discard;
+    discard.type = IrType{TypeKind::Void, "void", no_symbol, {}};
+    discard.span = value.span;
+    discard.symbol = no_symbol;
+    discard.operands.push_back(std::move(value));
+    return discard;
 }
 
 bool scalar_operands(const IrNode& node) {
@@ -2232,7 +2251,158 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
         }
     }
 
-    // 12. The program file claims a library identity: one that is not an
+    // 12. Stated types of program declarations, projections and base
+    // constructors (the second review): a program enum whose variant holds
+    // the seal, a projection of the seal out of a value of another variant,
+    // a type parameter bounded by an internal type, a class implementing an
+    // internal interface, and a constructor that does not first run its
+    // library base's.
+    {
+        auto program = honest;
+        IrSymbol forge{};
+        forge.kind = SymbolKind::Enum;
+        forge.name = "Forge";
+        const auto forge_id = fixture.add_declaration(program, std::move(forge));
+        program.symbols[forge_id].type = IrType{TypeKind::Enum, "Forge", forge_id, {}};
+        const auto forge_type = program.symbols[forge_id].type;
+        IrSymbol hold{};
+        hold.kind = SymbolKind::Variant;
+        hold.name = "Hold";
+        hold.owner = forge_id;
+        hold.span = span;
+        hold.exported = true;
+        hold.payload_types = {seal_type};
+        hold.type = forge_type;
+        program.symbols.push_back(std::move(hold));
+        const auto hold_id = static_cast<SymbolId>(program.symbols.size() - 1);
+        IrSymbol empty{};
+        empty.kind = SymbolKind::Variant;
+        empty.name = "Empty";
+        empty.owner = forge_id;
+        empty.span = span;
+        empty.exported = true;
+        empty.type = forge_type;
+        program.symbols.push_back(std::move(empty));
+        const auto empty_id = static_cast<SymbolId>(program.symbols.size() - 1);
+        IrSymbol box{};
+        box.kind = SymbolKind::Local;
+        box.name = "box";
+        box.owner = fixture.main;
+        box.span = span;
+        box.constant = true;
+        box.type = forge_type;
+        program.symbols.push_back(std::move(box));
+        const auto box_id = static_cast<SymbolId>(program.symbols.size() - 1);
+        IrNode initialize = literal(IrOp::Initialize, IrType{TypeKind::Void, "void", no_symbol, {}}, "", span);
+        initialize.symbol = box_id;
+        IrNode value = literal(IrOp::EnumConstruct, forge_type, "", span);
+        value.symbol = empty_id;
+        initialize.operands.push_back(std::move(value));
+        IrNode load = literal(IrOp::Load, forge_type, "", span);
+        load.symbol = box_id;
+        IrNode project = literal(IrOp::EnumProject, seal_type, "0", span);
+        project.symbol = hold_id;
+        project.operands.push_back(load);
+        auto forged = sealed;
+        forged.operands.front() = project;
+        for (auto& body : program.bodies)
+            if (body.owner == fixture.main) {
+                body.instructions.insert(body.instructions.begin(), with_discard(forged));
+                body.instructions.insert(body.instructions.begin(), initialize);
+            }
+        refused(program, "program enum with a seal payload", "Random.Seal");
+        const auto issues = verify_library_visibility(program);
+        const auto said = [&](std::string_view text) {
+            return std::ranges::any_of(issues, [&](const VerificationIssue& issue) {
+                return issue.message.find(text) != std::string::npos;
+            });
+        };
+        if (!said("payload")) problems.push_back("program enum with a seal payload: the payload is not refused");
+        if (!said("projection")) problems.push_back("program enum with a seal payload: the projection is not refused");
+        // The same projection under its own test is not refused as a
+        // projection (only the payload declaration is).
+        auto guarded = program;
+        for (auto& body : guarded.bodies) {
+            if (body.owner != fixture.main) continue;
+            auto statement = std::move(body.instructions[1]);
+            IrNode tag = literal(IrOp::EnumTag, IrType{TypeKind::Integer, "uint32", no_symbol, {}}, "", span);
+            tag.operands.push_back(load);
+            IrNode test = literal(IrOp::Binary, IrType{TypeKind::Bool, "bool", no_symbol, {}}, "==", span);
+            test.operands.push_back(std::move(tag));
+            test.operands.push_back(literal(IrOp::Integer, IrType{TypeKind::Integer, "uint32", no_symbol, {}}, "0", span));
+            IrNode branch = literal(IrOp::Branch, IrType{TypeKind::Void, "void", no_symbol, {}}, "", span);
+            branch.operands.push_back(std::move(test));
+            branch.body.push_back(std::move(statement));
+            body.instructions[1] = std::move(branch);
+        }
+        const auto guarded_issues = verify_library_visibility(guarded);
+        if (std::ranges::any_of(guarded_issues, [](const VerificationIssue& issue) {
+                return issue.message.find("projection") != std::string::npos;
+            }))
+            problems.push_back("a projection under its own test was refused");
+    }
+    {
+        auto program = honest;
+        IrSymbol parameter{};
+        parameter.kind = SymbolKind::TypeParameter;
+        parameter.name = "T";
+        parameter.bound = seal_type;
+        parameter.owner = fixture.main;
+        parameter.span = span;
+        program.symbols.push_back(std::move(parameter));
+        refused(program, "type parameter bounded by the seal", "Random.Seal");
+    }
+    if (internal_class != no_symbol) {
+        // The interfaces a declaration states: an internal type there is
+        // refused whatever its kind.
+        auto program = honest;
+        IrSymbol cls{};
+        cls.kind = SymbolKind::Class;
+        cls.name = "Implementer";
+        cls.interfaces = {honest.symbols[internal_class].type};
+        const auto id = fixture.add_declaration(program, std::move(cls));
+        program.symbols[id].type = IrType{TypeKind::Object, "Implementer", id, {}};
+        const auto issues = verify_library_visibility(program);
+        if (issues.empty() || issues.front().message.find("implements") == std::string::npos)
+            problems.push_back("class stating an internal interface type: not refused");
+    }
+    {
+        // Timed's constructor runs super.init first; forged, it returns
+        // before it, or runs it only under a branch, or not first.
+        SymbolId init = no_symbol;
+        for (SymbolId id = 0; id < honest.symbols.size(); ++id)
+            if (honest.symbols[id].name == "init" && in_range(honest, honest.symbols[id].owner) &&
+                honest.symbols[honest.symbols[id].owner].name == "Timed")
+                init = id;
+        check(init != no_symbol, "Timed has a constructor");
+        const auto edited = [&](const std::function<void(std::vector<IrNode>&)>& edit) {
+            auto program = honest;
+            for (auto& body : program.bodies)
+                if (body.owner == init) edit(body.instructions);
+            return program;
+        };
+        const IrType void_type{TypeKind::Void, "void", no_symbol, {}};
+        refused(edited([&](std::vector<IrNode>& code) {
+                    code.insert(code.begin(), literal(IrOp::Return, void_type, "", span));
+                }),
+                "base constructor after a return", "Stopwatch");
+        refused(edited([&](std::vector<IrNode>& code) {
+                    IrNode branch = literal(IrOp::Branch, void_type, "", span);
+                    branch.operands.push_back(literal(IrOp::Boolean, IrType{TypeKind::Bool, "bool", no_symbol, {}},
+                                                      "false", span));
+                    branch.body.push_back(std::move(code.front()));
+                    code.front() = std::move(branch);
+                }),
+                "base constructor under an untaken branch", "Stopwatch");
+        refused(edited([&](std::vector<IrNode>& code) {
+                    IrNode block = literal(IrOp::Block, void_type, "", span);
+                    block.body.push_back(std::move(code.front()));
+                    code.front() = std::move(block);
+                }),
+                "base constructor nested in a block", "Stopwatch");
+    }
+
+    // 13. The program file claims a library identity: one that is not an
     // installed file, and one that is. The identity check refuses both
     // before the rule runs, so a program body cannot pass as library code.
     // The third claim is an installed file the program does not embed.
@@ -2249,6 +2419,27 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
                                                           error.what());
         }
     }
+    // 14. An exported alias of the seal added to random.nra itself: the
+    // visibility rule trusts library files, and this alias would make the
+    // seal visible, so the identity check (E0707) is the only defence.
+    {
+        auto program = honest;
+        IrSymbol alias{};
+        alias.kind = SymbolKind::Alias;
+        alias.name = "OpenSeal";
+        alias.exported = true;
+        alias.type = seal_type;
+        alias.owner = honest.symbols[seal].owner;
+        alias.span = honest.symbols[seal].span;
+        program.symbols.push_back(std::move(alias));
+        check(!LibraryVisibility(program).internal(seal), "a library-file alias would make the seal visible");
+        try {
+            check_artifact_library((fixture.directory / "aliased.nir").string(), write_nir(program), fixture.library);
+            fail("a library file with an added alias passed the identity check");
+        } catch (const Diagnostic& error) {
+            check_equal(std::string(error.code()), std::string("E0707"), error.what());
+        }
+    }
     std::string listed;
     for (const auto& problem : problems) listed += "\n  " + problem;
     check(problems.empty(), "forges not refused:" + listed);
@@ -2257,11 +2448,11 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
 // The same rule for a .nir imported as an artifact: the artifact's module
 // body allocates a Random with the library's private seal; the program that
 // imports it is refused at the boundary although every library file the
-// artifact embeds is the installed one.
-NEURA_TEST(nir, an_imported_artifact_body_reaches_the_library_only_as_source_can) {
-    const auto directory = fs::temp_directory_path() / "neura-nir-library-visibility-artifact";
-    fs::remove_all(directory);
-    fs::create_directories(directory);
+// artifact embeds is the installed one. Writes lib.nra, lib.nir (forged) and
+// main.nra (which imports it) into `directory`.
+namespace {
+
+bool write_forged_artifact(const fs::path& directory, const fs::path& library) {
     std::ofstream(directory / "lib.nra") << R"(let random = import:Std.Random.Random;
 
 export let Lib = module (
@@ -2279,9 +2470,7 @@ export let Main = module : program.Entry (
     };
 );
 )";
-    const auto library = fs::canonical(environment.source_dir / "stdlib");
-    const auto lib_source = fs::canonical(directory / "lib.nra");
-    auto artifact = lower_sources({lib_source}, {directory}, library);
+    auto artifact = lower_sources({fs::canonical(directory / "lib.nra")}, {directory}, library);
     // `make` returns the library's own `new(Seal.Token, a, b, c, d)` instead.
     std::optional<IrNode> allocation;
     std::function<void(const IrNode&)> find = [&](const IrNode& node) {
@@ -2293,8 +2482,7 @@ export let Main = module : program.Entry (
     };
     for (const auto& body : artifact.bodies)
         for (const auto& node : body.instructions) find(node);
-    check(allocation.has_value(), "random.nra allocates a Random");
-    if (!allocation) return;
+    if (!allocation) return false;
     std::function<IrNode(IrNode)> literals = [&](IrNode node) {
         if (node.op == IrOp::Load && node.operands.empty() && node.type.kind == TypeKind::Integer) {
             node.op = IrOp::Integer;
@@ -2313,13 +2501,26 @@ export let Main = module : program.Entry (
                 replaced = true;
             }
     }
-    check(replaced, "make returns a value");
-    check(verify_ir(artifact).empty(), "the edited artifact is otherwise valid NeuraIR");
-    {
-        std::ofstream output(directory / "lib.nir", std::ios::binary);
-        const auto bytes = write_nir(artifact);
-        output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    }
+    if (!replaced || !verify_ir(artifact).empty()) return false;
+    std::ofstream output(directory / "lib.nir", std::ios::binary);
+    const auto bytes = write_nir(artifact);
+    output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return true;
+}
+
+void write_bytes(const fs::path& path, const std::vector<std::uint8_t>& bytes) {
+    std::ofstream output(path, std::ios::binary);
+    output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+} // namespace
+
+NEURA_TEST(nir, an_imported_artifact_body_reaches_the_library_only_as_source_can) {
+    const auto directory = fs::temp_directory_path() / "neura-nir-library-visibility-artifact";
+    fs::remove_all(directory);
+    fs::create_directories(directory);
+    const auto library = fs::canonical(environment.source_dir / "stdlib");
+    check(write_forged_artifact(directory, library), "the forged artifact is otherwise valid NeuraIR");
     const auto main_source = fs::canonical(directory / "main.nra");
     const auto program = lower_sources({main_source}, {directory}, library);
     try {
@@ -2330,6 +2531,26 @@ export let Main = module : program.Entry (
         check(std::string(error.what()).find("Random.Seal") != std::string::npos, error.what());
     }
     fs::remove_all(directory);
+}
+
+// The forges the CLI route test (tests/tools/nir-visibility-routes.py) runs
+// through every command that accepts NeuraIR: with NEURA_VISIBILITY_FORGE_DIR
+// set, writes honest.nir, forged.nir (the sealed allocation in main), and the
+// artifact pair of the test above there. Without it, does nothing.
+NEURA_TEST(nir, writes_visibility_forges_for_the_cli) {
+    const char* target = std::getenv("NEURA_VISIBILITY_FORGE_DIR");
+    if (!target || !*target) return;
+    const fs::path directory(target);
+    fs::create_directories(directory);
+    VisibilityFixture fixture(environment);
+    write_bytes(directory / "honest.nir", write_nir(fixture.honest));
+    const auto allocation = fixture.find("std/random/random.nra", [&](const IrNode& node) {
+        return node.op == IrOp::Allocate && in_range(fixture.honest, node.symbol) &&
+               fixture.honest.symbols[fixture.honest.symbols[node.symbol].owner].name == "Random";
+    });
+    check(allocation.has_value(), "random.nra allocates a Random");
+    if (allocation) write_bytes(directory / "forged.nir", write_nir(fixture.with_statement(with_literals(*allocation))));
+    check(write_forged_artifact(directory, fixture.library), "the forged artifact is otherwise valid NeuraIR");
 }
 
 // Reflection and library-internal types that a program reaches only through
