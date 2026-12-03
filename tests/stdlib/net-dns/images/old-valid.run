@@ -6,3 +6,13 @@
 // neura.net.quic.dns_exchange version 2, which stays registered for such
 // images. Recorded against doq/responder.nra in mode "valid" with
 // `neura run --allow-net --record`, and replayed with every capability denied.
+//
+// Recipe: the Release neura and neurac built from commit 29ec92d2 (the last
+// commit whose DoqTransport calls dns_exchange), run from the repository root:
+//   neura build --no-source-map tests/stdlib/net-dns/doq/client.nra -o old-client.nvr
+// No published release can build such an image: in Neura 0.3.0 the
+// exchange traps as not implemented, and the service first came with the
+// 0.3.1 development line. The recording: the responder with a certificate for
+// "localhost" in mode valid or truncated, and the client with SSL_CERT_FILE
+// naming that certificate and the arguments `<port> localhost`; the port
+// recorded is the one in `// args:`.
