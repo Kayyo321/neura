@@ -2435,6 +2435,9 @@ void add_seqpacket_services(const Adder& add, const OverlapAdder& cancellable, S
         return receive_unsupported(request);
     };
     add(listen_signature, unsupported);
+    // The POSIX names and versions, cancellable as there: both are on the
+    // list in trace.cpp (cancellable_table), which the POSIX backend test
+    // host.cancellable_services_are_classified checks.
     cancellable(connect_signature, unsupported, unsupported_begin);
     cancellable(receive_signature, receive_unsupported, receive_unsupported_begin);
 #else

@@ -828,6 +828,10 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
         return operation;
     };
 
+    // The same names and versions as on POSIX. A cancellable service must be
+    // on the list in trace.cpp (cancellable_table), which the POSIX backend
+    // test host.cancellable_services_are_classified checks; a service
+    // registered only here would escape that test.
     overlap(connect_now_signature, connect_now, begin_connect);
     overlap(accept_now_signature, accept_now(false), begin_accept(false));
     overlap(accept_peer_signature, accept_now(true), begin_accept(true));

@@ -1,0 +1,85 @@
+// A cancelled overlapped TLS write ends its stream, driven by
+// tests/stdlib/net-tls/loopback.py with CERT KEY. The driver's client
+// completes the handshake and then reads nothing. A task adopts the
+// connection and writes 8 MiB, which the full socket holds up until the
+// scope's deadline cancels the write. The task returns the stream, and the
+// main task, which nothing cancels, reads from it: the read reports the
+// error that ended the stream, Cancelled. The driver records the run and
+// replays it, so the trace holds an error 15 answer to a read the run never
+// cancelled, after a cancel of a write on the same stream.
+let accepted = import:Std.Net.AcceptedConnection;
+let acceptors = import:Std.Net.Tls.TlsAcceptor;
+let config = import:Std.Net.Tls.TlsConfig;
+let console = import:Std.Io.Console;
+let duration = import:Std.Time.Duration;
+let errors = import:Std.Core.Error;
+let program = import:Std.Program;
+let result = import:Std.Core.Result;
+let socket_addr = import:Std.Net.Core.SocketAddr;
+let streams = import:Std.Net.Tls.TlsStream;
+
+let describe = func(failure: errors.Error) -> string => match (failure) {
+    errors.Error.Io { kind, message: _, path: _ } => kind.to_string(),
+    _ => "other",
+};
+
+// Adopts the connection and writes until the write ends; returns the stream
+// and how the write ended.
+let write_all = func(connection: accepted.AcceptedConnection) -> result.Result<[streams.TlsStream, string]> {
+    last stream = streams.adopt(connection)?;
+    let data: uint8[list] = new;
+    for (let i = 0; i < 8388608; i = i + 1) {
+        data.append(120);
+    }
+    last outcome = match (stream.write(data)) {
+        result.Result.Ok(_) => "written",
+        result.Result.Err(failure) => describe(failure),
+    };
+    return result.Result<[streams.TlsStream, string]>.Ok([stream, outcome]);
+};
+
+// Runs write_all in a task of a scope that cancels it after 1.5 seconds.
+let write_cancelled = func(connection: accepted.AcceptedConnection) -> result.Result<[streams.TlsStream, string]> {
+    scope (writing) {
+        writing.cancel_after(duration.of_millis(1500))?;
+        last writer = spawn write_all(connection);
+        return writer.join();
+    }
+};
+
+let run = func(certificate: string, key: string) -> result.Result<string> {
+    last builder = config.builder();
+    builder.set_certificate(certificate, key);
+    builder.set_handshake_timeout(duration.of_seconds(10));
+    last listener = acceptors.bind(socket_addr.parse("127.0.0.1:0")?, builder.build_server()?)?;
+    console.print_line(listener.address().to_string());
+    last connection = listener.accept_handle()?;
+    let [stream, outcome] = write_cancelled(connection)?;
+    console.print_line("write: " + outcome);
+    match (stream.read(16)) {
+        result.Result.Ok(chunk) => {
+            console.print_line("read: " + chunk.length.to_string() + " bytes");
+        },
+        result.Result.Err(failure) => {
+            console.print_line("read: " + describe(failure));
+        },
+    }
+    let _ = stream.close();
+    let _ = listener.close();
+    return result.Result<string>.Ok("done");
+};
+
+export let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        match (run(args[0], args[1])) {
+            result.Result.Ok(text) => {
+                console.print_line(text);
+                return program.ExitCode.Ok;
+            },
+            result.Result.Err(failure) => {
+                console.print_line("failed: " + failure.to_string());
+                return program.ExitCode.Failure;
+            },
+        }
+    };
+);

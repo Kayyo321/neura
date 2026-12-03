@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <stdexcept>
 
 namespace neura::nvm {
@@ -320,6 +321,9 @@ Replay replay_tasks(const nvr::Image& image, const Trace& expected, std::span<co
         bool cancelled = false;
     };
     std::map<std::uint64_t, Waiting> waiting;
+    // The streams on which the run has sent a cancel to a request of a
+    // service on the earlier list, by the request's first argument.
+    std::set<std::uint64_t> cancelled_streams;
     const auto fail = [&](std::string text) {
         result.difference = std::move(text);
         return result;
@@ -360,7 +364,16 @@ Replay replay_tasks(const nvr::Image& image, const Trace& expected, std::span<co
             continue;
         }
         if (event.kind == Event::Kind::Cancel) {
-            if (const auto found = waiting.find(event.sequence); found != waiting.end()) found->second.cancelled = true;
+            if (const auto found = waiting.find(event.sequence); found != waiting.end()) {
+                found->second.cancelled = true;
+                // A cancel that reaches a request of a service on the
+                // earlier list may end its stream (the first argument).
+                const auto& entry = expected.entries[found->second.index];
+                if (cancelled_answer(entry.import, entry.version) == CancelledAnswer::Earlier &&
+                    !entry.arguments.empty()) {
+                    cancelled_streams.insert(entry.arguments.front().bits);
+                }
+            }
             continue;
         }
         if (event.kind == Event::Kind::Poll || event.kind == Event::Kind::Waiting) {
@@ -393,10 +406,14 @@ Replay replay_tasks(const nvr::Image& image, const Trace& expected, std::span<co
                     const auto& entry = expected.entries[recorded.request];
                     // Error 15 from a service on the own list means that a
                     // cancel reached the operation, so it needs a cancel the
-                    // run sent.
+                    // run sent. On the earlier list it may also be the error
+                    // that ended the stream, so a cancel the run sent to an
+                    // earlier request on the same stream also explains it.
+                    const auto list = cancelled_answer(entry.import, entry.version);
+                    const bool stream_cancelled = list == CancelledAnswer::Earlier && !entry.arguments.empty() &&
+                                                  cancelled_streams.contains(entry.arguments.front().bits);
                     if (!entry.completion.success && !entry.completion.exit_status && entry.completion.value.bits == 15 &&
-                        !found->second.cancelled &&
-                        cancelled_answer(entry.import, entry.version) == CancelledAnswer::Own) {
+                        !found->second.cancelled && list != CancelledAnswer::NotCancellable && !stream_cancelled) {
                         return fail(name_of(recorded.request) + " is answered with error 15 (Cancelled) at tick " +
                                     std::to_string(tick) + ", but the run never cancelled it");
                     }
@@ -552,12 +569,12 @@ Replay replay(const nvr::Image& image, const Trace& expected, std::span<const st
             result.difference = replayer.difference;
             return result;
         }
-        // Error 15 from a service on the own list means that a cancel
-        // reached the operation, and nothing cancels a request of an image
-        // without tasks.
+        // Error 15 from a cancellable service means that a cancel reached
+        // the operation or an earlier one on its stream, and nothing cancels
+        // a request of an image without tasks.
         if (!completion->success && !completion->exit_status && completion->value.bits == 15 &&
-            cancelled_answer(expected.entries[index].import, expected.entries[index].version) ==
-                CancelledAnswer::Own) {
+            cancelled_answer(expected.entries[index].import, expected.entries[index].version) !=
+                CancelledAnswer::NotCancellable) {
             result.difference = "request " + std::to_string(index) + " (" + expected.entries[index].import +
                                 ") is answered with error 15 (Cancelled), but the run never cancelled it";
             return result;
