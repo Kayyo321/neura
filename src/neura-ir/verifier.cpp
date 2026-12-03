@@ -1,4 +1,5 @@
 #include "verifier.hpp"
+#include "visibility.hpp"
 
 #include "pointer_safety.hpp"
 #include "any.hpp"
@@ -1973,8 +1974,9 @@ std::vector<VerificationIssue> verify_ir(const IrProgram& program) {
     return Verifier(program).run();
 }
 
-void require_valid_ir(const IrProgram& program, std::string_view stage) {
-    auto issues = verify_ir(program);
+namespace {
+
+void throw_first(std::vector<VerificationIssue> issues, std::string_view stage) {
     if (!issues.empty()) {
         auto& first = issues.front();
         auto message = "NeuraIR verification failed " + std::string(stage) + ": " + first.message;
@@ -1983,6 +1985,16 @@ void require_valid_ir(const IrProgram& program, std::string_view stage) {
         }
         throw Diagnostic(std::move(first.span), std::move(message)).with_code("E0899");
     }
+}
+
+} // namespace
+
+void require_valid_ir(const IrProgram& program, std::string_view stage) { throw_first(verify_ir(program), stage); }
+
+void require_valid_lowered_ir(const IrProgram& program, std::string_view stage) {
+    auto issues = verify_ir(program);
+    if (issues.empty()) issues = verify_library_visibility(program);
+    throw_first(std::move(issues), stage);
 }
 
 } // namespace neura

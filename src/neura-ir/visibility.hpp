@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ir.hpp"
+#include "verifier.hpp"
 
 #include <map>
 #include <string_view>
@@ -58,5 +59,29 @@ private:
     bool compute(SymbolId id) const;
     bool declared_internal(SymbolId id) const;
 };
+
+// The visibility rule of lowered NeuraIR (docs/Project.md, NeuraIR and optimization): code in
+// a file that is not one of the standard library's reaches the library only
+// as its source could.
+// - A declaration it names (an allocation and its constructor, a call of a
+//   module-level or static function, a function value, a global, a module,
+//   a variant, a type test or cast, an unpack from any, a base, an overridden
+//   method or an implemented interface) is program-visible.
+// - A member it reaches through a value (a field, or a method called or
+//   bound on a receiver) is exported; its class need not be visible.
+// - A value of a library-internal type is never made from nothing: no
+//   literal, nil or conversion has such a type, no type argument mentions
+//   one unless an argument of the same call holds a value whose type does,
+//   and no field or global of a program declaration holds a library-internal
+//   enum or tuple, whose default would be such a value.
+// Lowering generates four references that this would refuse, and they are
+// admitted in exactly the shapes it generates: Std.Concurrent.Task's
+// constructor around a Spawn, Std.Concurrent.Scope's around the identity a
+// scope block binds, Std.Io.Internal.CloseOutcome.close_outcome for `using`,
+// and the members of Std.Ui.Internal.Build for HTML factories and
+// stylesheets. Checked on lowering's output and on a .nir input, before
+// specialization; later stages are not checked, because specialization and
+// inlining move library code into program functions.
+std::vector<VerificationIssue> verify_library_visibility(const IrProgram& program);
 
 } // namespace neura
