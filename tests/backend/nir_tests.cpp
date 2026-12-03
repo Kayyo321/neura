@@ -2296,6 +2296,28 @@ NEURA_TEST(nir, nothing_is_declared_under_a_generated_dependency) {
     const auto message = identity_verdict(canonical, forged, library);
     check(message.starts_with("E0707") && message.find("a generated dependency has members") != std::string::npos,
           "a global under a generated dependency: got '" + message + "'");
+    // A body or a static constant whose owner is the dependency itself: the
+    // verifier refuses both before the pairing.
+    auto with_body = honest;
+    with_body.bodies.push_back({dependency, honest.bodies.front().instructions});
+    const auto body_message = identity_verdict(canonical, with_body, library);
+    check(body_message.starts_with("E0706") && body_message.find("cannot own a body") != std::string::npos,
+          "a body owned by a generated dependency: got '" + body_message + "'");
+    auto with_constant = honest;
+    IrNode value = honest.bodies.front().instructions.front();
+    value.op = IrOp::Integer;
+    value.type = IrType{TypeKind::Integer, "int64", no_symbol, {}};
+    value.symbol = no_symbol;
+    value.text = "7";
+    value.operands.clear();
+    value.body.clear();
+    value.alternative.clear();
+    value.type_arguments.clear();
+    with_constant.static_constants.push_back({dependency, std::move(value)});
+    const auto constant_message = identity_verdict(canonical, with_constant, library);
+    check(constant_message.starts_with("E0706") &&
+              constant_message.find("invalid prepared static constant") != std::string::npos,
+          "a static constant owned by a generated dependency: got '" + constant_message + "'");
 }
 
 } // namespace neura::testing
