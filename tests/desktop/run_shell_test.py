@@ -42,9 +42,29 @@ def electron_command(engine, fixture):
     return [str(engine), *arguments] if WINDOWS else ["xvfb-run", "-a", str(engine), ELECTRON_X11, *arguments]
 
 
+def remove_scratch(temporary):
+    """Remove a fixture's temporary directory once its processes have ended.
+
+    On Windows a file of the browser profile has been found still open just after the fixture's job reported
+    no running process, when the host had been killed. A refusal is retried for ten seconds; a file that
+    stays open after that fails the test.
+    """
+    deadline = time.monotonic() + (10 if WINDOWS else 0)
+    while True:
+        try:
+            temporary.cleanup()
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
 @contextmanager
 def fixture_environment(prefix, **extra):
-    with tempfile.TemporaryDirectory(prefix=prefix) as scratch:
+    temporary = tempfile.TemporaryDirectory(prefix=prefix)
+    try:
+        scratch = temporary.name
         root = Path(scratch)
         (root / "profile").mkdir()
         if WINDOWS:
@@ -55,6 +75,8 @@ def fixture_environment(prefix, **extra):
         else:
             extra["XDG_DATA_HOME"] = str(root / "data")
         yield root, isolated_environment(NEURA_DESKTOP_TEST_SCRATCH=scratch, **extra)
+    finally:
+        remove_scratch(temporary)
 
 
 def use_subreaper():
