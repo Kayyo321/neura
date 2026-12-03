@@ -287,6 +287,36 @@ def ending_error_replays(neura, certificate, key, root):
     print("PASS ending-error: without tasks, a TLS read answered 15 is refused")
 
 
+def expired_shutdown(neura, certificate, key, root):
+    """A write shutdown whose deadline has passed (loopback/shutdown-expired.nra, an adopted stream, so the
+    overlapped service): the socket takes the close_notify at once, so the shutdown sends it and succeeds, and the
+    client reads a close_notify. Before, the shutdown failed TimedOut without trying, and the connection then
+    ended with no close_notify, which the client saw as an end of the connection in violation of the protocol."""
+    image = root / "shutdown-expired.nvr"
+    run([str(neura), "build", str(pathlib.Path(__file__).with_name("loopback") / "shutdown-expired.nra"), "-o",
+         str(image)])
+    server = subprocess.Popen([str(neura), "run", str(image), "--", str(certificate), str(key)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        address = server.stdout.readline().strip()
+        assert address.startswith("127.0.0.1:"), (address, server.stderr.read())
+        host, port = address.split(":")
+        context = ssl.create_default_context(cafile=str(certificate))
+        raw = socket.create_connection((host, int(port)), timeout=10)
+        with context.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False) as connection:
+            try:
+                received = connection.recv(1)
+            except ssl.SSLEOFError as error:
+                raise AssertionError("the connection ended without a close_notify") from error
+            assert received == b"", received
+        output, error = server.communicate(timeout=30)
+    finally:
+        if server.poll() is None:
+            server.kill()
+    assert server.returncode == 0 and output.splitlines() == ["shutdown: Ok", "done"], (output, error)
+    print("PASS a write shutdown whose deadline has passed still sends its close_notify")
+
+
 def h2_timeouts_server(neura, certificate, key, root):
     """The HTTP/2 server's preface and idle timeouts over TLS (loopback/h2-timeouts.nra): a client that sends no
     preface is closed after the 300 ms preface timeout, and one that sends its preface and SETTINGS, acknowledges
@@ -380,6 +410,7 @@ def main():
         buffered_server(runner, args.openssl, certificate, key, client_certificate, client_key)
         handoff_server(args.neura, args.openssl, certificate, key, root)
         ending_error_replays(args.neura, certificate, key, root)
+        expired_shutdown(args.neura, certificate, key, root)
         h2_timeouts_server(args.neura, certificate, key, root)
         trace = root / "tls.trace"
         cases = {"round-trip": "pong", "orderly-close": "end", "untrusted": "PermissionDenied",
