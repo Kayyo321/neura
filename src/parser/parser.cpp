@@ -3386,7 +3386,7 @@ Level::Level(const Span& at) : outer_(state.peak) {
 }
 
 Level::~Level() {
-    deep_stack::during_unwind();
+    deep_stack::leave();
     --state.depth;
     if (outer_ > state.peak) state.peak = outer_;
 }
@@ -3394,7 +3394,7 @@ Level::~Level() {
 Window::Window() : outer_(state.peak) { state.peak = state.depth; }
 
 Window::~Window() {
-    deep_stack::during_unwind();
+    deep_stack::leave();
     if (outer_ > state.peak) state.peak = outer_;
 }
 

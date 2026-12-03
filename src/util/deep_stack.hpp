@@ -14,10 +14,11 @@
 // So while an exception leaves a deep stack, the thread tells the sanitizer,
 // through its fiber interface, that its stack is a window from 1 MiB below
 // the current frame to 48 MiB above it, and moves the window up as frames
-// are unwound: a Diagnostic when it is made, and the nesting guards' levels
-// as they are left. The sanitizer then clears what it unwinds as it does on
-// a shallow stack. The catch that ends the unwinding gives back the
-// thread's real bounds. A build without AddressSanitizer does nothing; the
+// are left: a Diagnostic when it is made, and the nesting guards' levels as
+// they are left, whether an exception unwinds them or a catch deep in the
+// stack ended it. The sanitizer then clears what it unwinds as it does on a
+// shallow stack. The window becomes the thread's real bounds again near the
+// top, and at the catch that ends a nesting error. A build without AddressSanitizer does nothing; the
 // sanitized builds the project runs are on Linux (pthread_getattr_np).
 
 #include <cstddef>
@@ -35,7 +36,6 @@
 #include <sanitizer/common_interface_defs.h>
 
 #include <cstdint>
-#include <exception>
 #endif
 
 namespace neura::deep_stack {
@@ -96,9 +96,11 @@ inline void prepare_unwind() {
     if (high != 0 || (known() && top - here > (std::uintptr_t{48} << 20))) window(here);
 }
 
-// In a guard's destructor: moves the window up while an exception unwinds.
-inline void during_unwind() {
-    if (high == 0 || std::uncaught_exceptions() == 0) return;
+// In a guard's destructor: moves the window up as frames are left, while an
+// exception unwinds them and after a catch deep in the stack, and gives back
+// the real bounds near the top.
+inline void leave() {
+    if (high == 0) return;
     const auto here = frame();
     if (here + (std::uintptr_t{24} << 20) > high) window(here);
 }
@@ -111,7 +113,7 @@ inline void finish_unwind() {
 }
 #else
 inline void prepare_unwind() {}
-inline void during_unwind() {}
+inline void leave() {}
 inline void finish_unwind() {}
 #endif
 
