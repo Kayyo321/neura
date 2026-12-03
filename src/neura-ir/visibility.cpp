@@ -36,6 +36,24 @@ bool internal_library_path(std::string_view path) {
     }
 }
 
+ConstructorChains::ConstructorChains(const IrProgram& program) : program_(program) {
+    for (const auto& item : program.symbols) {
+        if (item.kind != SymbolKind::Function || item.name != "init" || !item.has_body ||
+            item.owner >= program.symbols.size() || program.symbols[item.owner].kind != SymbolKind::Class)
+            continue;
+        declared_[item.owner] |= item.parameters.empty();
+    }
+}
+
+SymbolId ConstructorChains::blocking(SymbolId cls) const {
+    std::size_t steps = 0;
+    for (auto scope = cls; scope < program_.symbols.size() && steps < 4096; scope = program_.symbols[scope].base, ++steps) {
+        if (program_.symbols[scope].kind != SymbolKind::Class) return no_symbol;
+        if (const auto found = declared_.find(scope); found != declared_.end()) return found->second ? no_symbol : scope;
+    }
+    return no_symbol;
+}
+
 bool library_declaration(const IrProgram& program, SymbolId id) {
     if (id >= program.symbols.size()) return false;
     const auto file = source_file(program, id);
@@ -112,7 +130,7 @@ namespace {
 
 class VisibilityCheck {
 public:
-    explicit VisibilityCheck(const IrProgram& program) : program_(program), visibility_(program) {}
+    explicit VisibilityCheck(const IrProgram& program) : program_(program), visibility_(program), chains_(program) {}
 
     std::vector<VerificationIssue> run() {
         for (const auto& body : program_.bodies) {
@@ -133,6 +151,7 @@ public:
 private:
     const IrProgram& program_;
     LibraryVisibility visibility_;
+    ConstructorChains chains_;
     std::vector<VerificationIssue> issues_;
     // The identity locals of the enclosing scope blocks.
     std::vector<SymbolId> scopes_;
@@ -538,7 +557,10 @@ private:
             if (item.owner == cls) inits.push_back(id);
         }
         if (!base_constructed) return;
-        if (inits.empty())
+        // With no constructor of its own, the class runs the base's
+        // constructor without parameters (ConstructorChains), as `new D()`
+        // does in source; a base that needs arguments is E0506 in source.
+        if (inits.empty() && chains_.blocking(cls) != no_symbol)
             report_library(symbol(cls).span, base, "a program class never runs a constructor of the library's");
         // As E0506 requires in source: the base constructor runs as the
         // first statement of each constructor, nested in nothing.

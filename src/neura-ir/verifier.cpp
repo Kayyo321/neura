@@ -136,7 +136,7 @@ bool prepared_constant(const IrNode& node) {
 class Verifier {
 public:
     explicit Verifier(const IrProgram& program)
-        : program_(program), initialized_(program.symbols.size(), false) {}
+        : program_(program), initialized_(program.symbols.size(), false), chains_(program) {}
 
     std::vector<VerificationIssue> run() {
         check_symbols();
@@ -198,6 +198,7 @@ private:
     std::vector<VerificationIssue> issues_;
     std::vector<std::vector<SymbolId>> scopes_;
     std::vector<bool> initialized_;
+    ConstructorChains chains_;
 
     bool valid(SymbolId id) const { return id < program_.symbols.size(); }
     const IrSymbol& symbol(SymbolId id) const { return program_.symbols[id]; }
@@ -1449,6 +1450,15 @@ private:
             break;
         case IrOp::Allocate:
             expect_type(node, TypeKind::Object, "allocation");
+            if (node.symbol == no_symbol && valid(node.type.symbol) &&
+                symbol(node.type.symbol).kind == SymbolKind::Class) {
+                // What `new D()` gives for a D that declares no constructor;
+                // the converter runs the first constructor without
+                // parameters up the chain (ConstructorChains).
+                if (const auto needs = chains_.blocking(node.type.symbol); needs != no_symbol)
+                    report(node.span, "an allocation without a constructor reaches " + name(needs) +
+                                          ", whose constructors all take arguments");
+            }
             if (check_constructor(node, "allocation")) {
                 check_arity(node, 0);
                 if (valid(node.symbol)) {

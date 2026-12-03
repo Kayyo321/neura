@@ -2287,7 +2287,9 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
         }
         const auto random_class = fixture.symbol_named(random_file, "Random", "Random");
         auto bare = literal(IrOp::Allocate, honest.symbols[random_class].type, "", span);
-        refused(fixture.with_statement(bare), "Random without a constructor", "Random");
+        // The verifier refuses it first: Random's only constructor takes
+        // arguments.
+        refused(fixture.with_statement(bare), "Random without a constructor", "Random", false);
         const auto string_map = fixture.symbol_named("std/collections/string-map.nra", "StringMap", "StringMap");
         for (const auto base : {random_class, string_map}) {
             if (base == no_symbol) continue;
@@ -2732,6 +2734,20 @@ export let Main = module : program.Entry (
     return true;
 }
 
+// An Allocate that names no constructor, of the program's class `Timed`,
+// whose only constructor takes a clock and runs Stopwatch's.
+IrProgram constructorless_timed(const VisibilityFixture& fixture) {
+    SymbolId timed = no_symbol;
+    for (SymbolId id = 0; id < fixture.honest.symbols.size(); ++id)
+        if (fixture.honest.symbols[id].kind == SymbolKind::Class && fixture.honest.symbols[id].name == "Timed" &&
+            !library_declaration(fixture.honest, id))
+            timed = id;
+    check(timed != no_symbol, "the program declares Timed");
+    if (timed == no_symbol) return fixture.honest;
+    return fixture.with_statement(
+        literal(IrOp::Allocate, fixture.honest.symbols[timed].type, "", fixture.honest.symbols[fixture.main].span));
+}
+
 void write_bytes(const fs::path& path, const std::vector<std::uint8_t>& bytes) {
     std::ofstream output(path, std::ios::binary);
     output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -2755,6 +2771,67 @@ NEURA_TEST(nir, an_imported_artifact_body_reaches_the_library_only_as_source_can
         check(std::string(error.what()).find("Random.Seal") != std::string::npos, error.what());
     }
     fs::remove_all(directory);
+}
+
+// An Allocate that names no constructor is what `new D()` gives for a D that
+// declares no `init`, and the converter then runs the first constructor
+// without parameters up D's chain. It is valid only when the first class up
+// the chain that declares an `init` declares one without parameters, for
+// program and library classes alike, in a program and in a .nir.
+NEURA_TEST(nir, an_allocation_without_a_constructor_needs_a_chain_without_arguments) {
+    VisibilityFixture fixture(environment);
+    if (fixture.main == no_symbol) return;
+    const auto expect_refused = [&](const IrProgram& program, std::string_view label, std::string_view named) {
+        const std::string name(label);
+        const auto issues = verify_ir(program);
+        check(!issues.empty(), name + ": the verifier accepts it");
+        if (issues.empty()) return;
+        check(issues.front().message.find("an allocation without a constructor reaches") != std::string::npos &&
+                  issues.front().message.find(named) != std::string::npos,
+              name + ": " + issues.front().message);
+        const auto bytes = write_nir(program);
+        try {
+            backend::build(read_nir(bytes, "forged.nir"));
+            fail(name + ": the .nir was built");
+        } catch (const Diagnostic& error) {
+            check_equal(std::string(error.code()), std::string("E0899"), error.what());
+            check(std::string(error.what()).find("an allocation without a constructor reaches") != std::string::npos,
+                  error.what());
+        }
+    };
+    // The program's class Timed, whose constructor needs a clock: the
+    // allocation would run neither Timed.init nor Stopwatch.init.
+    expect_refused(constructorless_timed(fixture), "Timed without its constructor", "Timed");
+    // The library's Random, whose constructor needs the seal and a state.
+    const auto random_class = fixture.symbol_named("std/random/random.nra", "Random", "Random");
+    check(random_class != no_symbol, "random.nra declares Random");
+    if (random_class != no_symbol)
+        expect_refused(fixture.with_statement(literal(IrOp::Allocate, fixture.honest.symbols[random_class].type, "",
+                                                      fixture.honest.symbols[fixture.main].span)),
+                       "Random without its constructor", "Random");
+    // A program class with no constructor of its own under Timed: the first
+    // class up its chain that declares one is Timed.
+    {
+        auto program = fixture.honest;
+        SymbolId timed = no_symbol;
+        for (SymbolId id = 0; id < program.symbols.size(); ++id)
+            if (program.symbols[id].kind == SymbolKind::Class && program.symbols[id].name == "Timed" &&
+                !library_declaration(program, id))
+                timed = id;
+        IrSymbol derived{};
+        derived.kind = SymbolKind::Class;
+        derived.name = "Lap";
+        derived.base = timed;
+        derived.exported = true;
+        const auto id = fixture.add_declaration(program, std::move(derived));
+        program.symbols[id].type = IrType{TypeKind::Object, "Lap", id, {}};
+        IrNode allocation = literal(IrOp::Allocate, program.symbols[id].type, "", program.symbols[fixture.main].span);
+        IrNode discard = literal(IrOp::Discard, IrType{TypeKind::Void, "void", no_symbol, {}}, "", allocation.span);
+        discard.operands.push_back(std::move(allocation));
+        for (auto& body : program.bodies)
+            if (body.owner == fixture.main) body.instructions.insert(body.instructions.begin(), std::move(discard));
+        expect_refused(program, "a class under Timed without a constructor", "Timed");
+    }
 }
 
 // The forges the CLI route test (tests/tools/nir-visibility-routes.py) runs

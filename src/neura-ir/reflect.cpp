@@ -101,6 +101,7 @@ public:
             .with_code("E0899");
         span_ = symbol(module_).span;
         visibility_.emplace(program_);
+        chains_.emplace(program_);
         for (const auto& instance : program_.instances) instance_of_.emplace(instance.instance, &instance);
         setup();
         for (auto* site : sites) {
@@ -158,6 +159,7 @@ private:
 
     IrProgram& program_;
     std::optional<LibraryVisibility> visibility_;
+    std::optional<ConstructorChains> chains_;
     std::map<SymbolId, const IrInstance*> instance_of_;
     std::set<SymbolId> intrinsics_;
     SymbolId module_ = no_symbol;
@@ -335,6 +337,11 @@ private:
         }
         return std::ranges::any_of(type.arguments, [&](const IrType& part) { return tagged_type(part, depth + 1); });
     }
+
+    // Whether a class reflection lists no constructor for can be allocated
+    // without one, as source's `new D()` can (ConstructorChains): not when a
+    // class up its chain has only constructors that take arguments.
+    bool constructorless(SymbolId cls) const { return !chains_ || chains_->blocking(cls) == no_symbol; }
 
     // Whether reflection may reach a field, constructor or method.
     bool exported(SymbolId id) const { return symbol(id).exported && !library_internal(id); }
@@ -986,7 +993,7 @@ private:
                     for (std::size_t j = 0; j < inits.size(); ++j)
                         result += "C\t" + std::to_string(j) + "\t" + (exported(inits[j]) ? "e" : "") + "\n" +
                                   params(inits[j]);
-                    if (inits.empty()) result += "C\t0\te\n";
+                    if (inits.empty()) result += std::string("C\t0\t") + (constructorless(id) ? "e" : "") + "\n";
                 }
                 if (pol == Policy::Full) {
                     for (const auto method : methods(id)) {
@@ -1569,7 +1576,10 @@ private:
                 type.symbol != root_ && !symbol(type.symbol).name.starts_with("$signature")) {
                 if (policy_of(type) == Policy::Strip || abstract(type.symbol)) continue;
                 const auto inits = constructors(type.symbol);
-                if (inits.empty()) {
+                if (inits.empty() && !constructorless(type.symbol)) {
+                    statements.push_back(branch(binary("==", load(build.parameters[1]), integer(0)),
+                                                {trap("reflection: constructor 0 of " + name + " cannot be called dynamically")}));
+                } else if (inits.empty()) {
                     statements.push_back(branch(binary("==", load(build.parameters[1]), integer(0)),
                                                 with_arguments(arguments, {}, build.id, "new " + name, [&](std::vector<IrNode>) {
                                                     auto allocation = make(IrOp::Allocate, span_, type);
