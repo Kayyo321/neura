@@ -24,4 +24,10 @@ std::vector<VerificationIssue> verify_ir(const IrProgram& program);
 // checked, for example "before optimization".
 void require_valid_ir(const IrProgram& program, std::string_view stage);
 
+// require_valid_ir for lowered NeuraIR (lowering's output or a .nir file,
+// before specialization), with the visibility rule of library-internal
+// declarations as well (visibility.hpp). The caller states the boundary by
+// calling this function; no label decides it.
+void require_valid_lowered_ir(const IrProgram& program, std::string_view stage);
+
 } // namespace neura

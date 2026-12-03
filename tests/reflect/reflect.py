@@ -11,9 +11,17 @@ source byte for byte, and two builds of one program must be identical
 `.nir` module are reflected by a program that imports the module: the tags
 and the round trip survive the boundary.
 
+The universe holds no type a program cannot name (Reflect030.md, The
+descriptor model): a program that imports every public module of the
+standard library lists its universe, and a second program must name each
+library type of that list with `nameof` through a public import or a public
+alias. No seal of the library has a public alias, which would make it
+nameable.
+
 Usage: reflect.py <neura>
 """
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,6 +29,10 @@ import unittest
 
 NEURA = pathlib.Path(sys.argv[1]).resolve()
 PROGRAMS = pathlib.Path(__file__).resolve().parent / 'programs'
+STDLIB = pathlib.Path(__file__).resolve().parents[2] / 'stdlib'
+# Std.DynamicForeign and the modules over it cannot share an image with tasks
+# (E0604), so they are walked in a program of their own.
+FOREIGN = ('Std.DynamicForeign', 'Std.Reflect.Ffi')
 
 LIBRARY = '''
 export let Accounts = module (
@@ -68,6 +80,84 @@ APP_EXPECTED = ('{"owner":{"name":"Ada","age":36},"total":12,"pin":"<redacted>"}
 def run(*arguments, cwd=None):
     return subprocess.run([str(NEURA), *arguments], capture_output=True, text=True, timeout=300, cwd=cwd,
                           env={'NEURA_GPU': 'off', 'PATH': '/usr/bin:/bin'})
+
+
+def module_path(name):
+    """The file of a module name, as the source loader maps it."""
+    out, component = [], 0
+    for i, c in enumerate(name):
+        if c == '.':
+            out.append('/')
+            component = i + 1
+        elif c.isupper():
+            followed = i + 1 < len(name) and name[i + 1].islower()
+            if i > component and (not name[i - 1].isupper() or followed) and name[i - 1] != '_':
+                out.append('-')
+            out.append(c.lower())
+        else:
+            out.append('-' if c == '_' else c)
+    return ''.join(out) + '.nra'
+
+
+def module_name(path):
+    """std/core/string-builder.nra is Std.Core.StringBuilder."""
+    return '.'.join(''.join(word[:1].upper() + word[1:] for word in part.split('-'))
+                    for part in path[:-len('.nra')].split('/'))
+
+
+def internal_path(path):
+    parts = path.split('/')
+    return 'internal' in parts[:-1] or parts[-1] == 'internal.nra'
+
+
+def public_modules():
+    """Every module a program can import (E0702 refuses the others)."""
+    names = []
+    for file in sorted((STDLIB / 'std').rglob('*.nra')):
+        path = file.relative_to(STDLIB).as_posix()
+        name = module_name(path)
+        if not internal_path(path) and module_path(name) == path:
+            names.append(name)
+    return names
+
+
+def public_aliases():
+    """(module, declaration) -> (module, alias) for each exported alias of a public module."""
+    result = {}
+    for file in (STDLIB / 'std').rglob('*.nra'):
+        path = file.relative_to(STDLIB).as_posix()
+        if internal_path(path):
+            continue
+        text = file.read_text(encoding='utf-8')
+        imports = dict(re.findall(r'^let (\w+) = import:([\w.]+);', text, re.M))
+        for alias, binding, name in re.findall(r'^\s+export let (\w+) = (\w+)\.(\w+);', text, re.M):
+            if binding in imports:
+                result.setdefault((imports[binding], name), (module_name(path), alias))
+    return result
+
+
+BUILTIN_NAMES = {'func', 'void', 'any', 'class', 'nil', 'list', 'string', 'bool', 'int8', 'int16', 'int32', 'int64',
+                 'uint8', 'uint16', 'uint32', 'uint64', 'float16', 'bfloat16', 'float32', 'float64'}
+
+def public_names():
+    """The names of the exported declarations of the public modules."""
+    names = set()
+    for file in (STDLIB / 'std').rglob('*.nra'):
+        if not internal_path(file.relative_to(STDLIB).as_posix()):
+            names.update(re.findall(r'export let(?:\.\w+)? (\w+)\b', file.read_text(encoding='utf-8')))
+    return names
+
+
+WALK = '''
+export let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        for (let i: int = 0; i < registry.count(); i++) {
+            console.print_line(registry.at(i).identity);
+        }
+        return program.ExitCode.Ok;
+    };
+);
+'''
 
 
 class ReflectBoundaryTests(unittest.TestCase):
@@ -125,6 +215,64 @@ class ReflectBoundaryTests(unittest.TestCase):
                     result = run('run', image.name, cwd=directory)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout, APP_EXPECTED)
+
+    def test_the_universe_holds_only_types_a_program_can_name(self):
+        modules = public_modules()
+        self.assertGreater(len(modules), 300)
+        aliases = public_aliases()
+        exported = public_names()
+        groups = [[m for m in modules if not m.startswith(FOREIGN)], [m for m in modules if m.startswith(FOREIGN)]]
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = pathlib.Path(scratch)
+            for index, group in enumerate(groups):
+                walk = directory / f'walk{index}.nra'
+                walk.write_text('let console = import:Std.Io.Console;\nlet program = import:Std.Program;\n'
+                                'let registry = import:Std.Reflect.Core.TypeRegistry;\n' +
+                                ''.join(f'let m{i} = import:{m};\n' for i, m in enumerate(group)) + WALK)
+                image = directory / f'walk{index}.nvr'
+                result = run('build', str(walk), '-o', str(image))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                result = run('run', str(image))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                # Every library type, named through a public import: a generic
+                # instance by its generic declaration, a declaration of an
+                # internal module through the public alias that re-exports it.
+                imports, lines = {}, []
+                for identity in result.stdout.splitlines():
+                    if '@std/' not in identity:
+                        continue
+                    qualified, path = identity.split(':', 1)[1].rsplit('@std/', 1)
+                    parts = qualified.split('<', 1)[0].split('.')
+                    module = module_name(path)
+                    if internal_path(path):
+                        found = aliases.get((module, parts[1])) if len(parts) > 1 else None
+                        self.assertIsNotNone(found, f'{identity}: no public name')
+                        if found is None:
+                            continue
+                        module, parts = found[0], [None, found[1]] + parts[2:]
+                    binding = imports.setdefault(module, f'm{len(imports)}')
+                    lines.append(f'let n{len(lines)} = nameof({binding}.{".".join(parts[1:])}); // {identity}\n')
+                self.assertGreater(len(lines), 30 if index else 500)
+                # A function type has no declaration of its own, and the types
+                # it names need not be in the universe: each must be the name
+                # of an exported declaration of a public module.
+                for identity in result.stdout.splitlines():
+                    if identity.startswith('12:'):
+                        for word in set(re.findall(r'[A-Za-z_]\w*', identity[3:])) - BUILTIN_NAMES:
+                            self.assertIn(word, exported, identity)
+                names = directory / f'names{index}.nra'
+                names.write_text(''.join(f'let {b} = import:{m};\n' for m, b in imports.items()) + ''.join(lines))
+                result = run('check', str(names))
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_no_seal_has_a_public_alias(self):
+        seals = 0
+        for file in (STDLIB / 'std').rglob('*.nra'):
+            text = file.read_text(encoding='utf-8')
+            seals += len(re.findall(r'^\s+let Seal = enum', text, re.M))
+            self.assertNotRegex(text, r'export let \w+ = (\w+\.)?Seal\s*;', file.as_posix())
+            self.assertNotRegex(text, r'export let Seal\b', file.as_posix())
+        self.assertGreaterEqual(seals, 8)
 
 
 if __name__ == '__main__':

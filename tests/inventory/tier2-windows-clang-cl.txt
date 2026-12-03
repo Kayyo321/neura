@@ -191,6 +191,7 @@ nir-core-roundtrip
 nir-corpus-subset
 parallel-step-clamp
 parallel-heap-clamp
+nir-visibility-routes
 nvm-wait-source
 parameters-equivalence
 parser-css-stylesheets
