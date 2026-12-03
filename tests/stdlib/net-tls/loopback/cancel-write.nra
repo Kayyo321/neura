@@ -1,13 +1,17 @@
 // A cancelled overlapped TLS write ends its stream, driven by
 // tests/stdlib/net-tls/loopback.py with CERT KEY. The driver's client
 // completes the handshake and then reads nothing. A task adopts the
-// connection and writes 8 MiB, which the full socket holds up until the
-// scope's deadline cancels the write. The task returns the stream, and the
+// connection, builds 8 MiB of data, says so on a channel and writes the
+// data, which the full socket holds up until the scope's deadline cancels
+// the write. The deadline is set only once the task has said so: set
+// before, it could pass while the data was built on a slow runner, and the
+// write was then issued already cancelled and never waited on the socket. The task returns the stream, and the
 // main task, which nothing cancels, reads from it: the read reports the
 // error that ended the stream, Cancelled. The driver records the run and
 // replays it, so the trace holds an error 15 answer to a read the run never
 // cancelled, after a cancel of a write on the same stream.
 let accepted = import:Std.Net.AcceptedConnection;
+let channels = import:Std.Concurrent.Channel;
 let acceptors = import:Std.Net.Tls.TlsAcceptor;
 let config = import:Std.Net.Tls.TlsConfig;
 let console = import:Std.Io.Console;
@@ -23,14 +27,16 @@ let describe = func(failure: errors.Error) -> string => match (failure) {
     _ => "other",
 };
 
-// Adopts the connection and writes until the write ends; returns the stream
-// and how the write ended.
-let write_all = func(connection: accepted.AcceptedConnection) -> result.Result<[streams.TlsStream, string]> {
+// Adopts the connection, builds the data, says so on `ready` and writes
+// until the write ends; returns the stream and how the write ended.
+let write_all = func(connection: accepted.AcceptedConnection, ready: channels.Sender<string>)
+        -> result.Result<[streams.TlsStream, string]> {
     last stream = streams.adopt(connection)?;
     let data: uint8[list] = new;
     for (let i = 0; i < 8388608; i = i + 1) {
         data.append(120);
     }
+    ready.send("writing");
     last outcome = match (stream.write(data)) {
         result.Result.Ok(_) => "written",
         result.Result.Err(failure) => describe(failure),
@@ -38,11 +44,14 @@ let write_all = func(connection: accepted.AcceptedConnection) -> result.Result<[
     return result.Result<[streams.TlsStream, string]>.Ok([stream, outcome]);
 };
 
-// Runs write_all in a task of a scope that cancels it after 1.5 seconds.
+// Runs write_all in a task of a scope that cancels it 1.5 seconds after the
+// task has built its data.
 let write_cancelled = func(connection: accepted.AcceptedConnection) -> result.Result<[streams.TlsStream, string]> {
+    let [ready, readied, _] = channels.open<string>(1);
     scope (writing) {
+        last writer = spawn write_all(connection, ready);
+        let _ = readied.receive();
         writing.cancel_after(duration.of_millis(1500))?;
-        last writer = spawn write_all(connection);
         return writer.join();
     }
 };

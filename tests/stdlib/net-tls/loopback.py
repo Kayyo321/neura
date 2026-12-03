@@ -238,17 +238,39 @@ def ending_error_replays(neura, certificate, key, root):
     print("PASS ending-error: a read after a cancelled write answers 15, and the recorded run replays")
 
     # Without the cancel: the scope's deadline never expires, the write completes, and the read's 15 has no
-    # cancel on its stream before it.
-    write = answer_line(lines, "neura.net.tls.write_overlapped")
-    assert lines[write] == "error 15", lines[write][:80]
-    lines[write] = "ok 8388608"
-    lines = [line for line in lines if not line.startswith("clock ")]
-    lines = [line.removesuffix(" cancelled") if line.startswith("deliver ") else line for line in lines]
+    # cancel on its stream before it. The records are found by what they are: the write by its service, its
+    # answer as the line after it, its delivery by its request number, and the one clock reading.
+    requests = [index for index, line in enumerate(lines) if line.startswith("request ")]
+    number, request = next((number, index) for number, index in enumerate(requests)
+                           if lines[index].startswith("request neura.net.tls.write_overlapped "))
+    issued = int(lines[request].split(" tick ")[1].split()[0])
+    clocks = [index for index, line in enumerate(lines) if line.startswith("clock ")]
+    deliveries = [index for index, line in enumerate(lines)
+                  if line.startswith("deliver ") and line.split()[2] == str(number)]
+
+    def shown(indexes):
+        return "\n".join(line if len(line) <= 120 else line[:50] + " ... " + line[-60:]
+                         for line in (lines[index] for index in indexes))
+
+    # The write must have waited on the socket when the deadline passed: its delivery, cancelled, follows the
+    # one clock reading, at a tick no earlier than the write's. A write issued after the deadline had passed
+    # was cancelled at once, and without the reading its delivery would come before the write is issued.
+    context = shown([request, request + 1] + clocks + deliveries)
+    assert len(clocks) == 1 and len(deliveries) == 1, context
+    clock_tick = int(lines[clocks[0]].split()[1])
+    assert lines[deliveries[0]].endswith(" cancelled") and issued <= clock_tick, context
+    assert lines[request + 1] == "error 15", context
+    lines[request + 1] = "ok 8388608"
+    lines[deliveries[0]] = lines[deliveries[0]].removesuffix(" cancelled")
     lines = [line.replace('["write: Cancelled"]', '["write: written"]') for line in lines]
+    del lines[clocks[0]]
     edited = root / "cancel-write-edited.trace"
     edited.write_text("\n".join(lines) + "\n")
     refused = replay(image, edited)
-    assert refused.returncode != 0 and never_cancelled + " at tick" in refused.stderr, refused.stderr
+    assert refused.returncode != 0 and never_cancelled + " at tick" in refused.stderr, \
+        (refused.stderr, "the edited trace's write, answer, deliveries and clock readings:",
+         shown([index for index, line in enumerate(lines)
+                if index in (request, request + 1) or line.startswith(("deliver ", "clock "))]))
     print("PASS ending-error: a read answered 15 with no cancel on its stream before it is refused")
 
     image, trace, output = record("adopt-read", lambda connection: connection.sendall(b"ping"))
