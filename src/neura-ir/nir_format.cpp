@@ -391,14 +391,18 @@ public:
             symbol(item, version);
         }
         count(program.bodies.size());
+        // A node without a span (generated code) is reported at its owner,
+        // never at the last symbol written.
         for (const auto& body : program.bodies) {
             reference(body.owner);
+            near_ = owner_span(program, body.owner);
             nodes(body.instructions, 0);
         }
         if (version >= 6) {
             count(program.static_constants.size());
             for (const auto& constant : program.static_constants) {
                 reference(constant.field);
+                near_ = owner_span(program, constant.field);
                 node(constant.value, 0);
             }
         }
@@ -502,6 +506,13 @@ private:
         for (const auto& child : tree.terms) law_paths(child);
         if constexpr (requires { tree.proofs; })
             for (const auto& child : tree.proofs) law_paths(child);
+    }
+
+    // The span of the symbol that owns a body or a static constant, or an
+    // empty span when it has none. A diagnostic at an empty span has no
+    // location line in the human format and ":1:1" in the short one.
+    static Span owner_span(const IrProgram& program, SymbolId owner) {
+        return owner < program.symbols.size() ? program.symbols[owner].span : Span{};
     }
 
     // Each recursive writer below takes the depth at which the reader meets

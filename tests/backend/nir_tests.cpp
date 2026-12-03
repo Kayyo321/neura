@@ -354,6 +354,33 @@ NEURA_TEST(nir, corrupt_files_are_rejected) {
         check(error.code() == "E0811", std::string("expected E0811, got: ") + error.what());
     }
 
+    // Nodes without spans, as generated code has, are reported at the span of
+    // the body's owner, not at the last symbol written before the bodies.
+    {
+        auto program = blocks(1025, "B");
+        program.symbols[0].span = {"owner.nra", 3, 5, 20, 1};
+        auto later = program.symbols[0];
+        later.name = "g";
+        later.span = {"later.nra", 9, 1, 80, 1};
+        program.symbols.push_back(later);
+        try {
+            (void)write_nir(program);
+            fail("1,025 nested blocks without spans were written");
+        } catch (const Diagnostic& error) {
+            check(error.code() == "E0811", std::string("expected E0811, got: ") + error.what());
+            check(error.span.file == "owner.nra" && error.span.line == 3,
+                  "spanless nodes are reported at their owner, not at " + error.span.file);
+        }
+        // An owner without a span gives an empty span, not another symbol's.
+        program.symbols[0].span = {};
+        try {
+            (void)write_nir(program);
+            fail("1,025 nested blocks without spans were written");
+        } catch (const Diagnostic& error) {
+            check(error.span.file.empty(), "an owner without a span gives no location, not " + error.span.file);
+        }
+    }
+
     // The reader refuses a file nested deeper than the writer writes. It is
     // made by repeating one level of a written chain: a run of identical
     // block prefixes, and the run of zero counts after the innermost block.
