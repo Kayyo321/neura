@@ -77,6 +77,15 @@ else()
 endif()
 configure_file(src/cli/version.hpp.in "${CMAKE_CURRENT_BINARY_DIR}/generated/neura/version.hpp" @ONLY)
 
+# With AddressSanitizer, tell it which part of a list buffer holds elements
+# (docs/design/MemorySafety031.md, gap 6); the Tier 3 native code and its
+# interpreter write a list's count themselves, so such a run needs --jit=off
+# and NEURA_TIER3=off. Off by default and in every release build.
+option(NEURA_HEAP_ANNOTATE_LISTS "Mark the spare capacity of NVM list buffers as unaddressable under AddressSanitizer (run with --jit=off and NEURA_TIER3=off)" OFF)
+if(NEURA_HEAP_ANNOTATE_LISTS)
+    add_compile_definitions(NEURA_HEAP_ANNOTATE_LISTS=1)
+endif()
+
 # Under AddressSanitizer the NVM heap (src/nvm/heap.hpp) takes every entry
 # from operator new, so that the sanitizer checks each one. This option
 # keeps its size-class pool instead, to check the pool's own code; it has no

@@ -35,6 +35,18 @@
 #include <sanitizer/asan_interface.h>
 #endif
 
+// NEURA_HEAP_ANNOTATE_LISTS (the CMake option of that name, ASan builds only):
+// tell AddressSanitizer which part of a list's buffer holds elements, with
+// __sanitizer_annotate_contiguous_container, so that an access in the spare
+// capacity [count, capacity) is reported as a container overflow. Only the
+// heap writes a list's count, so only the heap annotates. Machine code and the
+// Tier 3 interpreter's inline append write it themselves, and would leave the
+// annotation behind the count: run with NEURA_TIER3=off and --jit=off (the
+// Tier 3 interpreter returns to this heap's append under the option).
+#if defined(NEURA_HEAP_ANNOTATE_LISTS) && !defined(NEURA_HEAP_ADDRESS_SANITIZER)
+#undef NEURA_HEAP_ANNOTATE_LISTS
+#endif
+
 // The element accessors are inlined into the executor's state operations;
 // widening and list growth, which are rare, are kept out of them.
 #if defined(__GNUC__) || defined(__clang__)
@@ -334,6 +346,7 @@ public:
         if (!fits(bits, item.array.head.storage)) widen(ref);
         if (item.array.head.count == item.capacity) grow(item);
         const auto width = item.array.head.storage;
+        annotate_list(item, item.array.head.count, item.array.head.count + 1);
         store(bits, item.array.data + item.array.head.count * static_cast<std::size_t>(width), width);
         ++item.array.head.count;
         ++item.version;
@@ -354,6 +367,7 @@ public:
 #ifndef NEURA_WASM_RUNTIME
             if (item.array.head.count == item.capacity) grow(item);
 #endif
+            annotate_list(item, item.array.head.count, item.array.head.count + 1);
             store(bits, item.array.data + item.array.head.count * 8, ElementWidth::W8);
             ++item.array.head.count;
         }
@@ -369,6 +383,7 @@ public:
         const auto end = length + count * words.size();
         if (end > item.capacity) grow(item, end);
         const auto width = item.array.head.storage;
+        annotate_list(item, length, end);
         auto* dest = item.array.data + length * static_cast<std::size_t>(width);
         if (width == ElementWidth::W1) {
             std::memset(dest, static_cast<int>(words.front() & 0xffU), count);
@@ -397,6 +412,7 @@ public:
         const auto length = static_cast<std::size_t>(item.array.head.count);
         const auto end = length + count;
         if (end > item.capacity) grow(item, end);
+        annotate_list(item, length, end);
         auto* dest = item.array.data + length;
         dest[0] = first;
         const auto* bytes = kind(source) == EntryKind::List
@@ -412,6 +428,7 @@ public:
         auto& item = list(ref);
         const auto after = static_cast<std::size_t>(item.array.head.count) - first - words;
         if (after != 0) std::memmove(item.array.data + first * 8, item.array.data + (first + words) * 8, after * 8);
+        annotate_list(item, item.array.head.count, item.array.head.count - words);
         item.array.head.count -= words;
         ++item.version;
     }
@@ -422,6 +439,7 @@ public:
         const auto w = static_cast<std::size_t>(item.array.head.storage);
         const auto after = static_cast<std::size_t>(item.array.head.count) - index - 1;
         if (after != 0) std::memmove(item.array.data + index * w, item.array.data + (index + 1) * w, after * w);
+        annotate_list(item, item.array.head.count, item.array.head.count - 1);
         --item.array.head.count;
         ++item.version;
     }
@@ -1370,6 +1388,37 @@ private:
         return item;
     }
 
+    // Tells AddressSanitizer that a list buffer of `capacity` elements of
+    // `width` bytes holds `from` elements and will now hold `to`: the elements
+    // below `to` are addressable and the rest of the buffer is not. A buffer
+    // that is new, or about to be freed, is addressable throughout, which is
+    // `capacity` elements. The buffer starts and ends on eight bytes.
+    static void annotate_list(const unsigned char* data, std::size_t capacity, std::size_t width, std::size_t from,
+                              std::size_t to) {
+#if defined(NEURA_HEAP_ANNOTATE_LISTS)
+        // The sanitizer's granule is eight bytes, and a buffer of narrow
+        // elements may end inside one: the last partial granule stays
+        // addressable.
+        const auto end = capacity * width / 8 * 8;
+        const auto old_mid = std::min(from * width, end);
+        const auto new_mid = std::min(to * width, end);
+        if (end == 0 || old_mid == new_mid) return;
+        __sanitizer_annotate_contiguous_container(data, data + end, data + old_mid, data + new_mid);
+#else
+        static_cast<void>(data);
+        static_cast<void>(capacity);
+        static_cast<void>(width);
+        static_cast<void>(from);
+        static_cast<void>(to);
+#endif
+    }
+
+    // The same for the buffer of `item` as it is: `from` elements to `to`.
+    static void annotate_list(const ListEntry& item, std::size_t from, std::size_t to) {
+        annotate_list(item.array.data, static_cast<std::size_t>(item.capacity),
+                      static_cast<std::size_t>(item.array.head.storage), from, to);
+    }
+
     // A new array (inline) or list (with a buffer of at least `length`
     // elements) of `length` elements stored at `storage`, not yet written.
     ArrayEntry* new_collection(EntryKind kind, std::uint32_t type, ElementWidth declared, ElementWidth storage,
@@ -1389,6 +1438,7 @@ private:
             item->array.head = {kind, 0, declared, storage, type, length};
             item->array.data = data;
             item->capacity = bytes / w;
+            annotate_list(*item, item->capacity, length);
             return &item->array;
         }
         auto* item = new (blocks_.allocate(inline_bytes(length, storage))) ArrayEntry{};
@@ -1409,7 +1459,11 @@ private:
         auto* data = static_cast<unsigned char*>(blocks_.allocate(detail::allocation_bytes(capacity, 8)));
         const auto s = static_cast<std::size_t>(from);
         for (std::size_t i = 0; i < length; ++i) store(load(item.data + i * s, from), data + i * 8, ElementWidth::W8);
-        if (is_list) blocks_.deallocate(item.data, capacity * s);
+        if (is_list) {
+            annotate_list(item.data, capacity, s, length, capacity);
+            annotate_list(data, capacity, 8, capacity, length);
+            blocks_.deallocate(item.data, capacity * s);
+        }
         item.head.flags &= static_cast<std::uint8_t>(~inline_flag);
         item.data = data;
         item.head.storage = ElementWidth::W8;
@@ -1430,9 +1484,11 @@ private:
         auto* data = static_cast<unsigned char*>(blocks_.allocate(bytes));
         const auto length = static_cast<std::size_t>(item.array.head.count);
         if (length != 0) std::memcpy(data, item.array.data, length * w);
+        annotate_list(item.array.data, capacity, w, length, capacity);
         blocks_.deallocate(item.array.data, capacity * w);
         item.array.data = data;
         item.capacity = bytes / w;
+        annotate_list(item, item.capacity, length);
     }
 
     // Makes sure the page of handle last_handle() + 1 exists, before the
@@ -1481,6 +1537,7 @@ private:
             return;
         case EntryKind::List: {
             auto* l = reinterpret_cast<ListEntry*>(item);
+            annotate_list(*l, static_cast<std::size_t>(item->count), static_cast<std::size_t>(l->capacity));
             blocks_.deallocate(l->array.data,
                                static_cast<std::size_t>(l->capacity) * static_cast<std::size_t>(item->storage));
             blocks_.deallocate(item, sizeof(ListEntry));

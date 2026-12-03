@@ -237,6 +237,7 @@ compare_builds("${programs}/values.nra" - "a,b,c" "a,b,c,d,e,f")
 compare_builds("${programs}/inlining.nra" - "a1b2-c3" "zz9,x" "0123456789abc")
 # Argument counts 1, 2, 3, 6, 7, and 8 select each case with operands that
 # fit and that overflow.
+compare_builds("${programs}/fields.nra" - "a,b" "a,b,c,d")
 compare_builds("${programs}/traps.nra" a "a,b" "a,b,c" "a,b,c,d,e,f" "a,b,c,d,e,f,g" "a,b,c,d,e,f,g,h")
 file(GLOB backend_programs "${SOURCE_DIR}/tests/backend/programs/*.nra")
 list(SORT backend_programs)

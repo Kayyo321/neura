@@ -1005,7 +1005,11 @@ void TaskAnalysis::check_tags() const {
         }
         return false;
     };
-    const auto not_task_safe = [&](const Span& at, std::string subject, const Unsafe& reason) {
+    // `tag` is the #ThreadSafe tag of `function`. When the tag is in library code, the error is reported at the user's
+    // call of the function, so that it points at code the user can change, and the tag is a secondary label.
+    const auto not_task_safe = [&](const Span& tag, SymbolId function, std::string subject, const Unsafe& reason) {
+        const auto at = user_site(function, tag);
+        const bool at_call = at.file != tag.file || at.offset != tag.offset;
         std::vector<std::pair<SymbolId, Span>> hops;
         for (const auto& [callee, span] : reason.calls) {
             if (symbol(callee).name == "$invoke" || symbol(callee).kind != SymbolKind::Function) continue;
@@ -1014,11 +1018,21 @@ void TaskAnalysis::check_tags() const {
         auto text = std::move(subject) + " is not task-safe: ";
         text += hops.empty() ? "it " + reason.operation
                              : "it reaches '" + symbol(hops.back().first).name + "', which " + reason.operation;
-        auto error = Diagnostic(at, std::move(text)).with_code("E0608").label("#ThreadSafe promises task safety");
+        auto error = Diagnostic(at, std::move(text)).with_code("E0608")
+            .label(at_call ? "calls a #ThreadSafe function that is not task-safe" : "#ThreadSafe promises task safety");
+        if (at_call) error.label(tag, "#ThreadSafe promises task safety");
         for (const auto& [callee, span] : hops) error.label(span, "calls '" + symbol(callee).name + "'");
         error.label(reason.span, reason.operation + " here");
         error.note("`neura check --task-safety` reports for every function whether it is task-safe, and why not");
-        error.help("remove #ThreadSafe, or remove the use of shared state");
+        // The tag is in the library when the error is at the call: the program can only change the function it
+        // labels. Function values are judged by their type (Concurrency 5.2), so that function need not be the one
+        // given at this call.
+        if (at_call) {
+            error.help("remove the use of shared state from the function labelled above; every function value of "
+                       "the same type is checked together, so it may be one that is not passed at this call");
+        } else {
+            error.help("remove #ThreadSafe, or remove the use of shared state");
+        }
         return error;
     };
     for (SymbolId id = 0; id < program_.symbols.size(); ++id) {
@@ -1027,7 +1041,7 @@ void TaskAnalysis::check_tags() const {
         if (!tag || in_template(id)) continue;
         if (item.kind == SymbolKind::Function) {
             if (const auto reason = unsafe(id)) {
-                throw not_task_safe(*tag, "#ThreadSafe function '" + item.name + "'", *reason);
+                throw not_task_safe(*tag, id, "#ThreadSafe function '" + item.name + "'", *reason);
             }
             continue;
         }
@@ -1056,8 +1070,8 @@ void TaskAnalysis::check_tags() const {
             const auto& function = symbol(member);
             if (function.kind != SymbolKind::Function || function.owner != id || !function.exported) continue;
             if (const auto reason = unsafe(member)) {
-                throw not_task_safe(*tag, "method '" + function.name + "' of #ThreadSafe class '" + item.name + "'",
-                                    *reason);
+                throw not_task_safe(*tag, member,
+                                    "method '" + function.name + "' of #ThreadSafe class '" + item.name + "'", *reason);
             }
         }
     }
