@@ -2651,7 +2651,7 @@ if(BUILD_TESTING AND NEURA_SDK)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-tls/dtls-loopback.py"
             --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}")
         set_tests_properties(stdlib-net-dtls-loopback PROPERTIES TIMEOUT 180)
-        # QUIC handles shared between tasks (lane net-a A1-0): the provider
+        # QUIC handles shared between tasks: the provider
         # through the driver, then a program recorded and replayed.
         add_executable(neura_quic_provider_tests tests/host-standalone/quic-provider.cpp)
         target_link_libraries(neura_quic_provider_tests PRIVATE neura_nvm)

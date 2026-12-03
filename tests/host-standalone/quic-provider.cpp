@@ -1,4 +1,4 @@
-// The QUIC provider of lane net-a milestone A1-0 (src/nvm/quic_provider.cpp),
+// The QUIC provider (src/nvm/quic_provider.cpp),
 // driven through the real PendingRequests driver: both peers in one process
 // over loopback. Registered with CTest as host-quic-provider in TLS builds;
 // argv[1] is the pinned openssl command, used to make a certificate.
@@ -229,7 +229,7 @@ int main(int argc, char** argv) {
         assert(accepted.success && as_int64(accepted.value.elements.at(0)) == stream);
         std::cout << "PASS a completed write reaches the peer while only the peer waits\n";
 
-        // Check 1 of A1-0 at the driver: an accept_stream and reads on two
+        // At the driver: an accept_stream and reads on two
         // streams are pending at once; the client then makes all three ready
         // before the driver checks again, and one check completes all three.
         const auto second_open = f.now("open_stream", {number(client), scalar(1)});
@@ -382,8 +382,8 @@ int main(int argc, char** argv) {
         std::cout << "PASS stream_read version 2 fills under one timeout, marks the FIN, and answers a prefix it "
                      "consumed before its timeout or a cancel\n";
 
-        // finish waits until the peer acknowledged every byte, or its deadline
-        // (RULINGS-06, bug 3): acknowledged true for a small write the peer's
+        // finish waits until the peer acknowledged every byte, or its
+        // deadline: acknowledged true for a small write the peer's
         // transport acknowledges; false when the data cannot all be sent
         // within the deadline because the peer's window is closed.
         const auto acked_open = f.now("open_stream", {number(client), scalar(1)});
@@ -454,7 +454,7 @@ int main(int argc, char** argv) {
             assert(quiet_handshake < 40 && !f.done.contains(stalled_accept));
 
             // A good client meanwhile is accepted although the stalled one is
-            // still in its handshake (RULINGS-06, bug 2).
+            // still in its handshake.
             const auto good = f.start("connect", {text("127.0.0.1"), int32_value(second_port), number(10 * seconds),
                                                    text("localhost"), texts({"spike"}), text(cert), number(30 * seconds), int32_value(1200), text(""), text(""), text("")});
             const auto good_client = first_int(f.take(good));
@@ -468,7 +468,7 @@ int main(int argc, char** argv) {
             std::cout << "PASS a good client is accepted while a stalled client is still in its handshake\n";
 
             // Closing the endpoint while one of its connections is closing and
-            // an accept is pending (RULINGS-06, bug 1): the closing connection
+            // an accept is pending: the closing connection
             // keeps the shared socket until it ends, the accept is refused.
             const auto closing = f.start("close", {number(good_server), number(3), text("bye"), number(2 * seconds)});
             const auto waiting = f.start("accept", {number(second_endpoint), number(10 * seconds)});
@@ -550,7 +550,7 @@ int main(int argc, char** argv) {
     }
     {
         // Session tickets and resumption without early data, and the peer
-        // address both sides report (A1, RULINGS-06).
+        // address both sides report.
         Fixture f;
         const auto listened = f.now("listen", {text("127.0.0.1"), int32_value(0), text(cert), text(key),
                                                texts({"spike"}), number(30 * seconds), int32_value(1200), text("")});
