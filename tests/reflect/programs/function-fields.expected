@@ -1,2 +1,4 @@
 Button Go
+press dynamic false, label dynamic true
+handler invocable false
 actions 2

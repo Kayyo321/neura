@@ -633,6 +633,9 @@ private:
     // Whether dynamic code can hold a value of `type`: an any, or a type of the
     // universe that is held directly or has a box.
     bool usable(const IrType& type) const {
+        // A function value is never held (E0492): its fields read as
+        // "not dynamic", and calls that take or give one are not invocable.
+        if (function_type(type)) return false;
         const auto k = ord_or_any(type);
         if (k == -2) return true;
         if (k < 0) return false;
@@ -644,6 +647,10 @@ private:
         return type.kind == TypeKind::Object && valid(type.symbol) &&
                symbol(type.symbol).name.starts_with("$signature");
     }
+
+    // Whether a dynamic read of a field or element of `type` has an arm: a
+    // usable type, or a function type, whose read traps naming it (pack).
+    bool readable(const IrType& type) const { return usable(type) || function_type(type); }
 
     bool boxed(const IrType& type) const {
         if (type.kind == TypeKind::Object) return false;
@@ -1321,7 +1328,7 @@ private:
                 std::vector<IrNode> statements;
                 statements.push_back(initialize(held, std::move(object)));
                 for (std::size_t i = 0; i < members.size(); ++i) {
-                    if (!usable(members[i].type)) continue;
+                    if (!readable(members[i].type)) continue;
                     const auto selected = binary("==", load(get.parameters[2]), integer(static_cast<std::int64_t>(i)));
                     if (!members[i].exported) {
                         statements.push_back(branch(selected, {trap("reflection: field " + members[i].name + " of " +
@@ -1433,7 +1440,7 @@ private:
                 length_arms.emplace_back(k, unpack_then(length_source, k, length.id, [&](IrNode value) {
                     return std::vector<IrNode>{ret(with(make(IrOp::Length, span_, int_type), {std::move(value)}))};
                 }, mismatch, false));
-                if (usable(element_type))
+                if (readable(element_type))
                     element_arms.emplace_back(k, unpack_then(element_source, k, element.id, [&](IrNode value) {
                         auto index = with(make(IrOp::Index, span_, element_type), {std::move(value), load(element.parameters[2])});
                         return std::vector<IrNode>{ret(pack(std::move(index), element_type, element.id))};
@@ -1445,7 +1452,7 @@ private:
                     std::vector<IrNode> statements;
                     statements.push_back(initialize(held, std::move(value)));
                     for (std::size_t i = 0; i < type.arguments.size(); ++i) {
-                        if (!usable(type.arguments[i])) continue;
+                        if (!readable(type.arguments[i])) continue;
                         auto project = with(make(IrOp::Project, span_, type.arguments[i]), {load(held)});
                         project.text = std::to_string(i);
                         statements.push_back(branch(binary("==", load(element.parameters[2]), integer(static_cast<std::int64_t>(i))),
@@ -1473,7 +1480,7 @@ private:
                              // Boxing a payload can add a local and move the symbol table.
                              const auto payloads = symbol(v).payload_types;
                              for (std::size_t j = 0; j < payloads.size(); ++j) {
-                                 if (!usable(payloads[j])) continue;
+                                 if (!readable(payloads[j])) continue;
                                  auto project = with(make(IrOp::EnumProject, span_, payloads[j]), {load(held)});
                                  project.symbol = v;
                                  project.text = std::to_string(j);
@@ -1782,7 +1789,9 @@ private:
             if (k == -2) {
                 result = std::move(args.front());
             } else {
-                if (k < 0 || !usable(target))
+                // A function type is never held, so its unpacking traps as a
+                // mismatch, as it did before such types became unusable.
+                if (k < 0 || !readable(target))
                     throw Diagnostic(span, "this type cannot be held dynamically").with_code("E1301");
                 result = call_function(unpacker(k), {std::move(args.front())});
             }
