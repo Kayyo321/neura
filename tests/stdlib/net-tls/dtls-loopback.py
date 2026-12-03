@@ -553,15 +553,26 @@ def reduced_openssl_server(runner, openssl, certificates):
         client.send()
         # s_server stops after the handshake (its standard input is at end of file), so its closing
         # datagram can arrive before or after the ping: either a datagram after READY or the client
-        # reporting the closed connection is its answer.
+        # reporting the closed connection is its answer. The peer prints "ERROR <code>" for a failed
+        # exchange, and the only acceptable one is the closed connection (the code of dtls-peer.nra's
+        # "peer closed before a message"): any other error fails with the client's diagnostic.
+        closed = "ERROR test.dtls.closed"
         limit = time.monotonic() + WAIT
-        while (relay.snapshot()["events"].get("packets-1", 0) <= before
-               and not any(line.startswith("ERROR ") for line in client.output["stdout"])):
+        while True:
+            errors = [line for line in client.output["stdout"] if line.startswith("ERROR ")]
+            assert all(line == closed for line in errors), ("the client failed after the handshake", errors,
+                                                           client.diagnostic())
+            if relay.snapshot()["events"].get("packets-1", 0) > before:
+                answer = "datagram"
+                break
+            if errors:
+                answer = "close"
+                break
             assert time.monotonic() < limit, ("s_server sent nothing after the handshake", client.diagnostic())
             time.sleep(0.1)
         printed = any(wire_text("ping-one").rstrip("\n") in line for line in server.output["stdout"])
-    print(f"PASS openssl-server-handshake-and-answer (the ping was {'printed' if printed else 'not printed'})",
-          flush=True)
+    print(f"PASS openssl-server-handshake-and-answer (answered by {answer}; the ping was "
+          f"{'printed' if printed else 'not printed'})", flush=True)
 
 
 def reduced_openssl_client(runner, openssl, certificates):
