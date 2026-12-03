@@ -86,6 +86,14 @@ class Server {
                     }
                     if (!incoming)
                         break;
+                    if (const auto problem = invalid_request(*incoming)) {
+                        // JSON-RPC's invalid request. A response is never
+                        // answered: this server sends no requests, so none
+                        // is awaited, and it is dropped.
+                        if (*problem != Invalid::Response)
+                            reply_error(request_id(*incoming), -32600, "Invalid request: " + invalid_text(*problem));
+                        continue;
+                    }
                     const auto method = (*incoming)["method"].string();
                     std::unique_lock lock(input_mutex_);
                     if (method == "$/cancelRequest") {
@@ -223,6 +231,41 @@ class Server {
     std::map<std::string, std::int64_t> published_;
     std::map<std::string, std::set<std::string>> dependencies_;
     std::map<std::string, std::map<std::string, Json>> diagnostic_reports_;
+    // Why a whole JSON message is not a request or notification this server
+    // can take (JSON-RPC 2.0, section 4); the reader answers -32600.
+    enum class Invalid { NotObject, Batch, NoMethod, MethodNotString, BadId, Response };
+    static std::optional<Invalid> invalid_request(const Json &message) {
+        if (message.is_array())
+            return Invalid::Batch;
+        if (!message.is_object())
+            return Invalid::NotObject;
+        if (!message.contains("method"))
+            return message.contains("result") || message.contains("error") ? Invalid::Response : Invalid::NoMethod;
+        if (!message["method"].is_string())
+            return Invalid::MethodNotString;
+        const auto &id = message["id"];
+        if (message.contains("id") && !id.is_null() && !id.is_string() && !id.is_number())
+            return Invalid::BadId;
+        return std::nullopt;
+    }
+    static std::string invalid_text(Invalid problem) {
+        switch (problem) {
+        case Invalid::NotObject: return "the message is not an object";
+        case Invalid::Batch: return "batches are not supported";
+        case Invalid::NoMethod: return "the message has no method";
+        case Invalid::MethodNotString: return "the method is not a string";
+        case Invalid::BadId: return "the id is not a string, a number or null";
+        case Invalid::Response: return "the message is a response";
+        }
+        return {};
+    }
+    // The id to answer an invalid request with: its own when usable, else null.
+    static Json request_id(const Json &message) {
+        if (!message.is_object())
+            return Json{};
+        const auto &id = message["id"];
+        return id.is_string() || id.is_number() ? id : Json{};
+    }
     static void reply_error(const Json &id, int code, std::string message) {
         write_message(
             std::cout,

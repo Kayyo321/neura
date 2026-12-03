@@ -130,6 +130,41 @@ class LanguageServerTests(unittest.TestCase):
         symbols = self.client.request('textDocument/documentSymbol', {'textDocument': {'uri': path.as_uri()}})
         self.assertIsInstance(symbols, list)
 
+    def send_raw(self, body):
+        self.client.process.stdin.write(f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
+        self.client.process.stdin.flush()
+
+    def next_reply(self):
+        message = self.client.messages.get(timeout=30)
+        while not isinstance(message, BaseException) and 'id' not in message:
+            self.client.notifications.append(message)
+            message = self.client.messages.get(timeout=30)
+        self.assertNotIsInstance(message, BaseException)
+        return message
+
+    def test_json_that_is_not_a_request_gets_invalid_request_and_the_server_keeps_serving(self):
+        # A whole frame of JSON that is not a request or notification is answered with JSON-RPC's invalid request,
+        # with its id when it has a usable one and null otherwise; batches are not supported. Before, a message
+        # that was not an object ended the server.
+        cases = [(b'[]', None), (b'42', None), (b'"x"', None), (b'true', None), (b'null', None), (b'{}', None),
+                 (b'{"jsonrpc":"2.0","method":5}', None), (b'{"jsonrpc":"2.0","id":1}', 1),
+                 (b'{"jsonrpc":"2.0","id":"k","method":7}', 'k'),
+                 (b'{"jsonrpc":"2.0","id":{"a":1},"method":"x"}', None),
+                 (b'[{"jsonrpc":"2.0","id":7,"method":"shutdown"}]', None)]
+        for body, id in cases:
+            with self.subTest(body=body):
+                self.send_raw(body)
+                message = self.next_reply()
+                self.assertEqual(message['id'], id)
+                self.assertEqual(message['error']['code'], -32600)
+        # A response is not answered (the server sends no requests); the next reply is the next request's.
+        self.send_raw(b'{"jsonrpc":"2.0","id":5,"result":null}')
+        path = self.root / 'after-invalid.nra'
+        self.client.open(path, 'let value = 1;\n')
+        symbols = self.client.request('textDocument/documentSymbol', {'textDocument': {'uri': path.as_uri()}})
+        self.assertIsInstance(symbols, list)
+        self.assertFalse([n for n in self.client.notifications if n.get('id') == 5])
+
     def test_unsaved_symbols_completion_hover_and_tokens(self):
         path = self.root / 'new.nra'
         source = ('/// @brief Keep a value.\n'
