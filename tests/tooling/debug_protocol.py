@@ -684,7 +684,7 @@ let App = module:program.Entry (
         self.assertTrue(all(item['verified'] for item in result['breakpoints']))
         self.client.request('configurationDone')
         stops = []
-        for _ in range(7):
+        for _ in range(6):
             self.assertEqual(self.client.event('stopped')['reason'], 'breakpoint')
             frame = self.frame()
             stops.append(frame['line'])
@@ -703,9 +703,9 @@ let App = module:program.Entry (
             self.client.request('continue')
         # The yield twice; the defer when it saves its argument, then the
         # body, then the deferred call when the block is left; then the
-        # closing brace of the `using` block, where it closes.
-        self.assertEqual(stops[:6], [13, 13, 19, 20, 19, 21])
-        self.assertEqual(set(stops[6:]), {21})
+        # closing brace of the `using` block, where it closes, once: the
+        # return from `close` is no new visit of the line.
+        self.assertEqual(stops, [13, 13, 19, 20, 19, 21])
         self.assertEqual(self.client.event('exited')['exitCode'], 0)
         self.client.event('terminated')
         outputs = ''.join(e['body']['output'] for e in self.client.events if e.get('event') == 'output')
@@ -845,6 +845,94 @@ let App = module:program.Entry (
         self.client.event('terminated')
         outputs = [e['body']['output'] for e in self.client.events if e.get('event') == 'output']
         self.assertIn('12 Node(Leaf(1), Node(Leaf(2), Leaf(3)))\n', ''.join(outputs))
+
+    VALUE_MEMBERS = """let program = import:Std.Program;
+let console = import:Std.Io.Console;
+let Tree = enum (Leaf(int), Node(Tree, Tree));
+let Flat = enum (Leaf(int), Pair(int, int));
+let sum = func(tree: Tree) -> int => match (tree) {
+    Tree.Leaf(value) => value,
+    Tree.Node(left, right) => sum(left) + sum(right),
+};
+let show = func(flat: Flat) -> string => flat.to_string();
+let App = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let tree = Tree.Node(Tree.Leaf(1), Tree.Node(Tree.Leaf(2), Tree.Leaf(3)));
+        let flat = Flat.Pair(2, 3);
+        let pair: [int, string] = [4, "x"];
+        let items = [tree, tree];
+        console.print_line(tree.to_string() + " " + (tree === tree).to_string() + " " + (tree.hash_code() == tree.hash_code()).to_string());
+        console.print_line(show(flat) + " " + (flat === flat).to_string());
+        console.print_line(pair.to_string() + " " + (pair === pair).to_string());
+        console.print_line(items.to_string());
+        let both = sum(tree) + sum(tree);
+        for (let i in 0 .. 3) {
+            console.print_line(flat.to_string());
+        }
+        console.print_line(both.to_string());
+        return program.ExitCode.Ok;
+    };
+);
+"""
+
+    def stop_lines(self, path, lines):
+        self.launch(path)
+        self.client.request('setBreakpoints', {'source': {'path': str(path)},
+                                               'breakpoints': [{'line': line} for line in lines]})
+        self.client.request('configurationDone')
+        stops = []
+        while True:
+            message = self.client.next()
+            self.client.events.append(message)
+            if message.get('event') == 'exited':
+                self.assertEqual(message['body']['exitCode'], 0)
+                return stops
+            if message.get('event') == 'stopped':
+                self.assertEqual(message['body']['reason'], 'breakpoint')
+                stops.append(self.frame()['line'])
+                self.assertLess(len(stops), 50, stops)
+                self.client.request('continue')
+
+    def test_a_line_stops_once_per_visit_through_value_members(self):
+        # A breakpoint stops once each time a frame of user code reaches its
+        # line. The generated ===, hash_code and to_string of an enum, a
+        # recursive enum, a tuple and a list (line 16 to 19), and the user
+        # calls the line makes (line 20), are not new visits of it; a loop body
+        # is visited once per iteration (line 22). Flat's generated members are
+        # first asked for on line 17, and the calls on line 22 do not stop
+        # there.
+        path = self.source('members.nra', self.VALUE_MEMBERS)
+        self.assertEqual(self.stop_lines(path, [16, 17, 18, 19, 20, 22, 24]), [16, 17, 18, 19, 20, 22, 22, 22, 24])
+        outputs = ''.join(e['body']['output'] for e in self.client.events if e.get('event') == 'output')
+        self.assertIn('Node(Leaf(1), Node(Leaf(2), Leaf(3))) true true\nPair(2, 3) true\n[4, x] true\n', outputs)
+
+    def test_stepping_enters_user_code_and_passes_value_members(self):
+        path = self.source('members.nra', self.VALUE_MEMBERS)
+        self.launch(path)
+        self.client.request('setBreakpoints', {'source': {'path': str(path)}, 'breakpoints': [{'line': 16}, {'line': 20}]})
+        self.client.request('configurationDone')
+        self.assertEqual(self.client.event('stopped')['reason'], 'breakpoint')
+        thread = self.client.request('threads')['threads'][0]['id']
+        self.client.request('next', {'threadId': thread})
+        self.assertEqual(self.client.event('stopped')['reason'], 'step')
+        self.assertEqual(self.frame()['line'], 17)
+        self.client.request('continue')
+        self.assertEqual(self.client.event('stopped')['reason'], 'breakpoint')
+        self.assertEqual(self.frame()['line'], 20)
+        self.client.request('stepIn', {'threadId': thread})
+        self.assertEqual(self.client.event('stopped')['reason'], 'step')
+        self.assertIn('sum', self.frame()['name'])
+        self.client.request('stepOut', {'threadId': thread})
+        self.assertEqual(self.client.event('stopped')['reason'], 'step')
+        frame = self.frame()
+        self.assertIn('main', frame['name'])
+        self.assertEqual(frame['line'], 20)
+        self.client.request('next', {'threadId': thread})
+        self.assertEqual(self.client.event('stopped')['reason'], 'step')
+        self.assertEqual(self.frame()['line'], 21)
+        self.client.request('setBreakpoints', {'source': {'path': str(path)}, 'breakpoints': []})
+        self.client.request('continue')
+        self.assertEqual(self.client.event('exited')['exitCode'], 0)
 
     def test_trap_inspection_and_no_reverse_debug_claim(self):
         path = self.source('trap.nra', '''let program = import:Std.Program;

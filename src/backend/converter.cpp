@@ -525,6 +525,7 @@ private:
     void remove_unreachable_blocks();
     void lift_hint_section();
     void source_map();
+    static bool value_member(Role role);
     void names();
     std::string label(const std::string& file) const;
 
@@ -1924,6 +1925,10 @@ void Converter::names() {
     image_.other_sections.push_back(nvr::encode_names(names));
 }
 
+bool Converter::value_member(Role role) {
+    return role == Role::ValueEquals || role == Role::ValueHash || role == Role::ValueText;
+}
+
 void Converter::source_map() {
     std::vector<nvr::SourceLocation> entries;
     std::map<std::string, std::string> labels;
@@ -1931,6 +1936,12 @@ void Converter::source_map() {
         return static_cast<std::uint32_t>(std::min<std::size_t>(value, std::numeric_limits<std::uint32_t>::max()));
     };
     for (std::uint32_t f = 0; f < spans_.size(); ++f) {
+        // A generated value member (aggregate ===, hash_code, to_string) has
+        // no source line of its own: its blocks carry the span of the type's
+        // first use, which can be another line than the call. Mapping them
+        // would make a debugger see a new visit of that line each time the
+        // member runs, so its blocks get no entry.
+        if (f < origins_.size() && value_member(origins_[f].role)) continue;
         for (std::uint32_t b = 0; b < spans_[f].size(); ++b) {
             const auto& span = spans_[f][b];
             if (!span || span->file.empty()) {
