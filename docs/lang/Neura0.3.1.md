@@ -497,7 +497,7 @@ Nested subviews must preserve the same bounds guarantees.
 
 **0.3.1 decision.** `ListPointer<T>` accepts both fixed arrays and growable lists. Constructing a view of an array is a retaining use. The compiler uses the managed heap for the original array allocation, so writes remain visible through every alias. If the compiler cannot trace the backing array to an allocation in scope, it rejects the argument. Create the array where the view is constructed, or pass a managed list.
 
-A list view and its subviews hold the structural version recorded at construction. Any change in length invalidates them, including when a later change restores the original length. Element writes and reserve operations that preserve length leave views valid. Access through a stale view traps as a bounds error with the detail `stale ListPointer view`. A reversed range, a negative index, or an endpoint beyond the collection or view bounds produces a bounds trap.
+A list view and its subviews hold the structural version recorded at construction. Any change in length invalidates them, including when a later change restores the original length. Element writes that preserve length leave views valid. Access through a stale view traps as a bounds error with the detail `stale ListPointer view`. A reversed range, a negative index, or an endpoint beyond the collection or view bounds produces a bounds trap.
 
 ### Safety guarantees
 
@@ -557,7 +557,7 @@ Borrowing is compiler-enforced. A mutable borrow cannot be duplicated, retained,
 
 ### Example
 
-<!-- example: fragment: specified for 0.3.1 and not yet implemented -->
+<!-- example: fragment: the same statements run in tests/pointer/spec-unique.nra, inside a main -->
 ```neura
 let Point = class (
     export let x: int64 = 0;
@@ -581,7 +581,7 @@ let transferred = owner.move();
 
 // owner is now moved and cannot be used.
 
-let x = transferred.with_read(
+let x = transferred.with_read<int64>(
     func(point: Point) -> int64 => point.x
 );
 ```
@@ -657,7 +657,7 @@ It is intended for data structures, graph representations, shared application ob
 
 ### Example
 
-<!-- example: fragment: specified for 0.3.1 and not yet implemented -->
+<!-- example: fragment: the same statements run in tests/pointer/spec-shared.nra, inside a main -->
 ```neura
 let.promote _ = import:Std.Core.Pointer;
 
@@ -701,7 +701,7 @@ A public `ref_count()` is intentionally excluded from the initial API. Neura's g
 - When the last claim ends and no `SoftPointer` keeps the target (section 2.7), the target *expires*: every WeakPointer to it returns `None`, and the pointer drops its reference so that collection can reclaim the target once nothing else holds it.
 - A claim that is never released keeps the target available for as long as anything can reach its group. Release claims that a weak reference should outlive.
 
-**0.3.1 decision: the target belongs to the pointer.** `new(target)` takes a value that nothing else refers to (E0465): a new object whose constructor does not keep its receiver, an array or list literal, or a local whose only definition is one of these and whose only use is this argument. An `#Immutable` object is accepted when it is new, whatever its constructor does, since it never changes. Only the target itself is checked, not what its fields refer to. The pointer keeps its own handle to a class target, so `destroy` of the object read from it traps with `invalid reference handle: pointer-owned storage is released by collection`. An array target lives on the managed heap, as a `ListPointer`'s array does.
+**0.3.1 decision: the target belongs to the pointer.** `new(target)` takes a value that nothing else refers to (E0465): a new object whose constructor does not keep its receiver, an array, list or range literal, or a local whose only definition is one of these and whose only use is this argument. An `#Immutable` object is accepted when it is new, whatever its constructor does, since it never changes. Only the target itself is checked, not what its fields refer to. The pointer keeps its own handle to a class target, so `destroy` of the object read from it traps with `invalid reference handle: pointer-owned storage is released by collection`. An array target lives on the managed heap, as a `ListPointer`'s array does.
 
 **0.3.1 decision: scoped access.** `with_read<U>(callback: func(T) -> U)` returns the callback's result. `with_mut(callback: func(T) -> void)` takes a callback without a result, because a generic function cannot be overloaded and `void` is not a type argument. While a `with_mut` runs, a `with_mut` or `with_read` of the same target traps with `invalid state: SharedPointer is borrowed by with_mut`. There is no other borrow check: `read()` already returns the target under the ordinary reference rules. Across tasks, `with_mut` does not wait: while one task's `with_mut` runs, another task's `with_mut` or `with_read` of the same target traps the same way. A target that tasks share is deeply immutable anyway, so there is nothing for `with_mut` to change, and `LockedPointer<T>` (section 2.9) is the way to mutate shared state.
 
@@ -745,7 +745,7 @@ It is useful for parent references, observers, caches, and object graphs in whic
 
 ### Example
 
-<!-- example: fragment: specified for 0.3.1 and not yet implemented -->
+<!-- example: fragment: the same statements run in tests/pointer/spec-shared.nra, inside a main -->
 ```neura
 let.promote _ = import:Std.Core.Pointer;
 let optional = import:Std.Core.Optional;
@@ -809,7 +809,7 @@ Unlike a strong pointer, a soft reference allows the runtime to discard its targ
 
 ### Example
 
-<!-- example: fragment: specified for 0.3.1 and not yet implemented -->
+<!-- example: fragment: the same statements run in tests/pointer/spec-shared.nra, inside a main -->
 ```neura
 let.promote _ = import:Std.Core.Pointer;
 let optional = import:Std.Core.Optional;
@@ -896,7 +896,7 @@ These restrictions require compiler enforcement, including checks of generic typ
 
 ### Example
 
-<!-- example: fragment: specified for 0.3.1 and not yet implemented -->
+<!-- example: fragment: the same statements run in tests/pointer/spec-atomic-locked.nra, inside a main -->
 ```neura
 let.promote _ = import:Std.Core.Pointer;
 
@@ -977,10 +977,11 @@ The implementation should reuse Neura's existing `Std.Concurrent.Guarded<T>` syn
 | `read()` | `T` | Reads a copy or immutable value, where safe |
 | `update(callback)` | `void` | Replaces state using a synchronized transformation |
 | `with(callback)` | Callback result | Executes a scoped operation under synchronization |
+| `locked<T>(initializer)` | `LockedPointer<T>` | Builds a value of any type inside the lock from `initializer`, for a `T` that `new(value)` cannot take (E0602); the initializer's captures must be transferable and it must be task-safe (E0601) |
 
 ### Example
 
-<!-- example: fragment: specified for 0.3.1 and not yet implemented -->
+<!-- example: fragment: the same statements run in tests/pointer/spec-atomic-locked.nra, inside a main -->
 ```neura
 let.promote _ = import:Std.Core.Pointer;
 
@@ -1108,9 +1109,9 @@ Reading arbitrary memory, corrupting an allocation, or continuing with a danglin
 
 # 4. Complete Usage Example
 
-The following is a proposed usage example written with Neura's declaration and expression syntax. It is not an executable test until the library and its compiler-level ownership and borrowing contracts are implemented.
+The following program uses every pointer type. `neura check` accepts it, and it builds and runs to exit status 0 with no output. The statements of sections 2.4 to 2.9 also run as written, inside a `main`, in `tests/pointer/spec-unique.nra`, `spec-shared.nra` and `spec-atomic-locked.nra`.
 
-<!-- example: fragment: specified for 0.3.1 and not yet implemented -->
+<!-- example: check -->
 ```neura
 let.promote _ = import:Std.Core.Pointer;
 let cell = import:Std.Core.Cell;
@@ -1132,7 +1133,7 @@ let Point = class (
 let Node = class (
     export let value: int64 = 0;
     export let parent: WeakPointer<Node> = nil;
-    export let children: SharedPointer<Node>[list] = [];
+    export let children: SharedPointer<Node>[list] = new;
 
     export let init = func(initial: int64) {
         value = initial;
@@ -1429,6 +1430,27 @@ Before release, the implementation must include positive and negative tests for:
 Tests must verify both successful operations and attempts to violate safety requirements.
 
 Passing ordinary functional tests alone is not sufficient for release.
+
+### 6.3.1 Coverage map
+
+Each row names the tests that carry the item in this repository. `qualify.py` is `tests/pointer/qualify.py` (the `pointer-qualification` test), run in every tier and in both an optimized and an unoptimized build unless a row says otherwise; `schedules` is `tests/concurrency/schedules/pointer-tests.nra`, 50 schedules in both builds; `ui` is `tests/ui/ownership/`.
+
+| # | Item | Tests |
+|---|---|---|
+| 1 | Strong reachability | `test_retained_*`, `test_shared_and_weak_pointers`, `test_declared_kinds_*` |
+| 2 | Weak expiry and upgrade | `test_shared_and_weak_pointers`, `test_soft_reads_around_an_evicting_allocation`, `spec-shared.nra` |
+| 3 | Soft clearing, at the heap limit | the `test_soft_*` tests of `qualify.py`, including `test_soft_reads_around_an_evicting_object_allocation`; the backend tests `soft-pointer.nra` and `heap-limit.nra` |
+| 4 | Bounds and extreme indices | `test_bounds_and_nil`; `test_list_pointer_indices_at_the_extremes`: an index of a view is an `int32`, so its extremes are -1, the `int32` minimum and maximum and exactly the length, each trapping with the same reason in every tier and both builds, through `value_at` and `set`, over an array, a subview and a list; an `int64` index is rejected at compile time (E0403) |
+| 5, 6 | Nested views, resizing and stale views | `test_retained_fixed_array_and_live_list`, `test_empty_views_and_stale_access` |
+| 7, 8 | Unique ownership transfers, use after move | `test_unique_pointer_moves_its_owner`, `spec-unique.nra`; `ui` programs `moved-*` and `hooked-moved*` (E0460) |
+| 9 | Borrow escape rejection | the `borrow-*` programs of `ui` (E0462). A list the target holds may shrink (`borrow-list-shrinks`, accepted), but what `ArrayList.remove_at` takes out of it may not be kept (`borrow-removed-by-the-library`, E0462 at the call). The escape walk's `RemoveAt` case is an allow entry under default-deny: without it `borrow-list-shrinks` is rejected. The built-in list's `remove_at` has no result, so no program can keep what it removes |
+| 10, 11 | Conflicting borrows, const-correctness | `callback-*` and `defer-*` programs of `ui` (E0463); `read-changes-*` (E0467); `test_static_rejections` |
+| 12 | Concurrent atomic operations | `schedules`: `test_compare_exchange_has_one_winner` (four tasks compare-exchange from one expected target and exactly one wins) and `test_swap_hands_each_target_to_one_caller`; `test_atomic_loads_are_live`; `qualify.py` cross-task tests. Each of the first two fails when a call is placed between the check and the write |
+| 13 | Collection during atomic operations | `test_atomic_pointer_sequences_survive_collections` |
+| 14, 15 | Locked mutation under contention, leaking protected state | `schedules`: `test_locked_updates_are_exact`, `test_locked_mutable_state_is_exclusive`; `test_locked_pointer_state_stays_under_the_lock` (E0602, E0580); `borrow-returned-to-a-locked-pointer` |
+| 16 | Nil handling | `test_bounds_and_nil`; `test_a_method_of_a_nil_pointer_traps`: a method of a nil `UniquePointer`, `SharedPointer`, `WeakPointer`, `SoftPointer`, `AtomicPointer` or `LockedPointer`, one that reads a field and `to_string`, which reads none, traps with `nil class reference` in every tier. Every instance-method call first reads the receiver's tag, and the runtime faults on a nil handle there; only a receiver the compiler proves non-nil skips that separate test, and `--no-nil-check-elision` and the optimizer do not change a nil receiver's trap |
+| 17 | Generic type restrictions | `test_declared_kinds_accept_their_targets`, `type-argument` and `generic-argument` programs of `ui` |
+| 18 | Optimization equivalence | builds in both modes: `test_shared_and_weak_pointers`, `test_shared_pointers_cross_tasks_with_immutable_targets`, `test_atomic_and_locked_pointers`, `test_atomic_and_locked_pointers_cross_tasks`, `test_soft_reads_around_an_evicting_object_allocation` and the tests that already looped over both builds. Only `test_shared_and_weak_pointers` was shown to catch an optimizer fault (a pass that removes an unused call of a function that may trap); the other three compare the builds without a shown sensitivity. The optimizer does not decide about retains and allocations from their effect summaries: letting the inliner take a function that allocates, or giving `Allocate` and the retain operations no effects, leaves every optimized pointer image byte-identical and fails no suite, since a function that allocates may also trap and the inliner refuses that first. What the optimizer must preserve is covered by `tests/ir-optimization/programs/fields.nra`, which compares both builds around a field store |
 
 ---
 
