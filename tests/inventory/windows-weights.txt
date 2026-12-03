@@ -93,7 +93,7 @@ concurrency-frontend 104  # measured: Tier 1 Windows shards, run 46216583896 (a6
 project-dev 102  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-big-decimal 95  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 lifetime-programs-generator-resume-deopt 92  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
-stdlib-net-quic-loopback 90  # estimated: 17 s on Linux x86-64 at 3d7f1215, times five for windows-2022 until a Windows run measures it; registered only with the server components
+stdlib-net-quic-loopback 90  # estimate: not yet measured on Windows; registered only with the server components
 stdlib-big-integer 89  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 matching-programs 88  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-crypto-hybrid 88  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
@@ -441,4 +441,4 @@ util-int128 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 util-line-endings 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 value-members-layered-enums 1  # estimate: Linux x86-64 at 1decb0ee took 0.12 s; not yet measured on Windows
 version-consistency 1  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
-stdlib-net-dns-doq-loopback 1  # estimated: the script skips on Windows (exit 77); registered only with the server components
+stdlib-net-dns-doq-loopback 1  # estimate: the script skips on Windows (exit 77); registered only with the server components
