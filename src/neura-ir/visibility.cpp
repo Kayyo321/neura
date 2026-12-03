@@ -130,7 +130,7 @@ namespace {
 
 class VisibilityCheck {
 public:
-    explicit VisibilityCheck(const IrProgram& program) : program_(program), visibility_(program), chains_(program) {}
+    explicit VisibilityCheck(const IrProgram& program) : program_(program), visibility_(program) {}
 
     std::vector<VerificationIssue> run() {
         for (const auto& body : program_.bodies) {
@@ -151,7 +151,6 @@ public:
 private:
     const IrProgram& program_;
     LibraryVisibility visibility_;
-    ConstructorChains chains_;
     std::vector<VerificationIssue> issues_;
     // The identity locals of the enclosing scope blocks.
     std::vector<SymbolId> scopes_;
@@ -540,43 +539,11 @@ private:
     }
 
     // A program class may extend a library class only as source can: not a
-    // #Final or #Sealed one (E0912, E0913), and each of its constructors runs
-    // one of the base's when the base has any.
+    // #Final or #Sealed one (E0912, E0913). Its constructors run the base's
+    // as verify_ir requires of every derived class.
     void check_library_base(SymbolId cls, SymbolId base) {
-        const auto& parent = symbol(base);
-        if (has_tag(parent, TagId::Final) || has_tag(parent, TagId::Sealed)) {
+        if (has_tag(symbol(base), TagId::Final) || has_tag(symbol(base), TagId::Sealed))
             report_library(symbol(cls).span, base, "a program class extends the library's final or sealed");
-            return;
-        }
-        std::vector<SymbolId> inits;
-        bool base_constructed = false;
-        for (SymbolId id = 0; id < program_.symbols.size(); ++id) {
-            const auto& item = program_.symbols[id];
-            if (item.kind != SymbolKind::Function || item.name != "init") continue;
-            if (item.owner == base) base_constructed = true;
-            if (item.owner == cls) inits.push_back(id);
-        }
-        if (!base_constructed) return;
-        // With no constructor of its own, the class runs the base's
-        // constructor without parameters (ConstructorChains), as `new D()`
-        // does in source; a base that needs arguments is E0506 in source.
-        if (inits.empty() && chains_.blocking(cls) != no_symbol)
-            report_library(symbol(cls).span, base, "a program class never runs a constructor of the library's");
-        // As E0506 requires in source: the base constructor runs as the
-        // first statement of each constructor, nested in nothing.
-        for (const auto init : inits) {
-            bool first = false;
-            for (const auto& body : program_.bodies) {
-                if (body.owner != init || body.instructions.empty()) continue;
-                auto statement = &body.instructions.front();
-                if (statement->op == IrOp::Discard && statement->operands.size() == 1)
-                    statement = &statement->operands.front();
-                first = statement->op == IrOp::BaseInitialize && valid(statement->symbol) &&
-                        symbol(statement->symbol).owner == base;
-            }
-            if (!first) report_library(symbol(init).span, base,
-                                       "a program constructor does not first run a constructor of the library's");
-        }
     }
 
     // Every type-bearing field of a program declaration (IrSymbol), and what

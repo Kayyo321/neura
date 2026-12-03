@@ -136,7 +136,11 @@ bool prepared_constant(const IrNode& node) {
 class Verifier {
 public:
     explicit Verifier(const IrProgram& program)
-        : program_(program), initialized_(program.symbols.size(), false), chains_(program) {}
+        : program_(program), initialized_(program.symbols.size(), false), chains_(program) {
+        for (SymbolId id = 0; id < program.symbols.size(); ++id)
+            if (program.symbols[id].kind == SymbolKind::Function && program.symbols[id].name == "$invoke")
+                invokes_.emplace(program.symbols[id].owner, id);
+    }
 
     std::vector<VerificationIssue> run() {
         check_symbols();
@@ -193,6 +197,12 @@ private:
         }
         return std::nullopt;
     }
+
+    // The BaseInitialize the body being checked starts with, if it is a
+    // constructor of a derived class.
+    const IrNode* base_start_ = nullptr;
+    // Each class's `$invoke`.
+    std::map<SymbolId, SymbolId> invokes_;
 
     const IrProgram& program_;
     std::vector<VerificationIssue> issues_;
@@ -684,6 +694,7 @@ private:
                 continue;
             }
             yields_.clear();
+            base_start_ = constructor_start(body);
             check_region(body.instructions, context);
             check_yield_indexes(span);
             if (context.function != no_symbol && owner.type.kind != TypeKind::Void &&
@@ -691,6 +702,69 @@ private:
                 report(span, "function " + name(body.owner) + " can finish without returning " +
                              describe(owner.type));
             }
+        }
+        base_start_ = nullptr;
+        check_constructor_starts();
+    }
+
+    // A class whose base is not the root has a base the converter
+    // initializes first: in a declared constructor it runs the statement
+    // after the parameters' reference preparations as the base's
+    // constructor, then the class's field initializers, then the rest
+    // (converter.cpp, compile_constructor). That statement is what source
+    // requires there (E0506): `super.init(...)`, a BaseInitialize.
+    static bool derived(const IrProgram& program, SymbolId cls) {
+        const auto& item = program.symbols[cls];
+        return item.kind == SymbolKind::Class && item.base < program.symbols.size() &&
+               program.symbols[item.base].name != "$class";
+    }
+
+    // The BaseInitialize a constructor starts with, after its parameters'
+    // reference preparations, or nullptr.
+    const IrNode* constructor_start(const IrBody& body) const {
+        if (!valid(body.owner)) return nullptr;
+        const auto& function = symbol(body.owner);
+        if (function.kind != SymbolKind::Function || function.name != "init" || !valid(function.owner) ||
+            symbol(function.owner).kind != SymbolKind::Class)
+            return nullptr;
+        std::size_t start = 0;
+        while (start < body.instructions.size() &&
+               reference_preparation(body.instructions[start]) == ReferencePreparation::Parameter)
+            ++start;
+        if (start == body.instructions.size()) return nullptr;
+        const auto* statement = &body.instructions[start];
+        if (statement->op == IrOp::Discard && statement->operands.size() == 1) statement = &statement->operands.front();
+        // Arguments given by name are evaluated in written order into
+        // locals first: the call is the result of a scoped value.
+        if (statement->op == IrOp::ScopedValue && !statement->body.empty()) statement = &statement->body.back();
+        return statement->op == IrOp::BaseInitialize ? statement : nullptr;
+    }
+
+    // Every constructor of a derived class starts with its base's
+    // constructor; one that names none runs the base's implicit
+    // constructor, valid as an allocation without a constructor is.
+    void check_constructor_starts() {
+        std::map<SymbolId, const IrBody*> bodies;
+        for (const auto& body : program_.bodies) bodies.emplace(body.owner, &body);
+        for (SymbolId id = 0; id < program_.symbols.size(); ++id) {
+            const auto& function = program_.symbols[id];
+            if (function.kind != SymbolKind::Function || function.name != "init" || !function.has_body ||
+                function.external || !valid(function.owner) || !derived(program_, function.owner))
+                continue;
+            const auto found = bodies.find(id);
+            // Specialization leaves a generic class's constructors without a
+            // body; their copies in its instances are checked.
+            if (found == bodies.end() && !symbol(function.owner).generics.empty()) continue;
+            const auto* start = found == bodies.end() ? nullptr : constructor_start(*found->second);
+            if (!start) {
+                report(function.span, "the constructor " + name(id) + " does not first run a constructor of " +
+                                                    name(symbol(function.owner).base));
+                continue;
+            }
+            if (start->symbol == no_symbol)
+                if (const auto needs = chains_.blocking(symbol(function.owner).base); needs != no_symbol)
+                    report(start->span, "the constructor " + name(id) + " runs no constructor of " +
+                                                      name(needs) + ", whose constructors all take arguments");
         }
     }
 
@@ -1437,6 +1511,8 @@ private:
             break;
         case IrOp::BaseInitialize:
             expect_type(node, TypeKind::Void, "base initialization");
+            if (&node != base_start_)
+                report(node.span, "a base initialization is not the first statement of a derived constructor");
             if (node.operands.empty() || node.operands.front().op != IrOp::Receiver) {
                 report(node.span, "base initialization needs a receiver operand");
             }
@@ -1579,9 +1655,27 @@ private:
         const auto views = nominal_views(program_, symbol(self).type);
         if (self != node.symbol && std::ranges::find(views, node.symbol, &IrType::symbol) == views.end())
             report(node.span, "the receiver of " + name(self) + "'s body names " + name(node.symbol));
-        const bool closure_value = symbol(self).name.starts_with("$closure") && is_function_value(node.type);
+        // The environment of a function value states its receiver as the
+        // function type of its `$invoke`, which every MakeClosure of it
+        // states too (check_make_closure); after specialization that type
+        // is the class's base (IrProgram::instances) and `assignable` decides.
+        const bool closure_value = is_function_value(node.type) && invoked_as(self, node.type);
         if (!closure_value && !assignable(symbol(self).type, node.type))
             report(node.span, "the receiver of " + name(self) + "'s body has type " + describe(node.type));
+    }
+
+    // Whether `cls` is the environment of a function value of type `type`:
+    // it has an `$invoke` with that signature, which every MakeClosure of
+    // it states (check_make_closure) and which specialization makes the
+    // class's base (`$signature`, IrProgram::instances).
+    bool invoked_as(SymbolId cls, const IrType& type) const {
+        const auto found = invokes_.find(cls);
+        if (found == invokes_.end() || !is_function_value(type)) return false;
+        const auto& method = symbol(found->second);
+        if (method.parameters.size() + 1 != type.arguments.size() || method.type != type.arguments.back()) return false;
+        for (std::size_t i = 0; i < method.parameters.size(); ++i)
+            if (!valid(method.parameters[i]) || symbol(method.parameters[i]).type != type.arguments[i]) return false;
+        return true;
     }
 
     // The type arguments of `owner`'s generics in a value of type `type`,
