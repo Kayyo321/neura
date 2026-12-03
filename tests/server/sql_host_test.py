@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 FAILURES = []
@@ -114,11 +115,20 @@ def run_host(args, image, *options, env=None, timeout=120):
                           timeout=timeout)
 
 
+def curl_format(args, text):
+    """A -w argument no shell or C runtime rewrites: @file holding the format (a Cygwin curl brace-expands
+    "%{http_code}" when it rebuilds its arguments on Windows)."""
+    path = Path(args.work) / f"curl-format-{zlib.crc32(text.encode()):08x}.txt"
+    # curl drops the newlines of a format file: a line break is its escape, backslash and n.
+    path.write_bytes(text.replace("\n", "\\n").encode())
+    return "@" + path.as_posix()
+
+
 def call(args, port, method, path, body=None, timeout=CALL_TIMEOUT):
     """One request: with curl when the build found it, otherwise with http.client."""
     if args.curl:
         command = [args.curl, "-s", "-S", "--max-time", str(timeout), "-X", method, "-o", "-", "-w",
-                   "\n%{http_code}", f"http://127.0.0.1:{port}{path}"]
+                   curl_format(args, "\n%{http_code}"), f"http://127.0.0.1:{port}{path}"]
         if body is not None:
             command += ["--data-binary", body]
         result = subprocess.run(command, capture_output=True, timeout=timeout + 10)

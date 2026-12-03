@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 FAILURES = []
@@ -985,7 +986,8 @@ def test_tls(args, image):
                 print("SKIP: curl --http2 negotiates: this curl has no HTTP/2 (docs/ContinuousIntegration.md)", flush=True)
             else:
                 result = subprocess.run([args.curl, "-sS", "--http2", "--cacert", str(certificate), "-o", os.devnull,
-                                         "-w", "%{http_version}", f"https://127.0.0.1:{host.ports['https']}/hello"],
+                                         "-w", curl_format(args, "%{http_version}"),
+                                         f"https://127.0.0.1:{host.ports['https']}/hello"],
                                         capture_output=True, text=True, timeout=30)
                 check(result.returncode == 0 and result.stdout == expected,
                       f"curl --http2 negotiates {expected}: {result.stdout!r} {result.stderr}")
@@ -1011,8 +1013,18 @@ def tls_material(args, name="tls", subject="localhost"):
     return certificate, key
 
 
+def curl_format(args, text):
+    """A -w argument that no shell or C runtime can rewrite: @file, the file holding the format. The curl
+    of the Windows runner is a Cygwin program, whose runtime brace-expands "%{http_version}" to
+    "%http_version" when it rebuilds its arguments from the Windows command line."""
+    path = Path(args.work) / f"curl-format-{zlib.crc32(text.encode()):08x}.txt"
+    # curl drops the newlines of a format file: a line break is its escape, backslash and n.
+    path.write_bytes(text.replace("\n", "\\n").encode())
+    return "@" + path.as_posix()
+
+
 def curl_version(args, url, *options, cafile=None):
-    command = [args.curl, "-sS", "-o", "-", "-w", "\n%{http_version}", *options]
+    command = [args.curl, "-sS", "-o", "-", "-w", curl_format(args, "\n%{http_version}"), *options]
     if cafile:
         command += ["--cacert", str(cafile)]
     result = subprocess.run(command + [url], capture_output=True, text=True, timeout=30)
@@ -1231,6 +1243,8 @@ def main():
     parser.add_argument("--http2-client", help="tests/server/http2_test_client.cpp, in builds with HTTP/2")
     parser.add_argument("--protocol", choices=["http/1.1", "h2c"], default="http/1.1")
     args = parser.parse_args()
+    # The Windows runner's curl is a Cygwin (MSYS2) program: its runtime must not glob a URL's "?" or "[" either.
+    os.environ["MSYS"] = (os.environ.get("MSYS", "") + " noglob").strip()
     PROTOCOL = args.protocol
     HTTP2_CLIENT = args.http2_client
     if PROTOCOL == "h2c" and not HTTP2_CLIENT:
