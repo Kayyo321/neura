@@ -21,6 +21,7 @@
 #include "cli/source_loader.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -729,11 +730,21 @@ NEURA_TEST(nir, linking_rejects_conflicting_embedded_code) {
                         "trusted/stdlib/std/core/sample.nra");
     auto embedded = unit("export let Sample = module (export let first = func(values: ...int) -> int => 1;);",
                          "old/stdlib/std/core/sample.nra");
-    for (auto& symbol : embedded.symbols) symbol.variadic = VariadicKind::None;
     const Span site{"consumer.nra", 3, 16};
     const auto before = write_nir(trusted);
-    link_ir(trusted, std::move(embedded), site, true);
+    link_ir(trusted, embedded, site);
     check(before == write_nir(trusted), "embedded library files must use the installed definitions");
+    // A copy without a field the installed file has is another file, whatever
+    // the format version of the artifact.
+    for (auto& symbol : embedded.symbols) symbol.variadic = VariadicKind::None;
+    try {
+        link_ir(trusted, std::move(embedded), site);
+        fail("a library function without its variadic parameter was accepted");
+    } catch (const Diagnostic& error) {
+        check_equal(std::string(error.code()), std::string("E0707"), "a missing variadic marker");
+        check(std::string(error.what()).find("the symbol's variadic differs") != std::string::npos, error.what());
+        check(before == write_nir(trusted), "failed linkage changed the destination");
+    }
     auto conflict = unit("export let Sample = module (export let first = func(values: ...int) -> int => 2;);",
                          "old/stdlib/std/core/sample.nra");
     try {
@@ -2296,8 +2307,23 @@ NEURA_TEST(nir, nothing_is_declared_under_a_generated_dependency) {
     const auto message = identity_verdict(canonical, forged, library);
     check(message.starts_with("E0707") && message.find("a generated dependency has members") != std::string::npos,
           "a global under a generated dependency: got '" + message + "'");
-    // A body or a static constant whose owner is the dependency itself: the
-    // verifier refuses both before the pairing.
+    // Anything of its own beside the module it names.
+    auto exported = honest;
+    exported.symbols[dependency].exported = true;
+    auto tagged = honest;
+    for (const auto& symbol : honest.symbols)
+        for (const auto& attribute : symbol.attributes)
+            if (attribute.id == AttributeId::Tag && tagged.symbols[dependency].attributes.empty())
+                tagged.symbols[dependency].attributes.push_back(attribute);
+    check(!tagged.symbols[dependency].attributes.empty(), "the program has a tag");
+    for (const auto* changed : {&exported, &tagged}) {
+        const auto refusal = identity_verdict(canonical, *changed, library);
+        check(refusal.starts_with("E0707") &&
+                  refusal.find("a generated dependency is not what lowering adds") != std::string::npos,
+              "a generated dependency with a field of its own: got '" + refusal + "'");
+    }
+    // A body, a static constant or a law whose owner is the dependency itself:
+    // each is refused before the pairing.
     auto with_body = honest;
     with_body.bodies.push_back({dependency, honest.bodies.front().instructions});
     const auto body_message = identity_verdict(canonical, with_body, library);
@@ -2318,6 +2344,296 @@ NEURA_TEST(nir, nothing_is_declared_under_a_generated_dependency) {
     check(constant_message.starts_with("E0706") &&
               constant_message.find("invalid prepared static constant") != std::string::npos,
           "a static constant owned by a generated dependency: got '" + constant_message + "'");
+    // A law owned by the dependency: the law of examples/laws/boolean.nra,
+    // lowered with the program, moved onto it.
+    const auto laws = fs::canonical(environment.source_dir / "examples/laws/boolean.nra");
+    auto with_law = lower_sources({canonical, laws}, {canonical.parent_path(), laws.parent_path()}, library);
+    SymbolId law_dependency = no_symbol;
+    for (SymbolId id = 0; id < with_law.symbols.size() && law_dependency == no_symbol; ++id) {
+        const auto& symbol = with_law.symbols[id];
+        if (symbol.kind == SymbolKind::Import && (symbol.name == "$primitive" || symbol.name == "$concurrent") &&
+            !library_file_of(with_law, id).empty())
+            law_dependency = id;
+    }
+    check(law_dependency != no_symbol && !with_law.laws.empty(), "the program has a law and a dependency");
+    if (law_dependency == no_symbol || with_law.laws.empty()) return;
+    check_equal(identity_verdict(canonical, with_law, library), std::string(), "the honest artifact with a law");
+    with_law.laws.front().owner = law_dependency;
+    const auto law_message = identity_verdict(canonical, with_law, library);
+    // The law check of the artifact refuses it before the pairing.
+    check(law_message.starts_with("E1409") && law_message.find("invalid or repeated law record") != std::string::npos,
+          "a law owned by a generated dependency: got '" + law_message + "'");
+}
+
+namespace {
+
+// One kind of metadata that a library file's copy in a .nir carries beside its
+// declarations, bodies and constants' values: an attribute (a tag by its name),
+// a signature field, payload names, a host binding, a prepared static constant
+// or a law. Each kind is removed from the library files' symbols only.
+struct MetadataKind {
+    std::string name;
+    std::function<bool(IrProgram&)> strip;
+    // The reason the identity check gives when the kind is gone, besides the
+    // verifier's refusal of what the copy then means (E0706).
+    std::string reason;
+};
+
+std::string attribute_kind(const IrAttribute& attribute) {
+    std::string name(attribute_info(attribute.id).name);
+    if (attribute.id == AttributeId::Tag && attribute.value.items.size() > 1)
+        name += " " + attribute.value.items[1].text;
+    return name;
+}
+
+std::vector<MetadataKind> metadata_kinds(const IrProgram& program) {
+    const auto in_library = [](const IrProgram& item, SymbolId id) { return !library_file_of(item, id).empty(); };
+    const auto each_symbol = [in_library](auto change) {
+        return [in_library, change](IrProgram& item) {
+            bool changed = false;
+            for (SymbolId id = 0; id < item.symbols.size(); ++id)
+                if (in_library(item, id)) changed = change(item.symbols[id]) || changed;
+            return changed;
+        };
+    };
+    std::vector<MetadataKind> kinds;
+    std::set<std::string> attributes;
+    for (SymbolId id = 0; id < program.symbols.size(); ++id)
+        if (in_library(program, id))
+            for (const auto& attribute : program.symbols[id].attributes) attributes.insert(attribute_kind(attribute));
+    for (const auto& name : attributes)
+        kinds.push_back({name, each_symbol([name](IrSymbol& symbol) {
+                             return std::erase_if(symbol.attributes, [&](const IrAttribute& attribute) {
+                                        return attribute_kind(attribute) == name;
+                                    }) != 0;
+                         }),
+                         "the symbol's attributes differ"});
+    const auto field = [&](std::string name, auto member, auto absent, std::string reason) {
+        kinds.push_back({std::move(name), each_symbol([member, absent](IrSymbol& symbol) {
+                             if (symbol.*member == absent) return false;
+                             symbol.*member = absent;
+                             return true;
+                         }),
+                         std::move(reason)});
+    };
+    field("overload group", &IrSymbol::overload_group, no_symbol, "the symbol's overload_group differs");
+    field("variadic", &IrSymbol::variadic, VariadicKind::None, "the symbol's variadic differs");
+    field("user cast", &IrSymbol::user_cast, false, "the symbol's user_cast differs");
+    field("singleton instance", &IrSymbol::singleton_instance, no_symbol, "the symbol's singleton_instance differs");
+    kinds.push_back({"host binding", each_symbol([](IrSymbol& symbol) {
+                         const bool bound = symbol.host_binding.has_value();
+                         symbol.host_binding.reset();
+                         return bound;
+                     }),
+                     "the symbol's host binding differs"});
+    kinds.push_back({"payload names", each_symbol([](IrSymbol& symbol) {
+                         const bool named = !symbol.payload_names.empty();
+                         symbol.payload_names.clear();
+                         return named;
+                     }),
+                     "the symbol's payload names differ"});
+    kinds.push_back({"static constants", [in_library](IrProgram& item) {
+                         return std::erase_if(item.static_constants, [&](const auto& entry) {
+                                    return in_library(item, entry.field);
+                                }) != 0;
+                     },
+                     "the library file has a static constant the artifact lacks"});
+    kinds.push_back({"laws", [in_library](IrProgram& item) {
+                         return std::erase_if(item.laws, [&](const IrLawRecord& law) {
+                                    return in_library(item, law.owner);
+                                }) != 0;
+                     },
+                     "the library file has a law the artifact lacks"});
+    return kinds;
+}
+
+std::uint16_t written_minor(const IrProgram& program) {
+    std::uint16_t minor = 0;
+    read_nir(write_nir(program), "minor", &minor);
+    return minor;
+}
+
+} // namespace
+
+// A .nir's copy of a library file must hold everything the installed file
+// has, at any format version: each kind of metadata removed alone, and all of
+// them together, is refused with the reason the kind names (E0707), or by the
+// verifier when the copy without it means something else (E0706). The copy is
+// written at the earliest format version that encodes it, which is the lowest
+// one the reader accepts for it. A file that holds none of a kind has nothing
+// to remove, and its honest copy is accepted.
+//
+// The files: library files that, with everything above removed, are written
+// below format 1.6 (where an earlier rule admitted the loss), chosen so that
+// between them they hold every kind such a copy held there, one that holds
+// none, and then one file for each other kind the library holds. The whole
+// library runs with NEURA_NIR_STRIP_LIBRARY=1, through
+// tests/tools/nir-strip-library.py.
+NEURA_TEST(nir, a_library_copy_without_its_metadata_is_refused_at_any_format_version) {
+    const auto library = fs::canonical(environment.source_dir / "stdlib");
+    std::vector<std::string> relative{
+        // Written below 1.6 with everything removed.
+        "std/collections/sorting.nra",        // binding.last, kernel.binding, overload group, Pure, ThreadSafe, Since
+        "std/digest/crc32.nra",               // Final, NoDiscard
+        "std/text/scalars.nra",               // Inline
+        "std/ui/internal/host.nra",           // Internal
+        "std/reflect/core/memory-layout.nra", // class.record, generated, parameter.default, Immutable
+        "std/crypto/internal/aes.nra",        // binding.last, whose removal the verifier refuses
+        "std/net/internal/sockets.nra",       // nothing to remove: written at 1.3 as it is
+        // The kinds that no file written below 1.6 holds.
+        "std/concurrent/timer.nra",           // host binding, Hidden
+        "std/crypto/asymmetric/x25519.nra",   // static.implements
+        "std/net/tcp-listener.nra",           // accessor.get, accessor.set, accessor.of
+        "std/collections/frozen.nra",         // variadic, Frozen
+        "std/collections/array-list.nra",     // payload names, NotThreadSafe
+        "std/desktop.nra",                    // class.shareable, synchronized, Synchronized
+        "std/crypto/token/biscuit.nra",       // parameter.default.variant
+        "std/ui/controls.nra",                // ui.factory
+        "std/crypto/token/jws.nra",           // Sealed
+    };
+    const std::set<std::string> below_1_6(relative.begin(), relative.begin() + 6);
+    const char* variable = std::getenv("NEURA_NIR_STRIP_LIBRARY");
+    const bool whole = variable && std::string(variable) == "1";
+    if (whole) {
+        relative.clear();
+        for (const auto& entry : fs::recursive_directory_iterator(library / "std"))
+            if (entry.is_regular_file() && entry.path().extension() == ".nra")
+                relative.push_back(fs::relative(entry.path(), library).generic_string());
+        std::ranges::sort(relative);
+    }
+    std::set<std::string> covered;
+    std::size_t cases = 0;
+    for (const auto& name : relative) {
+        const auto file = library / name;
+        const auto honest = lower_sources({file}, {}, library);
+        check_equal(identity_verdict(file, honest, library), std::string(), name + ": the honest copy is accepted");
+        auto all = honest;
+        bool any = false;
+        std::vector<std::string> reasons;
+        for (const auto& kind : metadata_kinds(honest)) {
+            auto stripped = honest;
+            if (!kind.strip(stripped)) continue;
+            kind.strip(all);
+            any = true;
+            covered.insert(kind.name);
+            reasons.push_back(kind.reason);
+            if (whole) std::cout << "nir strip: " << name << ": " << kind.name << "\n";
+            ++cases;
+            const auto message = identity_verdict(file, stripped, library);
+            check((message.starts_with("E0707") && message.find(kind.reason) != std::string::npos) ||
+                      message.starts_with("E0706: invalid imported NeuraIR: "),
+                  name + " without " + kind.name + " (format 1." + std::to_string(written_minor(stripped)) +
+                      "): expected E0707 saying '" + kind.reason + "' or E0706, got '" + message + "'");
+        }
+        all.non_nil_uses.clear();
+        all.nil_bindings.clear();
+        all.nil_results.clear();
+        const auto message = identity_verdict(file, all, library);
+        if (!any) {
+            check_equal(message, std::string(), name + " has no metadata to remove");
+            continue;
+        }
+        ++cases;
+        const auto minor = written_minor(all);
+        if (!whole && below_1_6.contains(name))
+            check(minor < 6, name + " without any metadata is written at 1." + std::to_string(minor));
+        check((message.starts_with("E0707") && std::ranges::any_of(reasons, [&](const std::string& reason) {
+                   return message.find(reason) != std::string::npos;
+               })) || message.starts_with("E0706: invalid imported NeuraIR: "),
+              name + " without any metadata (format 1." + std::to_string(minor) + "): got '" + message + "'");
+    }
+    if (whole) {
+        std::cout << "nir strip: " << relative.size() << " library files, " << cases << " refusals checked\n";
+        return;
+    }
+    // Every kind that a library file lowered alone holds (the whole-library
+    // run lists them); user casts, singletons, prepared static constants and
+    // laws are in none, and the next test removes the first three.
+    for (const auto* kind : {"accessor.get", "accessor.of", "accessor.set", "binding.last", "class.record",
+                             "class.shareable", "generated", "host binding", "kernel.binding", "overload group",
+                             "parameter.default", "parameter.default.variant", "payload names", "static.implements",
+                             "synchronized", "tag Final", "tag Frozen", "tag Hidden", "tag Immutable", "tag Inline",
+                             "tag Internal", "tag NoDiscard", "tag NotThreadSafe", "tag Pure", "tag Sealed",
+                             "tag Since", "tag Synchronized", "tag ThreadSafe", "ui.factory", "variadic"})
+        check(covered.contains(kind), std::string("the files hold no ") + kind);
+}
+
+// The kinds that no installed library file holds when lowered alone (user
+// casts, singletons, prepared static constants), in a library file of this
+// test's own, linked onto the same file read from source. A law was compared
+// at every version before; no library file declares one.
+NEURA_TEST(nir, a_library_copy_without_metadata_the_installed_library_lacks_is_refused) {
+    const std::string_view text = R"(
+        export let Sample = module (
+            export let Numeric = class (
+                export static const Width: int = 16;
+                export let.as int = func -> int => 19;
+            );
+            export let echo = func(x: int) -> int => x
+                or func(x: string) -> string => x;
+            export let count = func(values: ...int) -> int => values.length;
+            export let Counter = singleton ();
+            export let Mode = enum (Slow { speed: int }, Fast);
+        );
+    )";
+    const auto unit = [&](std::string path) {
+        std::vector<ParsedFile> files;
+        auto source = parse(lex(text, path));
+        source.library_path = "std/core/sample.nra";
+        files.push_back(std::move(source));
+        return lower(files);
+    };
+    const auto installed = unit("trusted/stdlib/std/core/sample.nra");
+    const auto copy = read_nir(write_nir(unit("old/stdlib/std/core/sample.nra")), "copy.nir");
+    const Span site{"consumer.nra", 1, 1};
+    {
+        auto destination = installed;
+        link_ir(destination, copy, site);
+    }
+    std::set<std::string> covered;
+    for (const auto& kind : metadata_kinds(copy)) {
+        auto stripped = copy;
+        if (!kind.strip(stripped)) continue;
+        covered.insert(kind.name);
+        auto destination = installed;
+        std::string message;
+        try {
+            link_ir(destination, read_nir(write_nir(stripped), "copy.nir"), site);
+        } catch (const Diagnostic& error) {
+            message = std::string(error.code()) + ": " + error.what();
+        }
+        check((message.starts_with("E0707") && message.find(kind.reason) != std::string::npos) ||
+                  message.starts_with("E0706: invalid imported NeuraIR: "),
+              "the sample without " + kind.name + " (format 1." + std::to_string(written_minor(stripped)) +
+                  "): expected E0707 saying '" + kind.reason + "' or E0706, got '" + message + "'");
+    }
+    for (const auto* kind : {"user cast", "singleton instance", "static constants", "overload group", "variadic",
+                             "payload names"})
+        check(covered.contains(kind), std::string("the sample holds no ") + kind);
+}
+
+// A library variant whose payloads have no names may not gain them in a
+// .nir: names would change how its values print (`Found{value: x}` instead of
+// `Found(x)`) and what reflection reports.
+NEURA_TEST(nir, a_library_variant_gains_no_payload_names_in_a_nir) {
+    const auto library = fs::canonical(environment.source_dir / "stdlib");
+    const auto file = library / "std/program.nra";
+    const auto honest = lower_sources({file}, {}, library);
+    auto named = honest;
+    bool found = false;
+    for (SymbolId id = 0; id < named.symbols.size(); ++id) {
+        auto& symbol = named.symbols[id];
+        if (symbol.kind == SymbolKind::Variant && symbol.name == "Found" && symbol.payload_names.empty() &&
+            !library_file_of(named, id).empty()) {
+            symbol.payload_names = {"value"};
+            found = true;
+        }
+    }
+    check(found, "Std.Program.Environment.Lookup.Found has an unnamed payload");
+    const auto message = identity_verdict(file, named, library);
+    check(message.starts_with("E0707") && message.find("at 'Found'") != std::string::npos &&
+              message.find("the symbol's payload names differ") != std::string::npos,
+          "payload names added to a library variant: got '" + message + "'");
 }
 
 } // namespace neura::testing

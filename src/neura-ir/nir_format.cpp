@@ -215,6 +215,20 @@ enum LinkFlag : std::uint8_t {
 // A program may load a standard library with named variants even when no
 // user declaration exposes them and no value member can observe their names.
 // Keep such programs at their earlier format minor.
+bool library_payload_names(const IrProgram& program) {
+    const auto& symbols = program.symbols;
+    for (const auto& item : symbols) {
+        if (item.payload_names.empty()) continue;
+        auto scope = item.owner;
+        for (std::size_t steps = 0; scope < symbols.size() && symbols[scope].kind != SymbolKind::File &&
+                                    steps < symbols.size();
+             ++steps)
+            scope = symbols[scope].owner;
+        if (scope < symbols.size() && !symbols[scope].library_path.empty()) return true;
+    }
+    return false;
+}
+
 bool needs_payload_names(const IrProgram& program) {
     const auto& symbols = program.symbols;
     std::vector<std::vector<SymbolId>> children(symbols.size());
@@ -362,10 +376,6 @@ public:
                        (item.bound && mentions_any(*item.bound));
             }))
             version = std::max(version, nir_any_minor);
-        if (named_variants != 0 && version < nir_records_minor) {
-            if (needs_payload_names(program)) version = nir_records_minor;
-            else named_variants = 0;
-        }
         if (std::ranges::any_of(program.bodies, [](const IrBody& body) { return needs_lifetime_minor(body.instructions); }) ||
             std::ranges::any_of(program.symbols, [](const IrSymbol& item) {
                 return std::ranges::any_of(item.attributes, [](const IrAttribute& attribute) {
@@ -376,6 +386,14 @@ public:
         if (!program.laws.empty()) version = std::max(version, nir_laws_minor);
         if (!program.non_nil_uses.empty() || !program.nil_bindings.empty() || !program.nil_results.empty())
             version = std::max(version, nir_narrowing_minor);
+        // Payload names are written whenever the version can carry them. Below
+        // 1.13 they raise the version when a reader could observe them, and
+        // when a standard library file declares them, so that linking compares
+        // them with the installed file's.
+        if (named_variants != 0 && version < nir_records_minor) {
+            if (needs_payload_names(program) || library_payload_names(program)) version = nir_records_minor;
+            else named_variants = 0;
+        }
         polls_ = version >= 9;
         u16(version);
         count(files_.size());
