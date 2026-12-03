@@ -2058,6 +2058,9 @@ if(BUILD_TESTING AND NEURA_SDK)
     add_test(NAME app-ui-trace COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/apps/ui-ops/trace.py" "$<TARGET_FILE:neura>")
     set_tests_properties(app-ui-trace PROPERTIES TIMEOUT 180)
+    add_test(NAME app-ui-model-host-events COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/apps/ui/model-host-events.py" "$<TARGET_FILE:neura>")
+    set_tests_properties(app-ui-model-host-events PROPERTIES TIMEOUT 60)
     # A Neura application in headless Chromium and Firefox through Std.Web.mount. It needs the browser
     # runtime of the wasm-runtime preset (configure with -DNEURA_WASM_HOST=ON, build the neura_wasm target),
     # Node, and the browsers. The two checks are registered only when that runtime exists when this build

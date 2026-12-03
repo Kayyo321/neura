@@ -144,4 +144,49 @@ let EqualityHashTests = module (
         test.assert_equal_string("FocusEvent", new ui.FocusEvent().to_string());
         agree(new ui.FocusEvent(), new ui.FocusEvent());
     };
+
+    // Every event class and field a browser delivers can be scripted, so each value reaches a handler.
+    export let test_model_host_scripts_every_field = func() -> void {
+        let session = new Session();
+        let seen: string[list] = new;
+        let pointer = new func(event: ui.PointerEvent) {
+            seen.append(event.to_string());
+        };
+        last shift = model.modifiers(false, false, false, true);
+        session.host.pointer_down(1, session.top, pointer, 3.0, 4.0, shift, 2, ui.PointerKind.Pen);
+        session.host.pointer_up(2, session.top, pointer, 5.0, 6.0, nil, 1, ui.PointerKind.Touch);
+        session.host.pointer_move(3, session.top, pointer, 7.0, 8.0, nil, 255, ui.PointerKind.Other);
+        session.host.input(4, session.top, new func(event: ui.InputEvent) {
+            seen.append(event.to_string());
+        }, "on", true, true);
+        session.host.focus_in(5, session.top, new func(event: ui.FocusEvent) {
+            seen.append("focus " .. event.to_string());
+        });
+        session.host.toggle(6, session.top, new func(event: ui.ToggleEvent) {
+            seen.append(event.to_string());
+        }, true);
+        session.host.close_dialog(7, session.top, new func(event: ui.CloseEvent) {
+            seen.append(event.to_string());
+        }, "confirm");
+        session.host.click(8, session.top, new func(event: ui.ClickEvent) {
+            seen.append(event.to_string());
+        }, 2, 9.0, 10.0, shift, 2);
+        session.host.change(9, session.top, new func(event: ui.ChangeEvent) {
+            seen.append(event.to_string());
+        }, "b", true);
+        session.run();
+        test.assert_equal_int64(9, seen.length as int64);
+        last none = "Modifiers(alt=false, ctrl=false, meta=false, shift=false)";
+        last held = "Modifiers(alt=false, ctrl=false, meta=false, shift=true)";
+        test.assert_equal_string("PointerEvent(x=3.0, y=4.0, button=2, kind=Pen, modifiers=" .. held .. ")", seen[0]);
+        test.assert_equal_string("PointerEvent(x=5.0, y=6.0, button=1, kind=Touch, modifiers=" .. none .. ")", seen[1]);
+        test.assert_equal_string("PointerEvent(x=7.0, y=8.0, button=255, kind=Other, modifiers=" .. none .. ")",
+            seen[2]);
+        test.assert_equal_string("InputEvent(value=on, checked=true, composing=true)", seen[3]);
+        test.assert_equal_string("focus FocusEvent", seen[4]);
+        test.assert_equal_string("ToggleEvent(open=true)", seen[5]);
+        test.assert_equal_string("CloseEvent(return_value=confirm)", seen[6]);
+        test.assert_equal_string("ClickEvent(button=2, x=9.0, y=10.0, modifiers=" .. held .. ", detail=2)", seen[7]);
+        test.assert_equal_string("ChangeEvent(value=b, checked=true)", seen[8]);
+    };
 );
