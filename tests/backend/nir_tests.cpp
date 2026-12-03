@@ -1725,6 +1725,7 @@ struct VisibilityFixture {
         std::ofstream(source) << R"(let console = import:Std.Io.Console;
 let program = import:Std.Program;
 let random = import:Std.Random.Random;
+let string_maps = import:Std.Collections.StringMap;
 let.promote _ = import:Std.Core.Optional;
 
 let work = func(x: int) -> int => x + 1;
@@ -1734,6 +1735,7 @@ export let Main = module : program.Entry (
         console.print_line(random.seeded(1).next_uint64().to_string());
         last maybe = Optional<int32>.Some(3);
         console.print_line(maybe.to_string());
+        console.print_line(string_maps.create<int32>().size().to_string());
         scope (group) {
             let task = spawn work(41);
             console.print_line(task.join().to_string());
@@ -2092,14 +2094,152 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
         }
     }
 
-    // 11. The program file claims a library identity: one that is not an
+    // 11. Values of sealed types without the named seal: a Task<Seal> around
+    // a real Spawn, a Random allocated without running a constructor, a
+    // program class extending the final Random or the sealed-only StringMap
+    // without running their constructors, a write of a fixed library field,
+    // a program class with a field of the seal type, an unpack from any to
+    // the seal.
+    {
+        const auto task = fixture.find("", [&](const IrNode& node) {
+            return node.op == IrOp::Allocate && in_range(honest, node.symbol) &&
+                   fixture.file_of(honest, node.symbol) == "std/concurrent/task.nra";
+        });
+        if (task) {
+            // The program's own `let task = spawn work(41);` in its scope,
+            // typed Task<Seal>, and `task.join()` kept as a Seal: the spawned
+            // function still returns an int32.
+            auto program = honest;
+            const auto is_join = [&](const IrNode& node) {
+                return (node.op == IrOp::Call || node.op == IrOp::VirtualCall) && in_range(program, node.symbol) &&
+                       program.symbols[node.symbol].name == "join";
+            };
+            std::function<std::optional<IrNode>(const IrNode&)> join_in = [&](const IrNode& node) -> std::optional<IrNode> {
+                if (is_join(node)) return node;
+                for (const auto* region : {&node.operands, &node.body, &node.alternative})
+                    for (const auto& child : *region)
+                        if (auto found = join_in(child)) return found;
+                return std::nullopt;
+            };
+            std::function<void(IrNode&)> retype = [&](IrNode& node) {
+                if (node.op == IrOp::Allocate && in_range(program, node.symbol) &&
+                    fixture.file_of(program, node.symbol) == "std/concurrent/task.nra")
+                    node.type.arguments = {seal_type};
+                if (node.op == IrOp::Initialize && !node.operands.empty() && node.operands.front().op == IrOp::Allocate &&
+                    in_range(program, node.symbol) &&
+                    fixture.file_of(program, node.operands.front().symbol) == "std/concurrent/task.nra")
+                    program.symbols[node.symbol].type.arguments = {seal_type};
+                if (node.op == IrOp::Load && in_range(program, node.symbol) &&
+                    program.symbols[node.symbol].type.name.starts_with("Task"))
+                    node.type = program.symbols[node.symbol].type;
+                if (node.op == IrOp::TaskScope)
+                    for (auto& statement : node.body)
+                        if (statement.op != IrOp::Initialize)
+                            if (auto join = join_in(statement)) {
+                                join->type = seal_type;
+                                IrNode discard{};
+                                discard.op = IrOp::Discard;
+                                discard.type = IrType{TypeKind::Void, "void", no_symbol, {}};
+                                discard.span = statement.span;
+                                discard.symbol = no_symbol;
+                                discard.operands.push_back(std::move(*join));
+                                statement = std::move(discard);
+                            }
+                for (auto* region : {&node.operands, &node.body, &node.alternative})
+                    for (auto& child : *region) retype(child);
+            };
+            for (auto& body : program.bodies)
+                if (body.owner == fixture.main)
+                    for (auto& node : body.instructions) retype(node);
+            refused(program, "Task<Seal> around a real spawn", "Random.Seal");
+        }
+        const auto random_class = fixture.symbol_named(random_file, "Random", "Random");
+        auto bare = literal(IrOp::Allocate, honest.symbols[random_class].type, "", span);
+        refused(fixture.with_statement(bare), "Random without a constructor", "Random");
+        const auto string_map = fixture.symbol_named("std/collections/string-map.nra", "StringMap", "StringMap");
+        for (const auto base : {random_class, string_map}) {
+            if (base == no_symbol) continue;
+            auto program = honest;
+            IrSymbol derived{};
+            derived.kind = SymbolKind::Class;
+            derived.name = "Derived";
+            derived.base = base;
+            derived.exported = true;
+            const auto id = fixture.add_declaration(program, std::move(derived));
+            program.symbols[id].type = IrType{TypeKind::Object, "Derived", id, {}};
+            refused(program, "class extending " + honest.symbols[base].name + " without its constructor",
+                    honest.symbols[base].name);
+        }
+        SymbolId fixed = no_symbol;
+        for (SymbolId id = 0; id < honest.symbols.size() && fixed == no_symbol; ++id) {
+            const auto& item = honest.symbols[id];
+            if (item.kind == SymbolKind::Field && item.exported && library_declaration(honest, id) &&
+                (item.constant || find_attribute(item, AttributeId::BindingLast)) &&
+                (item.type.kind == TypeKind::Integer || item.type.kind == TypeKind::String) &&
+                in_range(honest, item.owner) && honest.symbols[item.owner].kind == SymbolKind::Class &&
+                honest.symbols[item.owner].generics.empty())
+                fixed = id;
+        }
+        check(fixed != no_symbol, "the library has an exported fixed field");
+        if (fixed != no_symbol) {
+            const auto& field = honest.symbols[fixed];
+            IrNode destination = literal(IrOp::Field, field.type, "", span);
+            destination.symbol = fixed;
+            destination.operands.push_back(literal(IrOp::Nil, honest.symbols[field.owner].type, "", span));
+            IrNode store = literal(IrOp::Store, IrType{TypeKind::Void, "void", no_symbol, {}}, "", span);
+            store.operands.push_back(std::move(destination));
+            store.operands.push_back(field.type.kind == TypeKind::Integer
+                                         ? literal(IrOp::Integer, field.type, "0", span)
+                                         : literal(IrOp::String, field.type, "x", span));
+            auto program = honest;
+            for (auto& body : program.bodies)
+                if (body.owner == fixture.main) body.instructions.insert(body.instructions.begin(), store);
+            refused(program, "write of a fixed library field", field.name);
+        }
+        {
+            auto program = honest;
+            IrSymbol holder{};
+            holder.kind = SymbolKind::Class;
+            holder.name = "Holder";
+            holder.exported = true;
+            const auto id = fixture.add_declaration(program, std::move(holder));
+            program.symbols[id].type = IrType{TypeKind::Object, "Holder", id, {}};
+            IrSymbol field{};
+            field.kind = SymbolKind::Field;
+            field.name = "seal";
+            field.exported = true;
+            field.type = seal_type;
+            field.owner = id;
+            field.span = span;
+            program.symbols.push_back(std::move(field));
+            refused(program, "program class field of the seal type", "Random.Seal");
+            auto result_field = program;
+            const auto result = fixture.find("", [&](const IrNode& node) { return node.op == IrOp::EnumConstruct; });
+            if (result) {
+                result_field.symbols.back().type = result->type;
+                result_field.symbols.back().type.arguments = {seal_type};
+                refused(result_field, "program class field of Optional<Seal>", "Random.Seal");
+            }
+        }
+        {
+            // The verifier refuses an unpack outside its tag test; the rule
+            // refuses the type as a named reference whatever the shape.
+            IrNode unpack = literal(IrOp::AnyUnpack, seal_type, "", span);
+            unpack.operands.push_back(literal(IrOp::Nil, IrType{TypeKind::Any, "any", no_symbol, {}}, "", span));
+            const auto issues = verify_library_visibility(fixture.with_statement(unpack));
+            if (issues.empty() || issues.front().message.find("Random.Seal") == std::string::npos)
+                problems.push_back("unpack to the seal: not refused by the rule");
+        }
+    }
+
+    // 12. The program file claims a library identity: one that is not an
     // installed file, and one that is. The identity check refuses both
     // before the rule runs, so a program body cannot pass as library code.
-    for (const std::string claim : {"std/zz/forged.nra", "std/random/random.nra"}) {
+    // The third claim is an installed file the program does not embed.
+    const auto program_file = source_file(honest, fixture.main);
+    for (const std::string claim : {"std/zz/forged.nra", "std/random/random.nra", "std/crypto/token/biscuit.nra"}) {
         auto claimed = fixture.with_statement(sealed);
-        for (auto& symbol : claimed.symbols)
-            if (symbol.kind == SymbolKind::File && symbol.library_path.empty() && symbol.name == fixture.source.string())
-                symbol.library_path = claim;
+        claimed.symbols[program_file].library_path = claim;
         try {
             check_artifact_library((fixture.directory / "claimed.nir").string(), write_nir(claimed), fixture.library);
             fail("a program file claimed the library identity " + claim);
