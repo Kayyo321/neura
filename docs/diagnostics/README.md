@@ -318,6 +318,7 @@ Errors about circuit conversion and the image.
 | [E0807](E0807.md) | literal not representable in the circuit |
 | [E0808](E0808.md) | generic specialization limit exceeded |
 | [E0809](E0809.md) | syntax nesting limit exceeded |
+| [E0810](E0810.md) | lowering nesting limit exceeded |
 | [E0899](E0899.md) | internal compiler error |
 
 ## E09xx: Tags

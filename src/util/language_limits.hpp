@@ -13,4 +13,9 @@ namespace neura::limits {
 // The depth of the syntax tree, which the parser counts (E0809).
 inline constexpr std::size_t syntax_nesting = 4096;
 
+// The nesting of lowering's own work (E0810): the syntax of a declaration,
+// together with the declarations that lowering resolves inside it because
+// they are used before they are resolved.
+inline constexpr std::size_t lowering_nesting = 6144;
+
 } // namespace neura::limits
