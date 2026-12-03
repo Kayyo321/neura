@@ -74,6 +74,27 @@ let PointerTests = module (
         return found;
     };
 
+    // Tries to replace `expected` by a new target of number `mine`.
+    let race = func(slot: AtomicPointer<Version>, expected: SharedPointer<Version>, mine: int) -> int {
+        last desired: SharedPointer<Version> = new(new Version(mine));
+        last won = slot.compare_exchange(expected, desired);
+        desired.release();
+        if (won) {
+            return 1;
+        }
+        return 0;
+    };
+
+    // Swaps in a new target of number `mine` and returns the number of the one it replaced.
+    let trade = func(slot: AtomicPointer<Version>, mine: int) -> int {
+        last next: SharedPointer<Version> = new(new Version(mine));
+        last previous = slot.swap(next);
+        last number = previous.read().number;
+        previous.release();
+        next.release();
+        return number;
+    };
+
     export let test_soft_claims_stay_exact = func() -> void {
         let strong: SharedPointer<Version> = new(new Version(1));
         let first: SoftPointer<Version> = new(strong);
@@ -127,5 +148,44 @@ let PointerTests = module (
         last last_seen = slot.load();
         test.assert(valid);
         test.assert(last_seen.read().number == 104 || last_seen.read().number == 204);
+    };
+
+    // Four tasks compare-exchange from the same expected target: exactly one succeeds, and the slot then holds
+    // that task's target.
+    export let test_compare_exchange_has_one_winner = func() -> void {
+        let first: SharedPointer<Version> = new(new Version(0));
+        let slot: AtomicPointer<Version> = new(first);
+        let wins = 0;
+        scope {
+            last a = spawn race(slot, first, 1);
+            last b = spawn race(slot, first, 2);
+            last c = spawn race(slot, first, 4);
+            last d = spawn race(slot, first, 8);
+            wins = a.join() + b.join() + c.join() + d.join();
+        }
+        last now = slot.load();
+        test.assert_equal_int32(1, wins);
+        test.assert(now.read().number == 1 || now.read().number == 2 || now.read().number == 4
+                    || now.read().number == 8);
+        now.release();
+        first.release();
+    };
+
+    // Three tasks swap new targets into one slot: each replaced target goes to exactly one caller, so what the
+    // callers got back and what the slot holds at the end are the four distinct numbers.
+    export let test_swap_hands_each_target_to_one_caller = func() -> void {
+        let first: SharedPointer<Version> = new(new Version(1));
+        let slot: AtomicPointer<Version> = new(first);
+        first.release();
+        let returned = 0;
+        scope {
+            last a = spawn trade(slot, 2);
+            last b = spawn trade(slot, 4);
+            last c = spawn trade(slot, 8);
+            returned = a.join() + b.join() + c.join();
+        }
+        last now = slot.load();
+        test.assert_equal_int32(15, returned + now.read().number);
+        now.release();
     };
 );

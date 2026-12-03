@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise managed pointer lifetimes, bounds, and isolation through the SDK."""
 
+import functools
 import json
 import os
 import pathlib
@@ -55,7 +56,21 @@ let App = module:program.Entry (
 """
 
 
+def both_builds(test):
+    """Runs a test with the optimizer on, then off: the same output and counts are expected from both."""
+    @functools.wraps(test)
+    def run(self):
+        for flags in ((), ("--no-optimize",)):
+            with self.subTest(build=flags or "optimized"):
+                self.build_flags = flags
+                test(self)
+        self.build_flags = ()
+    return run
+
+
 class PointerTests(unittest.TestCase):
+    build_flags = ()
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="neura-pointer-")
         self.addCleanup(temporary.cleanup)
@@ -69,7 +84,7 @@ class PointerTests(unittest.TestCase):
 
     def build(self, source, *flags, warnings=()):
         self.source.write_text(source, encoding="utf-8")
-        built = self.command("build", "--error-format=json", *flags, self.source, "-o", self.image)
+        built = self.command("build", "--error-format=json", *flags, *self.build_flags, self.source, "-o", self.image)
         self.assertEqual(built.returncode, 0, built.stderr)
         observed = []
         for line in built.stderr.splitlines():
@@ -167,6 +182,77 @@ let make = func -> ListPointer<int64> {
             self.assert_counts_agree(self.run_modes(0, expected))
             self.run_modes(139, expected, "index out of bounds: stale ListPointer view", ("change",))
 
+    NIL_DECLARATIONS = """
+.Immutable
+let Fixed = class (
+    export last n: int = 0;
+);
+let Mutable = class (
+    export let n: int = 0;
+);
+
+let nil_unique = func(pointer: UniquePointer<Mutable>) {
+    let _ = pointer.with_read<int>(func(target: Mutable) -> int => target.n);
+};
+let nil_shared = func(pointer: SharedPointer<Fixed>) {
+    let _ = pointer.read();
+};
+let nil_weak = func(pointer: WeakPointer<Fixed>) {
+    let _ = pointer.is_alive();
+};
+let nil_soft = func(pointer: SoftPointer<Fixed>) {
+    let _ = pointer.is_available();
+};
+let nil_atomic = func(pointer: AtomicPointer<Fixed>) {
+    pointer.load().release();
+};
+let nil_locked = func(pointer: LockedPointer<int64>) {
+    let _ = pointer.read();
+};
+let nil_text = func(kind: string) -> string {
+    if (kind == "unique-text") {
+        let pointer: UniquePointer<Mutable> = nil;
+        return pointer.to_string();
+    } else if (kind == "shared-text") {
+        let pointer: SharedPointer<Fixed> = nil;
+        return pointer.to_string();
+    } else if (kind == "weak-text") {
+        let pointer: WeakPointer<Fixed> = nil;
+        return pointer.to_string();
+    } else if (kind == "soft-text") {
+        let pointer: SoftPointer<Fixed> = nil;
+        return pointer.to_string();
+    } else if (kind == "atomic-text") {
+        let pointer: AtomicPointer<Fixed> = nil;
+        return pointer.to_string();
+    }
+    let pointer: LockedPointer<int64> = nil;
+    return pointer.to_string();
+};
+"""
+
+    def test_a_method_of_a_nil_pointer_traps(self):
+        # Neura0.3.1.md 6.3, item 16 and 3.2, for the six types of 2.4 to 2.9:
+        # a method call on nil is trap 139 in every tier, in both builds.
+        body = """
+        let kind = args[0];
+        if (kind == "unique") { nil_unique(nil); }
+        else if (kind == "shared") { nil_shared(nil); }
+        else if (kind == "weak") { nil_weak(nil); }
+        else if (kind == "soft") { nil_soft(nil); }
+        else if (kind == "atomic") { nil_atomic(nil); }
+        else if (kind == "locked") { nil_locked(nil); }
+        else { console.println("{}", nil_text(kind)); }
+"""
+        for flags in ((), ("--no-optimize",)):
+            self.build(program(body, self.NIL_DECLARATIONS), *flags,
+                       warnings=tuple(("W0007", "nil") for _ in range(6)) + tuple(("W0006", "pointer") for _ in range(6)))
+            for kind in ("unique", "shared", "weak", "soft", "atomic", "locked"):
+                with self.subTest(flags=flags, kind=kind):
+                    self.run_modes(139, "", "nil class reference", (kind,))
+                with self.subTest(flags=flags, kind=kind, method="to_string"):
+                    self.run_modes(139, "", "nil class reference", (kind + "-text",))
+
     def test_bounds_and_nil(self):
         self.build(program('''
         let original: int[] = [1, 2, 3];
@@ -191,6 +277,48 @@ let make = func -> ListPointer<int64> {
             self.run_modes(139, "", "source bounds failure (trap reason 2)", (case,))
         self.run_modes(139, "", "nil class reference", ("nil",))
         self.run_modes(139, "", "nil class reference", ("nil-cell",))
+
+    def test_list_pointer_indices_at_the_extremes(self):
+        # Neura0.3.1.md 6.3, item 4: an index of a view is an int32 (Numbers.md: int is int32), so its extremes are
+        # -1, the int32 minimum and maximum, and exactly the length. Each traps with the same reason in every tier
+        # and in both builds, through value_at and set, over an array, a subview and a list.
+        source = program('''
+        let original: int[] = [1, 2, 3, 4];
+        let view: ListPointer<int> = new(original, 1, 4);
+        let items: int[list] = new([1, 2, 3, 4]);
+        let listed: ListPointer<int> = new(items, 1, 4);
+        let inner = view.sub(1, 3);
+        let index = 0;
+        if (args[1] == "neg") { index = -1; }
+        else if (args[1] == "min") { index = -2147483648; }
+        else if (args[1] == "max") { index = 2147483647; }
+        else if (args[1] == "len") { index = 3; }
+        else if (args[1] == "ok") { index = 2; }
+        if (args[0] == "get") { console.println("{}", view.value_at(index)); }
+        else if (args[0] == "set") { view.set(index, 9); console.println("{}", view.value_at(index)); }
+        else if (args[0] == "list-get") { console.println("{}", listed.value_at(index)); }
+        else if (args[0] == "list-set") { listed.set(index, 9); console.println("{}", listed.value_at(index)); }
+        else { console.println("{}", inner.value_at(index - 1)); }
+''')
+        for flags in ((), ("--no-optimize",)):
+            self.build(source, *flags)
+            for access in ("get", "set", "list-get", "list-set"):
+                with self.subTest(flags=flags, access=access, index="ok"):
+                    self.assert_counts_agree(self.run_modes(0, "4\n" if access.endswith("get") else "9\n", None, (access, "ok")))
+                for index in ("neg", "min", "max", "len"):
+                    with self.subTest(flags=flags, access=access, index=index):
+                        self.assert_counts_agree(
+                            self.run_modes(139, "", "source bounds failure (trap reason 2)", (access, index)))
+            # A subview's own length is 2: index 2 of the inner view is one past its end, though still inside the
+            # array it views.
+            with self.subTest(flags=flags, access="sub", index="len"):
+                self.run_modes(139, "", "source bounds failure (trap reason 2)", ("sub", "len"))
+        # An int64 index is not an int32: it is rejected where it is written, so no wider value reaches the view.
+        self.source.write_text(source.replace(
+            "let index = 0;", "let index: int64 = 9223372036854775807;"), encoding="utf-8")
+        checked = self.command("check", "--error-format=json", self.source)
+        self.assertEqual(checked.returncode, 1, checked.stderr)
+        self.assertEqual(json.loads(checked.stderr.splitlines()[0])["code"], "E0403", checked.stderr)
 
     def test_erasure_reflection_and_native_packing(self):
         declarations = "let types = import:Std.Reflect.Type.TypeDescriptor;\n" + FOREIGN + """
@@ -442,6 +570,7 @@ let scoped = func(owner: SharedPointer<Node>) -> Result<Unit> {
 };
 """
 
+    @both_builds
     def test_shared_and_weak_pointers(self):
         self.build(program("""
         let root: SharedPointer<Node> = new(new Node(1));
@@ -487,6 +616,7 @@ let scoped = func(owner: SharedPointer<Node>) -> Result<Unit> {
         self.run_modes(134, expected, "invalid state: SharedPointer is borrowed by with_mut", ("borrowed",))
         self.run_modes(139, expected, "pointer-owned storage is released by collection", ("destroy",))
 
+    @both_builds
     def test_shared_pointers_cross_tasks_with_immutable_targets(self):
         self.build(program("""
         let root: SharedPointer<Config> = new(new Config(7));
@@ -586,6 +716,12 @@ let keep = func(item: Registered) {
             "let take = func -> SharedPointer<Node> {\n    let node = new Node();\n    return new(node);\n};",
             "let take = func -> SharedPointer<int[]> {\n    let data: int[] = [1, 2];\n    return new(data);\n};",
             "let take = func -> SharedPointer<int[list]> => new(new([1, 2]));",
+            # A range literal is a fresh list, whatever its bounds read: they are copied integers (M7b).
+            "let take = func(n: int64) -> SharedPointer<int64[list]> => new(new(0 .. n));",
+            "let take = func(source: SharedPointer<Node>) -> SharedPointer<int64[list]> =>\n"
+            "    new(new(0 .. source.read().value));",
+            "let take = func -> SharedPointer<int64[list]> {\n    let items: int64[list] = new(0 .. 3);\n"
+            "    return new(items);\n};",
         ):
             with self.subTest(accepted=body):
                 self.accept(declarations + body + "\n")
@@ -598,6 +734,11 @@ let keep = func(item: Registered) {
              "'node' is used again elsewhere"),
             ("constructor keeps it", "let take = func -> SharedPointer<Registered> => new(new Registered());",
              "new(new Registered())", "the constructor of 'Registered' keeps its receiver"),
+            ("named range used twice", "let take = func -> SharedPointer<int64[list]> {\n"
+             "    let items: int64[list] = new(0 .. 3);\n    items.append(9);\n    return new(items);\n};",
+             "return new(items)", "'items' is used again elsewhere"),
+            ("list parameter", "let take = func(items: int64[list]) -> SharedPointer<int64[list]> => new(items);",
+             "new(items)", None),
         ):
             with self.subTest(rejected=name):
                 diagnostic = self.reject(declarations + body + "\n", "E0465",
@@ -610,6 +751,7 @@ let keep = func(item: Registered) {
         self.build(source)
         self.run_modes(0, "1 1\n3\n1\n10\n")
 
+    @both_builds
     def test_atomic_and_locked_pointers(self):
         self.build(pathlib.Path(__file__).with_name("spec-atomic-locked.nra").read_text(encoding="utf-8"))
         self.assert_counts_agree(self.run_modes(0, "false false true false\n2\ntrue false\n"))
@@ -648,6 +790,7 @@ let Box = class (
         self.run_modes(134, "4 LockedPointer\n", "invalid state: released SharedPointer", ("released",))
         self.run_modes(134, "4 LockedPointer\n", "invalid state: guard already held", ("reentry",))
 
+    @both_builds
     def test_atomic_and_locked_pointers_cross_tasks(self):
         self.build(program("""
         let counter: LockedPointer<int64> = new(0);
@@ -900,6 +1043,53 @@ let pressure = func(rounds: int, size: int64) -> int {
                 self.build(source, *flags)
                 # The largest heap in which the run still evicts, found at
                 # tier 0: the larger the heap, the later the evicting round.
+                def evicts(cells):
+                    result = self.run_tier0(cells)
+                    return result.returncode != 0 or result.stdout.split()[-1] == "false"
+                limit = self.soft_limit(500, 100000, lambda cells: not evicts(cells)) - 1
+                runs = self.run_modes(0, None, limits=("--max-heap-cells", str(limit)))
+                seen = {result.stdout for result in runs.values()}
+                self.assertEqual(len(seen), 1, seen)
+                changed, length, available = seen.pop().split()
+                self.assertGreater(int(changed), 100)
+                self.assertEqual((length, available), ("400", "false"))
+
+    def test_soft_reads_around_an_evicting_object_allocation(self):
+        # As the test above, but the allocation between the two reads is an object (`new Pad()`), chained by a field store, with no list append (which would
+        # summarize as an allocation itself): the
+        # optimizer's effect summary of an object allocation must still say that it may evict (effects.cpp, the
+        # soft cell fields), so the second read is not replaced by the first.
+        source = program("""
+        let strong = make(1000);
+        let cache: SoftPointer<Blob> = new(strong);
+        strong.release();
+        let head: Pad = nil;
+        let count = 0;
+        let changed = -1;
+        for (let round: int = 0; round < 400; round++) {
+            let before = cache.is_available();
+            let pad = new Pad();
+            pad.next = head;
+            head = pad;
+            count += 1;
+            let after = cache.is_available();
+            if (before != after) {
+                changed = round;
+            }
+        }
+        console.println("{} {} {}", changed, count, cache.is_available());
+""", self.SOFT_DECLARATIONS + """
+let Pad = class (
+    export let a: int64 = 0;
+    export let b: int64 = 0;
+    export let c: int64 = 0;
+    export let next: Pad = nil;
+);
+""")
+        for flags in ((), ("--no-optimize",)):
+            with self.subTest(flags=flags):
+                self.build(source, *flags)
+
                 def evicts(cells):
                     result = self.run_tier0(cells)
                     return result.returncode != 0 or result.stdout.split()[-1] == "false"
