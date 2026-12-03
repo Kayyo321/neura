@@ -2,8 +2,10 @@
 
 #include "attributes.hpp"
 #include "host_binding.hpp"
+#include "tags.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <string>
 
 namespace neura {
@@ -144,7 +146,7 @@ private:
     bool member(SymbolId id) const {
         const auto& item = symbol(id);
         if (item.kind != SymbolKind::Function && item.kind != SymbolKind::Field) return false;
-        if (!valid(item.owner)) return false;
+        if (!valid(item.owner) || is_static_scope(symbol(item.owner))) return false;
         const auto kind = symbol(item.owner).kind;
         return kind == SymbolKind::Class || kind == SymbolKind::Interface;
     }
@@ -161,7 +163,7 @@ private:
     // The library-internal enum a value of `type` holds in place, whose
     // default value is one of its variants, or no_symbol.
     SymbolId internal_value_in(const IrType& type) const {
-        if (type.kind == TypeKind::Enum && visibility_.internal(type.symbol)) return type.symbol;
+        if (type.kind == TypeKind::Enum) return internal_in(type);
         if (type.kind != TypeKind::Tuple && type.kind != TypeKind::Array) return no_symbol;
         for (const auto& argument : type.arguments)
             if (const auto found = internal_value_in(argument); found != no_symbol) return found;
@@ -224,25 +226,53 @@ private:
         if (visibility_.internal(target)) report(node.span, target, "a program names the");
     }
 
+    // The operations whose value may have a type that mentions a
+    // library-internal declaration: they pass on a value some other node
+    // made (a read, a call's result, a part of an aggregate), or they are
+    // checked as named references (allocation, variant construction, type
+    // test or cast, unpack). Every other operation would make such a value
+    // from nothing (a literal, nil, a conversion, a scheduler or host result
+    // typed by the node alone).
+    static bool passes_on(IrOp op) {
+        switch (op) {
+        case IrOp::Load: case IrOp::Field: case IrOp::Index: case IrOp::RemoveAt: case IrOp::Project:
+        case IrOp::EnumProject:
+        case IrOp::Call: case IrOp::VirtualCall: case IrOp::CallClosure: case IrOp::Receiver:
+        case IrOp::Reference: case IrOp::MakeClosure: case IrOp::ScopedValue: case IrOp::SelectValue:
+        case IrOp::Tuple: case IrOp::Collection: case IrOp::RepeatCollection: case IrOp::Pending:
+        case IrOp::Allocate: case IrOp::EnumConstruct: case IrOp::ClassIs: case IrOp::ClassCast:
+        case IrOp::AnyUnpack:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     void check_value_type(const IrNode& node) {
-        switch (node.op) {
-        // Made from nothing: no value of a library-internal type.
-        case IrOp::Integer: case IrOp::Float: case IrOp::String: case IrOp::Boolean: case IrOp::Nil:
-        case IrOp::Convert: case IrOp::ReinterpretFloat:
+        if (!passes_on(node.op)) {
             if (const auto found = internal_in(node.type); found != no_symbol)
-                report(node.span, found, "a literal, nil or conversion makes a value of the");
-            break;
+                report(node.span, found, "an operation makes from nothing a value of the");
+        }
+        switch (node.op) {
         // Named by its type: allocation, variant construction, type test or
         // cast, unpack from any.
         case IrOp::Allocate: case IrOp::EnumConstruct: case IrOp::ClassIs: case IrOp::ClassCast:
         case IrOp::AnyUnpack:
-            if (generated(node)) break;
-            if (const auto found = internal_in(node.type); found != no_symbol)
-                report(node.span, found, "a program names the type");
+            if (const auto found = internal_in(node.type); found != no_symbol) {
+                // A Task<T> that lowering makes around a Spawn: T is the
+                // spawned call's result, which the closure's type carries.
+                const bool task = generated(node) && node.op == IrOp::Allocate && !node.operands.empty() &&
+                                  !node.operands.front().operands.empty() &&
+                                  mentions(node.operands.front().operands.front().type, found);
+                if (!task && !(generated(node) && !constructor_of(node.symbol, "std/concurrent/task.nra", "Task")))
+                    report(node.span, found, "a program names the type");
+            }
             break;
         default:
             break;
         }
+        if (node.op == IrOp::Allocate) check_allocation(node);
+        if (node.op == IrOp::Store && !node.operands.empty()) check_store(node.operands.front());
         // A type argument a program could not write, unless an argument of
         // the same operation holds a value of a type that mentions it, from
         // which it was inferred.
@@ -254,6 +284,31 @@ private:
             });
             if (!held && !generated(node)) report(node.span, found, "a type argument names the");
         }
+    }
+
+    // An allocation of a library class runs one of that class's constructors
+    // when it has any, as `new` does in source.
+    void check_allocation(const IrNode& node) {
+        const auto cls = node.type.symbol;
+        if (node.type.kind != TypeKind::Object || !valid(cls) || !library_declaration(program_, cls)) return;
+        if (valid(node.symbol)) {
+            if (symbol(node.symbol).owner != cls) report(node.span, cls, "an allocation runs another constructor than");
+            return;
+        }
+        const bool constructed = std::ranges::any_of(program_.symbols, [&](const IrSymbol& item) {
+            return item.owner == cls && item.kind == SymbolKind::Function && item.name == "init";
+        });
+        if (constructed) report(node.span, cls, "an allocation skips every constructor of");
+    }
+
+    // A program body is never the constructor of a library class, so it
+    // writes no `last` or `const` field of one.
+    void check_store(const IrNode& destination) {
+        if (destination.op != IrOp::Field || !valid(destination.symbol)) return;
+        const auto& field = symbol(destination.symbol);
+        if (!library_declaration(program_, destination.symbol)) return;
+        if (field.constant || find_attribute(field, AttributeId::BindingLast))
+            report(destination.span, destination.symbol, "a program writes the fixed field");
     }
 
     bool mentions(const IrType& type, SymbolId target) const {
@@ -272,6 +327,40 @@ private:
         if (scope) scopes_.pop_back();
     }
 
+    // A program class may extend a library class only as source can: not a
+    // #Final or #Sealed one (E0912, E0913), and each of its constructors runs
+    // one of the base's when the base has any.
+    void check_library_base(SymbolId cls, SymbolId base) {
+        const auto& parent = symbol(base);
+        if (has_tag(parent, TagId::Final) || has_tag(parent, TagId::Sealed)) {
+            report(symbol(cls).span, base, "a program class extends the final or sealed");
+            return;
+        }
+        std::vector<SymbolId> inits;
+        bool base_constructed = false;
+        for (SymbolId id = 0; id < program_.symbols.size(); ++id) {
+            const auto& item = program_.symbols[id];
+            if (item.kind != SymbolKind::Function || item.name != "init") continue;
+            if (item.owner == base) base_constructed = true;
+            if (item.owner == cls) inits.push_back(id);
+        }
+        if (!base_constructed) return;
+        if (inits.empty()) report(symbol(cls).span, base, "a program class never runs a constructor of");
+        for (const auto init : inits) {
+            bool runs = false;
+            std::function<void(const IrNode&)> find = [&](const IrNode& node) {
+                if (node.op == IrOp::BaseInitialize && valid(node.symbol) && symbol(node.symbol).owner == base)
+                    runs = true;
+                for (const auto* region : {&node.operands, &node.body, &node.alternative})
+                    for (const auto& child : *region) find(child);
+            };
+            for (const auto& body : program_.bodies)
+                if (body.owner == init)
+                    for (const auto& node : body.instructions) find(node);
+            if (!runs) report(symbol(init).span, base, "a program constructor never runs a constructor of");
+        }
+    }
+
     void check_declaration(SymbolId id) {
         const auto& item = symbol(id);
         const auto& span = item.span;
@@ -280,6 +369,8 @@ private:
             if (valid(target) && visibility_.internal(target)) report(span, target, "a program declaration names the");
         };
         named(item.base);
+        if (item.kind == SymbolKind::Class && valid(item.base) && library_declaration(program_, item.base))
+            check_library_base(id, item.base);
         if (valid(item.overrides) && library_declaration(program_, item.overrides) &&
             !(member(item.overrides) ? symbol(item.overrides).exported : !visibility_.internal(item.overrides)))
             report(span, item.overrides, "a program declaration overrides the");
