@@ -4,6 +4,7 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <cstdlib>
 #include <fstream>
 #ifdef __linux__
 #include <cstdarg>
@@ -281,6 +282,44 @@ int main() {
     openat2_missing = false;
 #endif
 #ifdef _WIN32
+    // Junctions (mount points), which any user can make, unlike symbolic links. read follows each one to its
+    // target before it checks the prefixes, so where the junction leads decides, not where it is: one inside
+    // the prefix that leads outside is refused, and one outside that leads inside loads.
+    const auto junction = [](const fs::path& link, const fs::path& target) {
+        const auto command = "mklink /J \"" + link.string() + "\" \"" + target.string() + "\" > NUL";
+        assert(std::system(command.c_str()) == 0);
+        const auto attributes = ::GetFileAttributesW(link.c_str());
+        assert(attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT));
+    };
+    const auto inside_target = allowed / "junction-target";
+    const auto outside_target = root / "junction-outside";
+    for (const auto& directory : {inside_target, outside_target}) {
+        assert(fs::create_directory(directory));
+        std::ofstream stream(directory / "credential.pem", std::ios::binary);
+        stream << material;
+        assert(stream.good());
+    }
+    const auto inside_to_inside = allowed / "junction-in";
+    const auto inside_to_outside = allowed / "junction-out";
+    const auto outside_to_inside = root / "junction-to-allowed";
+    junction(inside_to_inside, inside_target);
+    junction(inside_to_outside, outside_target);
+    junction(outside_to_inside, inside_target);
+    path = path_text(inside_to_inside / "credential.pem");
+    assert(tls_material::read(capabilities, prefixes, path) == 0 && path == material);
+    path = path_text(inside_to_outside / "credential.pem");
+    assert(tls_material::read(capabilities, prefixes, path) == host_error::capability_denied);
+    path = path_text(outside_to_inside / "credential.pem");
+    assert(tls_material::read(capabilities, prefixes, path) == 0 && path == material);
+    // Without prefixes every junction is followed.
+    path = path_text(inside_to_outside / "credential.pem");
+    assert(tls_material::read(capabilities, {}, path) == 0 && path == material);
+    // Removing a junction removes the link, not its target's files.
+    for (const auto& link : {inside_to_inside, inside_to_outside, outside_to_inside}) {
+        assert(::RemoveDirectoryW(link.c_str()) != 0);
+    }
+    assert(fs::exists(outside_target / "credential.pem"));
+
     for (const char* forbidden : {R"(\\example.invalid\credentials\root.pem)", "//example.invalid/credentials/root.pem",
                                   R"(\\.\NUL)", R"(\\?\C:\root.pem)", "NUL.pem"}) {
         path = forbidden;

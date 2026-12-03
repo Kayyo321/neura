@@ -7,12 +7,14 @@
 - Our client against neura-server-host --h2c, whose HTTP/2 side is nghttp2.
 - Our client against our server, over h2c and over TLS with ALPN h2, the TLS server handing each connection to a task
   that runs its handshake.
-- curl against our server, h2c with prior knowledge and TLS, when curl is installed with HTTP/2; skipped otherwise.
+- curl against our server, h2c with prior knowledge and TLS: the --curl the build chose (it must have HTTP/2), or else
+  the first curl on the PATH when it has HTTP/2; skipped otherwise.
 - A recorded run of our client replays identically with no capability.
 - gRPC over TLS with ALPN h2: `Grpc.connect_with` against `Grpc.serve_tls_on` (interop/grpc-tls.nra).
 """
 
 import argparse
+import itertools
 import json
 import pathlib
 import shutil
@@ -116,31 +118,55 @@ def our_client_against_our_server(args, server_image, mode_args, client_args, la
         print(f"PASS our client against our server over {label}")
 
 
-def write_out(text):
-    """A -w argument no shell or C runtime rewrites: @file holding the format (a Cygwin curl brace-expands
-    "%{http_version}" when it rebuilds its arguments on Windows)."""
-    path = pathlib.Path(tempfile.mkdtemp(prefix="curl-format-")) / "format"
-    path.write_bytes(text.encode())
-    return "@" + path.as_posix()
+CURL_CALLS = itertools.count()
+
+
+def curl_text(value):
+    """A quoted value of a curl configuration file, with curl's own escapes."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+
+def curl_request(curl, directory, options, body=None):
+    """One curl run whose request is a configuration file, with the body in a file beside it, so the command line
+    holds only a path. The Windows runner's curl with HTTP/2 is a Cygwin (MSYS2) program, whose runtime rebuilds its
+    arguments from the Windows command line by rules of its own (it brace-expands "%{http_version}" and reads an
+    argument that starts with "@" as a file of more arguments); curl reads the file itself."""
+    stem = directory / f"curl-{next(CURL_CALLS)}"
+    options = ["silent", "show-error", *options]
+    if body is not None:
+        stem.with_suffix(".body").write_bytes(body)
+        options.append(f"data-binary = {curl_text('@' + stem.with_suffix('.body').as_posix())}")
+    stem.with_suffix(".config").write_bytes("".join(option + "\n" for option in options).encode())
+    # -q first: no .curlrc of the machine takes part.
+    return run([curl, "-q", "--config", stem.with_suffix(".config").as_posix()])
 
 
 def curl_against_our_server(args, server_image, certificate, key):
-    curl = shutil.which("curl")
+    # --curl is the curl the build chose because it has HTTP/2 (CMake's search also finds the MSYS2 curl of a
+    # Windows runner, whose PATH starts with System32's curl.exe, which has none): without HTTP/2 it is a failure,
+    # not a skip. Without --curl, the first curl on the PATH is used when it has HTTP/2.
+    curl = args.curl or shutil.which("curl")
     features = run([curl, "--version"]).decode() if curl else ""
+    if args.curl and "HTTP2" not in features:
+        raise AssertionError(f"--curl {args.curl} has no HTTP/2: {features!r}")
     if not curl or "HTTP2" not in features:
         print("SKIP curl: not installed with HTTP/2")
         return
+    directory = certificate.parent
     with Server([args.neura, "run", str(server_image), "--", "h2c"]) as server:
-        got = run([curl, "-s", "--http2-prior-knowledge", "-w", write_out(" %{http_version}"),
-                   f"http://{server.address}/hello"])
+        got = curl_request(curl, directory, ["http2-prior-knowledge", f"write-out = {curl_text(' %{http_version}')}",
+                                             f"url = {curl_text(f'http://{server.address}/hello')}"])
         assert got == b"hello 2", got
-        echoed = run([curl, "-s", "--http2-prior-knowledge", "--data-binary", "@-", f"http://{server.address}/echo"],
-                     stdin=b"q" * 70000)
+        echoed = curl_request(curl, directory, ["http2-prior-knowledge",
+                                                f"url = {curl_text(f'http://{server.address}/echo')}"],
+                              body=b"q" * 70000)
         assert echoed == b"q" * 70000, len(echoed)
         print("PASS curl h2c against our server")
     with Server([args.neura, "run", str(server_image), "--", "tls", str(certificate), str(key)]) as server:
-        got = run([curl, "-s", "--http2", "--cacert", str(certificate), "-w", write_out(" %{http_version}"),
-                   "--connect-to", f"localhost:{server.port}:{server.address}", f"https://localhost:{server.port}/hello"])
+        got = curl_request(curl, directory, ["http2", f"cacert = {curl_text(certificate.as_posix())}",
+                                             f"write-out = {curl_text(' %{http_version}')}",
+                                             f"connect-to = {curl_text(f'localhost:{server.port}:{server.address}')}",
+                                             f"url = {curl_text(f'https://localhost:{server.port}/hello')}"])
         if got == b"hello 2":
             print("PASS curl over TLS with ALPN h2 against our server")
         else:
@@ -154,6 +180,7 @@ def main():
     parser.add_argument("--openssl", required=True)
     parser.add_argument("--http2-client", required=True)
     parser.add_argument("--host", required=True)
+    parser.add_argument("--curl", help="a curl with HTTP/2 (default: the first curl on the PATH, skipped without HTTP/2)")
     args = parser.parse_args()
     here = pathlib.Path(__file__).with_name("interop")
     with tempfile.TemporaryDirectory(prefix="neura-h2-interop-") as name:
