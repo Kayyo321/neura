@@ -102,8 +102,19 @@ constexpr std::size_t max_ticket_bytes = 65'536;
 
 // Peer-reported stream and connection endings, carried in the success value
 // of stream_read and stream_write so that their application codes reach the
-// library (a host binding's error is a bare uint32).
-enum class Ending : std::int32_t { None = 0, StreamReset = 1, PeerClosed = 2, TransportClosed = 3, IdleTimeout = 4 };
+// library (a host binding's error is a bare uint32). Fin and Stopped are
+// stream_read version 2's: the FIN after the answer's bytes, and a filling
+// read ended early after it consumed bytes (the code says why). IdleTimeout
+// is never answered: it becomes error 12.
+enum class Ending : std::int32_t {
+    None = 0,
+    StreamReset = 1,
+    PeerClosed = 2,
+    TransportClosed = 3,
+    Fin = 4,
+    Stopped = 5,
+    IdleTimeout = 6,
+};
 
 struct Ssl {
     SSL* ssl = nullptr;
@@ -911,6 +922,14 @@ public:
         return pending_of(operation, request.now, timeout);
     }
 
+    // Version 1 answers the first bytes that arrive, up to `maximum`, and
+    // empty bytes at FIN. Version 2 adds `fill`: a filling read completes
+    // only when it holds `maximum` bytes (at most 1 MiB) or at the FIN, so
+    // one timeout bounds an exact-length read. Version 2 marks the FIN with
+    // ending 4 after the bytes before it, and a filling read never drops
+    // what it consumed: ended early by its timeout, a cancel, a failure or
+    // the peer, it answers those bytes, with ending 5 and the error code in
+    // the first three cases and the peer's ending in the last.
     std::variant<HostCompletion, PendingOperation> stream_read(const HostRequest& request, bool blocking) {
         if (!granted_->net) return denied();
         const auto& args = request.arguments;
@@ -918,51 +937,67 @@ public:
         const auto number = static_cast<std::uint64_t>(as_int64(args.at(1)));
         const auto maximum = as_int32(args.at(2));
         const auto timeout = as_int64(args.at(3));
+        const bool version2 = args.size() > 4;
+        const bool fill = version2 && as_bool(args.at(4));
         auto* connection = state_->objects.find<Connection>(id);
         if (!connection) return fail(host_error::not_found);
         const auto found = connection->streams.find(number);
-        if (found == connection->streams.end() || maximum < 1 || timeout < 0) return fail(host_error::invalid_input);
+        if (found == connection->streams.end() || maximum < 1 || timeout < 0 || (fill && maximum > max_read_bytes)) {
+            return fail(host_error::invalid_input);
+        }
         if (found->second.reading) return fail(host_error::busy);
         found->second.reading = true;
         auto state = state_;
         auto buffer = std::make_shared<std::string>(static_cast<std::size_t>(std::min(maximum, max_read_bytes)), '\0');
+        auto filled = std::make_shared<std::size_t>(0);
         const auto release = [state, id, number] {
             if (auto* live = state->objects.find<Connection>(id)) {
                 if (auto at = live->streams.find(number); at != live->streams.end()) at->second.reading = false;
             }
         };
-        auto operation = connection_operation(id);
-        operation->settle = [release](std::uint32_t code) {
+        const auto answer = [buffer, filled](Ending ending, std::int64_t code) {
+            return HostCompletion::ok(ending_value(bytes_value(buffer->substr(0, *filled)), ending, code));
+        };
+        // Ends the read with `code`, or with the bytes a filling read consumed.
+        const auto stop = [release, filled, answer](std::uint32_t code) {
             release();
+            if (*filled > 0) return answer(Ending::Stopped, static_cast<std::int64_t>(code));
             return fail(code);
         };
+        auto operation = connection_operation(id);
+        operation->settle = stop;
         operation->progress = stream_progress(state, id, number, SSL_POLL_EVENT_R | SSL_POLL_EVENT_ER);
-        operation->retry = [state, id, number, buffer, release]() -> std::optional<HostCompletion> {
+        operation->retry = [state, id, number, buffer, filled, fill, version2, release, answer,
+                            stop]() -> std::optional<HostCompletion> {
             auto* live = state->objects.find<Connection>(id);
-            if (!live) return fail(host_error::not_found);
+            if (!live) return stop(host_error::not_found);
             auto at = live->streams.find(number);
-            if (at == live->streams.end()) return fail(host_error::not_found);
+            if (at == live->streams.end()) return stop(host_error::not_found);
             auto* ssl = live->ssl->ssl;
             auto* stream = at->second.ssl->ssl;
             static_cast<void>(SSL_handle_events(ssl));
-            std::size_t got = 0;
-            ERR_clear_error();
-            const int status = SSL_read_ex(stream, buffer->data(), buffer->size(), &got);
-            if (status == 1) {
+            for (;;) {
+                std::size_t got = 0;
+                ERR_clear_error();
+                const int status = SSL_read_ex(stream, buffer->data() + *filled, buffer->size() - *filled, &got);
+                if (status == 1) {
+                    *filled += got;
+                    if (fill && *filled < buffer->size()) continue;
+                    release();
+                    return answer(Ending::None, -1);
+                }
+                const int reason = SSL_get_error(stream, status);
+                if (reason == SSL_ERROR_ZERO_RETURN) {
+                    release();
+                    return answer(version2 ? Ending::Fin : Ending::None, -1);
+                }
+                if (reason == SSL_ERROR_WANT_READ || reason == SSL_ERROR_WANT_WRITE) return std::nullopt;
+                const auto [ending, code] = ending_of(ssl, stream, true);
+                if (ending == Ending::None) return stop(failure_of(ssl));
+                if (ending == Ending::IdleTimeout) return stop(host_error::timed_out);
                 release();
-                return HostCompletion::ok(ending_value(bytes_value(buffer->substr(0, got)), Ending::None, -1));
+                return answer(ending, code);
             }
-            const int reason = SSL_get_error(stream, status);
-            if (reason == SSL_ERROR_ZERO_RETURN) {
-                release();
-                return HostCompletion::ok(ending_value(bytes_value({}), Ending::None, -1));
-            }
-            if (reason == SSL_ERROR_WANT_READ || reason == SSL_ERROR_WANT_WRITE) return std::nullopt;
-            const auto [ending, code] = ending_of(ssl, stream, true);
-            release();
-            if (ending == Ending::None) return fail(failure_of(ssl));
-            if (ending == Ending::IdleTimeout) return fail(host_error::timed_out);
-            return HostCompletion::ok(ending_value(bytes_value({}), ending, code));
         };
         if (blocking) return run_blocking(operation, timeout);
         if (auto done = operation->retry()) return *done;
@@ -1235,6 +1270,8 @@ void add_quic_services(const QuicAdder& add, const QuicOverlapAdder& overlap, St
     const auto accept_stream_signature = signature("neura.net.quic.accept_stream", {int64(), int64()}, stream_result);
     const auto read_signature = signature("neura.net.quic.stream_read", {int64(), int64(), int32(), int64()},
                                           read_result);
+    const HostSignature fill_signature{"neura.net.quic.stream_read", 2,
+                                       {int64(), int64(), int32(), int64(), boolean()}, read_result, uint32()};
     const auto write_signature = signature("neura.net.quic.stream_write",
                                            {int64(), int64(), byte_list(), boolean(), int64()}, write_result);
     const auto close_signature = signature("neura.net.quic.close", {int64(), int64(), text(), int64()}, boolean());
@@ -1261,6 +1298,7 @@ void add_quic_services(const QuicAdder& add, const QuicOverlapAdder& overlap, St
     waiting(connect_signature, &Services::connect);
     waiting(accept_stream_signature, &Services::accept_stream);
     waiting(read_signature, &Services::stream_read);
+    waiting(fill_signature, &Services::stream_read);
     waiting(write_signature, &Services::stream_write);
     waiting(close_signature, &Services::close);
 #else
@@ -1274,7 +1312,7 @@ void add_quic_services(const QuicAdder& add, const QuicOverlapAdder& overlap, St
     add(open_signature, unsupported, nullptr);
     add(ticket_signature, unsupported, nullptr);
     for (auto service : {accept_signature, connect_signature, accept_stream_signature, read_signature,
-                         write_signature, close_signature}) {
+                         fill_signature, write_signature, close_signature}) {
         overlap(std::move(service), unsupported, begin_unsupported, nullptr);
     }
 #endif
