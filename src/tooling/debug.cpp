@@ -914,6 +914,15 @@ void Adapter::execute() {
         // A trap shows the frames and the region entries they hold.
         limits.keep_regions_at_end = true;
         limits.host_modes = &modes;
+        // The tasks that finished since the last step, whose visits below
+        // are dropped, so a session with many tasks keeps only live ones.
+        struct FinishedTasks final : nvm::TaskObserver {
+            std::vector<std::uint64_t> tasks;
+            void event(const nvm::TaskEvent& event) override {
+                if (event.kind == nvm::TaskEvent::Kind::Finish) tasks.push_back(event.task);
+            }
+        } finished;
+        limits.observer = &finished;
         if (launch_arguments_["maxSteps"].is_number()) {
             const auto value = launch_arguments_["maxSteps"].integer();
             if (value <= 0) throw std::runtime_error("maxSteps must be positive");
@@ -945,6 +954,9 @@ void Adapter::execute() {
         while (!terminate_.load()) {
             nvm::Execution::GraphStep graph_step;
             auto event_value = execution_->begin_step(graph_step);
+            for (const auto task : finished.tasks)
+                visits.erase(visits.lower_bound({task, 0}), visits.lower_bound({task + 1, 0}));
+            finished.tasks.clear();
             if (!event_value) {
                 const auto position = execution_->debug_position();
                 const auto key = location_key(position);
