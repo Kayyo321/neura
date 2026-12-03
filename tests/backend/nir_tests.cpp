@@ -2651,6 +2651,19 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
             check_equal(std::string(error.code()), std::string("E0707"), error.what());
         }
     }
+    // 15. A scheduler take in a program body, of a value of the type the
+    // body states: the library's own binding, as lowering gives it. A type
+    // a program can name, so that only this row refuses it.
+    if (const auto take = fixture.find("std/concurrent/task.nra", [](const IrNode& node) {
+            return node.op == IrOp::SchedulerCall && node.text == "take";
+        })) {
+        auto taken = *take;
+        taken.type = IrType{TypeKind::Integer, "uint32", no_symbol, {}};
+        taken.span = span;
+        refused(fixture.with_statement(taken), "scheduler take", "scheduler result");
+    } else {
+        problems.push_back("task.nra has no scheduler take");
+    }
     std::string listed;
     for (const auto& problem : problems) listed += "\n  " + problem;
     check(problems.empty(), "forges not refused:" + listed);

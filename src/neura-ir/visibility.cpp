@@ -3,6 +3,7 @@
 #include "aggregate.hpp"
 #include "attributes.hpp"
 #include "host_binding.hpp"
+#include "scheduler_ops.hpp"
 #include "tags.hpp"
 
 #include <algorithm>
@@ -442,6 +443,14 @@ private:
             break;
         }
         if (node.op == IrOp::Allocate) check_allocation(node);
+        // A scheduler result whose type the call states (a join, a take, a
+        // guard's state, a value passed through, the results of parallel
+        // items) comes only from the library's own bindings (E0710).
+        if (node.op == IrOp::SchedulerCall)
+            if (const auto operation = scheduler_operation(node.text);
+                operation && (operation->result == 'v' || operation->result == 'a'))
+                issues_.push_back({node.span, "a program body makes a scheduler result of the type it states ('" +
+                                                  node.text + "') outside the standard library"});
         if (node.op == IrOp::Store && !node.operands.empty()) check_store(node.operands.front());
         // A type argument a program could not write, unless an argument of
         // the same operation holds a value of a type that mentions it, from
