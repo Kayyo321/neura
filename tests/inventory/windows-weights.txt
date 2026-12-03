@@ -88,6 +88,7 @@ stdlib-nil-warnings 129  # measured: Tier 1 Windows shards, run 46216583896 (a66
 parameters-equivalence 123  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 desktop-package 121  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 decompiler-lossless 120  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
+stdlib-net-tcp-started 120  # estimate: not yet measured on Windows; 70 neura runs, each program recorded and replayed in five tier settings
 stdlib-regex 114  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 concurrency-tiers-monitors 110  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 concurrency-frontend 104  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
