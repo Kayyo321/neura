@@ -959,6 +959,42 @@ let App = module:program.Entry (
                 self.client.request('continue')
                 self.assertEqual(self.client.event('exited')['exitCode'], 0)
 
+    def test_a_trap_in_a_generated_member_names_the_callers_line(self):
+        # A generated to_string has no source line of its own: the trap names
+        # the nearest frame that has one, as the caller's, and its frames in
+        # the stack trace have no source and line 0.
+        source = """let program = import:Std.Program;
+let console = import:Std.Io.Console;
+let Tree = enum (Leaf(int), Node(Tree, Tree));
+let App = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let tree = Tree.Leaf(0);
+        for (let i in 0 .. 20000) {
+            tree = Tree.Node(tree, Tree.Leaf(i));
+        }
+        console.print_line(tree.to_string());
+        return program.ExitCode.Ok;
+    };
+);
+"""
+        path = self.source('deep.nra', source)
+        self.launch(path)
+        self.client.request('configurationDone')
+        self.assertEqual(self.client.event('stopped', timeout=120)['reason'], 'exception')
+        thread = self.client.request('threads')['threads'][0]['id']
+        description = self.client.request('exceptionInfo', {'threadId': thread})['description']
+        self.assertRegex(description, r'^frame depth limit exceeded: .* called from deep\.nra:10:\d+$')
+        stack = self.client.request('stackTrace', {'threadId': thread})
+        top = stack['stackFrames'][0]
+        self.assertEqual(top['name'], 'aggregate to_string')
+        self.assertNotIn('source', top)
+        self.assertEqual((top['line'], top['column']), (0, 0))
+        stack = self.client.request('stackTrace', {'threadId': thread, 'startFrame': stack['totalFrames'] - 2})
+        main = next(frame for frame in stack['stackFrames'] if frame['name'] == 'App.main')
+        self.assertEqual((main['source']['name'], main['line']), ('deep.nra', 10))
+        self.client.request('continue')
+        self.assertEqual(self.client.event('exited')['exitCode'], 139)
+
     def test_trap_inspection_and_no_reverse_debug_claim(self):
         path = self.source('trap.nra', '''let program = import:Std.Program;
 let App = module:program.Entry (

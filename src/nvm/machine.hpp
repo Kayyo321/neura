@@ -337,6 +337,22 @@ int exit_status(const Trap& trap);
 // Test reports omit internal function and block numbers.
 std::string describe(const Trap& trap, const nvr::Image& image, bool include_indices = true);
 
+// The source location of a frame, by one rule for every place that prints
+// where a task is: the frame's own block when the source map has it, else
+// the block of the nearest calling frame that has one, marked as the
+// caller's. A generated function (a value type's ===, hash_code and
+// to_string) has no source line of its own. `frames` is innermost first.
+struct FrameLocation {
+    const nvr::SourceLocation* at = nullptr;
+    bool caller = false;
+};
+FrameLocation frame_location(const nvr::Image& image, std::span<const std::pair<std::uint32_t, std::uint32_t>> frames);
+// " at path:line:column", or " called from path:line:column" for a caller's
+// line; empty without a location.
+std::string location_suffix(const FrameLocation& location);
+// frame_location for a trap: its own block, then its callers.
+FrameLocation trap_location(const Trap& trap, const nvr::Image& image);
+
 // Evaluates `graph` with the checked arithmetic of graph profile 1. `wires`
 // holds the input lanes on entry and every wire on return. Returns the index
 // of the first node whose weighted sum overflows signed 64-bit arithmetic,

@@ -180,17 +180,34 @@ std::string describe(const Trap& trap, const nvr::Image& image, bool include_ind
     }
     if (include_indices)
         text += " in function " + std::to_string(trap.function) + " block " + std::to_string(trap.block);
-    if (image.source_map) {
-        const auto& entries = *image.source_map;
-        const auto it = std::lower_bound(entries.begin(), entries.end(), std::make_pair(trap.function, trap.block),
+    return text + location_suffix(trap_location(trap, image));
+}
+
+FrameLocation frame_location(const nvr::Image& image, std::span<const std::pair<std::uint32_t, std::uint32_t>> frames) {
+    if (!image.source_map) return {};
+    const auto& entries = *image.source_map;
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        const auto [function, block] = frames[index];
+        const auto it = std::lower_bound(entries.begin(), entries.end(), std::make_pair(function, block),
                                          [](const nvr::SourceLocation& entry, const auto& key) {
                                              return std::make_pair(entry.function, entry.block) < key;
                                          });
-        if (it != entries.end() && it->function == trap.function && it->block == trap.block) {
-            text += " at " + it->path + ":" + std::to_string(it->line) + ":" + std::to_string(it->column);
-        }
+        if (it != entries.end() && it->function == function && it->block == block) return {&*it, index != 0};
     }
-    return text;
+    return {};
+}
+
+std::string location_suffix(const FrameLocation& location) {
+    if (!location.at) return {};
+    return (location.caller ? " called from " : " at ") + location.at->path + ":" + std::to_string(location.at->line) +
+           ":" + std::to_string(location.at->column);
+}
+
+FrameLocation trap_location(const Trap& trap, const nvr::Image& image) {
+    if (trap.function == nvr::absent) return {};
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> frames{{trap.function, trap.block}};
+    frames.insert(frames.end(), trap.callers.begin(), trap.callers.end());
+    return frame_location(image, frames);
 }
 
 // Kernel arguments passed as a view into the heap entry instead of a packed
@@ -2022,14 +2039,13 @@ private:
 
     Task& current_task() { return scheduler_->tasks.at(scheduler_->current); }
 
+    // A spawn site or a spawning frame: always user code, so the block's own
+    // location (frame_location over the one frame).
     std::string task_location(std::uint32_t function, std::uint32_t block) const {
-        if (image_.source_map) {
-            const auto& locations = *image_.source_map;
-            const auto found = std::lower_bound(locations.begin(), locations.end(), std::pair{function, block},
-                [](const auto& location, const auto& key) { return std::pair{location.function, location.block} < key; });
-            if (found != locations.end() && found->function == function && found->block == block) {
-                return found->path + ':' + std::to_string(found->line) + ':' + std::to_string(found->column);
-            }
+        const std::pair<std::uint32_t, std::uint32_t> frame{function, block};
+        if (const auto location = frame_location(image_, std::span(&frame, 1)); location.at) {
+            const auto& found = *location.at;
+            return found.path + ':' + std::to_string(found.line) + ':' + std::to_string(found.column);
         }
         return "function " + std::to_string(function) + " block " + std::to_string(block);
     }
@@ -4918,7 +4934,7 @@ private:
     const ParallelItem* item_ = nullptr;
     // Function names for task dumps, when the image carries them.
     std::optional<nvr::Names> names_;
-    std::string frame_text(const FrameHeader& frame) const;
+    std::string frame_text(const FrameStack& stack, std::size_t index) const;
     std::string wait_text(std::uint64_t id, const Task& task) const;
     std::string cancellation_text(const Task& task) const;
     const nvr::Block* active_block_ = nullptr;
@@ -5037,12 +5053,23 @@ private:
 #endif
 };
 
-std::string Execution::State::frame_text(const FrameHeader& frame) const {
-    std::string text;
+std::string Execution::State::frame_text(const FrameStack& stack, std::size_t index) const {
+    const auto& frame = stack.header(index);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> frames;
+    for (auto at = index + 1; at-- > 0;) frames.emplace_back(stack.header(at).function, stack.header(at).block);
+    const auto location = frame_location(image_, frames);
+    std::string name;
     if (names_ && frame.function < names_->functions.size() && !names_->functions[frame.function].empty()) {
-        text = names_->functions[frame.function] + " at ";
+        name = names_->functions[frame.function];
     }
-    return text + task_location(frame.function, frame.block);
+    if (!location.at) {
+        return name + (name.empty() ? "" : " at ") + "function " + std::to_string(frame.function) + " block " +
+               std::to_string(frame.block);
+    }
+    const auto suffix = location_suffix(location);
+    // Without a name the location stands alone: "path:line:column", or
+    // "called from path:line:column".
+    return name.empty() ? suffix.substr(location.caller ? 1 : 4) : name + suffix;
 }
 
 std::string Execution::State::wait_text(std::uint64_t id, const Task& task) const {
@@ -5328,7 +5355,7 @@ std::string Execution::State::dump_tasks(TaskDumpFormat format) const {
             const auto& stack = stack_of(id, task);
             for (auto index = stack.size(); index-- > 0;) {
                 if (index + 1 != stack.size()) out += ',';
-                out += quoted(frame_text(stack.header(index)));
+                out += quoted(frame_text(stack, index));
             }
             out += "]}";
         }
@@ -5349,7 +5376,7 @@ std::string Execution::State::dump_tasks(TaskDumpFormat format) const {
         out += "  " + wait_text(id, task) + '\n';
         const auto& stack = stack_of(id, task);
         for (auto index = stack.size(); index-- > 0;) {
-            out += indent + "    " + frame_text(stack.header(index)) + '\n';
+            out += indent + "    " + frame_text(stack, index) + '\n';
         }
         if (const auto cancellation = cancellation_text(task); !cancellation.empty()) {
             out += indent + "    " + cancellation + '\n';

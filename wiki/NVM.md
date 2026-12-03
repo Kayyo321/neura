@@ -574,7 +574,7 @@ The loader applies size and count limits before allocating image structures. The
   - In a build with AddressSanitizer, the sanitizer's own allocator reports the request and ends the process, and no new handler runs.
 - **Graph devices.** A failed *device* allocation, an error code from the GPU API, is a device failure: the device declines its jobs and the reference evaluator computes them ([GpuExecution](GpuExecution), section 9.5). A failed *host* allocation in the GPU layer ends the process as everywhere else.
 
-Diagnostics identify the runtime fault and, when execution has begun, the function and block. Optional source maps add source locations. A trace can expose block entries, graph exits, and requests and responses. Inspection and decompilation use the executable graph and continuation tables, with source maps as supplemental information.
+Diagnostics identify the runtime fault and, when execution has begun, the function and block. Optional source maps add source locations. A frame whose block has no source-map entry is located by the nearest calling frame that has one, written `called from path:line:column` instead of `at path:line:column`; the trap diagnostic, the frames of a task dump and the location `neura test` reports follow this one rule, the same in every tier and in a native executable. A trace can expose block entries, graph exits, and requests and responses. Inspection and decompilation use the executable graph and continuation tables, with source maps as supplemental information.
 
 ### The scheduler
 

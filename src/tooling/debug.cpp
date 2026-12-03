@@ -1058,7 +1058,10 @@ Json Adapter::stack_trace(const Json& arguments) {
         const auto& frame = thread->frames[i];
         const int reference = reference_sequence_++;
         frames_.emplace(reference, FrameRef{thread_index, i});
-        Json value{{"id", reference}, {"name", function_name(frame.function)}, {"line", 1}, {"column", 1}};
+        // A frame without a source location (a generated value member) has no
+        // source, and line and column 0, which the protocol says a client
+        // ignores when the source is missing.
+        Json value{{"id", reference}, {"name", function_name(frame.function)}, {"line", 0}, {"column", 0}};
         if (const auto* at = location(frame.function, frame.block)) {
             value["source"] = source(*at); value["line"] = at->line;
             std::size_t column = at->column;
