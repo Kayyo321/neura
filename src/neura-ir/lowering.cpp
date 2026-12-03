@@ -37,6 +37,7 @@
 #include "util/suggest.hpp"
 
 #include <algorithm>
+#include <tuple>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -57,8 +58,20 @@ namespace {
 
 // Called with each expression that lowering lowers; set only by tests
 // (set_lowering_probe_for_testing), to report retired forms without a
-// language rule.
+// language rule. In every product run it is null, and the cost of the hook
+// is the test at the start of Lowering::expression: one load of this plain
+// pointer and one branch, with no virtual call and no allocation. It is in
+// lowering only; nothing in the optimizer, the converter, the JIT or the
+// runtime reads it.
 void (*lowering_probe)(const Expr& expr) = nullptr;
+
+// Retired forms in source order: lowering visits some bodies late (generic
+// instances), so the order it reported them in is not the reader's.
+void sort_by_source(std::vector<Diagnostic>& diagnostics) {
+    std::ranges::stable_sort(diagnostics, [](const Diagnostic& a, const Diagnostic& b) {
+        return std::tie(a.span.file, a.span.offset) < std::tie(b.span.file, b.span.offset);
+    });
+}
 
 using Names = std::map<std::string, SymbolId, std::less<>>;
 using Substitution = std::map<SymbolId, IrType>;
@@ -6144,6 +6157,7 @@ IrProgram Lowering::run(const std::vector<ParsedFile>& files, LinkedImports link
         sink->deduplicate(warning_mark);
         auto errors = sink->take_errors(warning_mark);
         auto deferred = sink->take_deferred(warning_mark);
+        sort_by_source(deferred);
         errors.insert(errors.end(), std::make_move_iterator(deferred.begin()), std::make_move_iterator(deferred.end()));
         if (!errors.empty()) {
             auto error = std::move(errors.front());
@@ -6630,11 +6644,13 @@ IrProgram lower(const std::vector<ParsedFile>& files, LinkedImports linked, std:
         throw;
     } catch (Diagnostic& error) {
         // An error that stops lowering carries the retired forms reported
-        // before it, each once, so that they are not lost and not printed
-        // again from the sink.
+        // before it, each once and in source order after it, so that they
+        // are not lost and not printed again from the sink.
         if (sink) {
             sink->deduplicate(mark);
-            for (auto& deferred : sink->take_deferred(mark)) error.also(std::move(deferred));
+            auto deferred = sink->take_deferred(mark);
+            sort_by_source(deferred);
+            for (auto& retired : deferred) error.also(std::move(retired));
         }
         throw;
     }

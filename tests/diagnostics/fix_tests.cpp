@@ -22,6 +22,7 @@
 #include "util/source_map.hpp"
 
 #include <filesystem>
+#include <initializer_list>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -45,8 +46,40 @@ void check(bool condition, const std::string& what, int line) {
 
 constexpr std::string_view retired_message = "retired test form 'retired_value'";
 
+// Lowering lowers a generic body once (specialization is a pass over
+// NeuraIR after it), so no construct today reports one site twice with
+// different fixes. `varying_value` stands for such a site: each time
+// lowering meets it, the probe reports it twice, with two different fixes,
+// as a typed fix that depended on an instance's type would be.
 void probe(const neura::Expr& expr) {
-    if (expr.kind != neura::Expr::Kind::Name || expr.text != "retired_value") return;
+    if (expr.kind != neura::Expr::Kind::Name) return;
+    if (expr.text == "varying_value") {
+        for (const auto* type : {"int", "string"})
+            neura::report_retired_form(
+                neura::Diagnostic(expr.span, std::string(retired_message)).with_code("E0201")
+                    .suggest("write the instance's name", expr.span, std::string("current_") + type,
+                             neura::Applicability::MachineApplicable));
+        return;
+    }
+    // `looping_a` and `looping_b` are fixed to each other, so the rounds
+    // of --fix never run out of edits.
+    if (expr.text == "looping_a" || expr.text == "looping_b") {
+        neura::report_retired_form(
+            neura::Diagnostic(expr.span, std::string(retired_message)).with_code("E0201")
+                .suggest("swap", expr.span, expr.text == "looping_a" ? "looping_b" : "looping_a",
+                         neura::Applicability::MachineApplicable));
+        return;
+    }
+    // `touching_value` changes its file on disk while it is checked, as an
+    // editor might during check --fix.
+    if (expr.text == "touching_value") {
+        std::ofstream(expr.span.file, std::ios::binary | std::ios::app) << "// touched\n";
+        neura::report_retired_form(
+            neura::Diagnostic(expr.span, std::string(retired_message)).with_code("E0201")
+                .suggest("write 'current_value'", expr.span, "current_value", neura::Applicability::MachineApplicable));
+        return;
+    }
+    if (expr.text != "retired_value") return;
     neura::report_retired_form(
         // The code is any code: the probe is not a language rule.
         neura::Diagnostic(expr.span, std::string(retired_message)).with_code("E0201")
@@ -74,6 +107,40 @@ let Main = module:program.Entry (
         let c = apply(func(x) => x + retired_value);
         if (a + b + c + retired_value == current_value) { return program.ExitCode.Ok; }
         AFTER
+        return program.ExitCode.Ok;
+    };
+);
+)";
+
+// A site in a generic body instantiated at two types, written before the
+// code that instantiates it. VARY is a site with two different fixes.
+constexpr std::string_view generic_program = R"(let program = import:Std.Program;
+
+let twice = func<T>(value: T) -> int => retired_value;
+let retired_value = 1;
+let current_value = 1;
+let varying_value = 1;
+
+let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let a = twice(1) + twice("s") + retired_value;
+        let b = VARY;
+        return program.ExitCode.Ok;
+    };
+);
+)";
+
+// A closure whose body fits no candidate of an overloaded call: every path
+// is abandoned, and the call's own error is reported.
+constexpr std::string_view abandoned_program = R"(let program = import:Std.Program;
+
+let apply = func(f: func(int) -> int) -> int => f(1)
+    or func(f: func(string) -> int) -> int => f("s");
+
+let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let retired_value = 2;
+        let c = apply(func(x) => retired_value + x + true);
         return program.ExitCode.Ok;
     };
 );
@@ -116,6 +183,17 @@ std::size_t count(const std::string& text, std::string_view what) {
 
 void write(const fs::path& path, const std::string& text) {
     std::ofstream(path, std::ios::binary) << text;
+}
+
+// Whether each of `parts` is found in `text`, after the one before it.
+bool in_order(const std::string& text, std::initializer_list<std::string_view> parts) {
+    std::size_t at = 0;
+    for (const auto part : parts) {
+        at = text.find(part, at);
+        if (at == std::string::npos) return false;
+        at += part.size();
+    }
+    return true;
 }
 
 std::string read(const fs::path& path) {
@@ -175,12 +253,107 @@ int retired_suite(const fs::path& directory, const fs::path& library) {
     }
 
     // An ordinary error after the retired forms is still reported, once,
-    // and so is each retired form.
+    // and so is each retired form. The order is the ordinary error, then
+    // the retired forms in source order.
     write(file, source("let wrong: int = \"text\";"));
     const auto mixed = run({"check", "--color=never", name}, neura::cli::check);
     CHECK(mixed.status == 1);
     CHECK(count(mixed.err, retired_message) == 4);
     CHECK(count(mixed.err, "retired.nra:17:") == 1);
+    CHECK(in_order(mixed.err, {"retired.nra:17:", "retired.nra:13:", "retired.nra:14:", "retired.nra:15:",
+                               "retired.nra:16:"}));
+
+    // A site in a generic body instantiated at two types is reported once
+    // and fixed once, and a run with only retired forms prints them in
+    // source order.
+    const auto generic = directory / "generic.nra";
+    const auto generic_name = generic.string();
+    std::string generic_text(generic_program);
+    generic_text.replace(generic_text.find("VARY"), 4, "0");
+    write(generic, generic_text);
+    const auto instances = run({"check", "--color=never", generic_name}, neura::cli::check);
+    CHECK(instances.status == 1);
+    CHECK(count(instances.err, retired_message) == 2);
+    CHECK(in_order(instances.err, {"generic.nra:3:", "generic.nra:10:"}));
+    if (count(instances.err, retired_message) != 2) std::cout << instances.err;
+    const auto generic_fixed = run({"check", "--fix", generic_name}, neura::cli::check);
+    CHECK(generic_fixed.status == 0);
+    CHECK(count(generic_fixed.err, "applied 2 edits to 1 file") == 1);
+    CHECK(count(read(generic), "retired_value") == 1);
+
+    // Across files, the order is that of the file paths, as for warnings:
+    // lowering reaches the importing program first.
+    fs::create_directories(directory / "app");
+    write(directory / "app" / "tools.nra", "let Tools = module (\n    export let get = func() -> int => retired_value;\n"
+                                            "    let retired_value = 1;\n);\n");
+    write(directory / "zmain.nra", "let program = import:Std.Program;\nlet tools = import:App.Tools;\n"
+                                   "let retired_value = 1;\n\nlet Main = module:program.Entry (\n"
+                                   "    export let.override main = func(args: string[]) -> program.ExitCode {\n"
+                                   "        let a = retired_value + tools.get();\n        return program.ExitCode.Ok;\n"
+                                   "    };\n);\n");
+    const auto files = run({"check", "--color=never", (directory / "zmain.nra").string()}, neura::cli::check);
+    CHECK(files.status == 1 && count(files.err, retired_message) == 2);
+    CHECK(in_order(files.err, {"tools.nra:2:39", "zmain.nra:7:17"}));
+    if (!in_order(files.err, {"tools.nra:2:39", "zmain.nra:7:17"})) std::cout << files.err;
+
+    // A file that changes on disk while it is checked stops the whole
+    // write: the other file, whose fix does not touch it, is not written
+    // either, and no round wrote anything before.
+    const auto tools_before = read(directory / "app" / "tools.nra");
+    std::string touching = read(directory / "zmain.nra");
+    touching.replace(touching.find("let a = retired_value"), 21, "let a = touching_value");
+    touching.replace(touching.find("let retired_value = 1;"), 22, "let retired_value = 1;\nlet touching_value = 1;");
+    write(directory / "zmain.nra", touching);
+    const auto raced = run({"check", "--fix", (directory / "zmain.nra").string()}, neura::cli::check);
+    CHECK(raced.status == 1 && count(raced.err, "it changed while it was being checked") == 1);
+    CHECK(count(raced.err, "applied 0 edits to 0 files") == 1);
+    CHECK(read(directory / "app" / "tools.nra") == tools_before);
+    CHECK(count(read(directory / "zmain.nra"), "let a = touching_value") == 1);
+
+    // The bound on rounds is reported, with status 1, and nothing is written.
+    const auto looping = directory / "looping.nra";
+    std::string looping_text(generic_program);
+    looping_text.replace(looping_text.find("VARY"), 4, "looping_a");
+    looping_text.replace(looping_text.find("let varying_value = 1;"), 22, "let looping_a = 1;\nlet looping_b = 1;");
+    write(looping, looping_text);
+    const auto bounded = run({"check", "--fix", "--dry-run", looping.string()}, neura::cli::check);
+    CHECK(bounded.status == 1 && count(bounded.err, "stopped after 200 rounds with edits left") == 1);
+    CHECK(count(bounded.out, ", 200 rounds\n") == 1);
+    const auto stopped = run({"check", "--fix", looping.string()}, neura::cli::check);
+    CHECK(stopped.status == 1 && count(stopped.err, "stopped after 200 rounds with edits left") == 1);
+    CHECK(read(looping) == looping_text && count(stopped.err, "applied 0 edits to 0 files") == 1);
+
+    // Two fixes of one code for one span: neither applies, the report lists
+    // the site as a conflict with each fix, and the site needs a hand.
+    // The site is reported once, with both fixes.
+    generic_text = std::string(generic_program);
+    generic_text.replace(generic_text.find("VARY"), 4, "varying_value");
+    write(generic, generic_text);
+    const auto both = run({"check", "--color=never", generic_name}, neura::cli::check);
+    CHECK(count(both.err, retired_message) == 3 && count(both.err, "generic.nra:11:") == 1);
+    CHECK(count(both.err, "current_int") == 1 && count(both.err, "current_string") == 1);
+    const auto planned = run({"check", "--fix", "--dry-run", generic_name}, neura::cli::check);
+    CHECK(planned.status == 1);
+    CHECK(count(planned.out, "conflict E0201 ") == 2);
+    CHECK(count(planned.out, "generic.nra:11:17 ") == 2);
+    CHECK(count(planned.out, "1 conflict,") == 1);
+    CHECK(count(planned.out, "edit E0201 ") == 2);
+    if (count(planned.out, "1 conflict,") != 1) std::cout << planned.out << planned.err;
+    const auto conflicted = run({"check", "--fix", generic_name}, neura::cli::check);
+    CHECK(conflicted.status == 1);
+    CHECK(count(conflicted.err, "its fixes differ") == 2);
+    const auto left = read(generic);
+    CHECK(count(left, "varying_value") == 2 && count(left, "current_int") == 0 && count(left, "retired_value") == 1);
+
+    // A site on paths that are all abandoned is not reported: the call's
+    // own error is.
+    const auto abandoned = directory / "abandoned.nra";
+    write(abandoned, std::string(abandoned_program));
+    const auto none_kept = run({"check", "--color=never", abandoned.string()}, neura::cli::check);
+    CHECK(none_kept.status == 1);
+    CHECK(count(none_kept.err, retired_message) == 0);
+    CHECK(count(none_kept.err, "error[E0409]") == 1);
+    if (count(none_kept.err, retired_message) != 0 || none_kept.status != 1) std::cout << none_kept.err;
 
     // check --fix applies every site's fix in one round and the result checks.
     write(file, source(""));
@@ -224,13 +397,24 @@ int choose_suite() {
     const auto chosen = choose({candidate("E0002", {{at("f", 20, 1), "b"}, {at("f", 6, 1), "b"}}),
                                 candidate("E0001", {{at("f", 5, 2), "a"}}),
                                 candidate("E0003", {{at("g", 0, 1), "c"}}),
-                                candidate("E0003", {{at("g", 0, 1), "c"}})});
+                                candidate("E0003", {{at("g", 0, 1), "c"}})}).chosen;
     CHECK(chosen.size() == 2);
     if (chosen.size() == 2) CHECK(chosen[0].code == "E0001" && chosen[1].code == "E0003");
     // In the opposite order of offsets, B comes first and A waits.
     const auto other = choose({candidate("E0001", {{at("f", 9, 2), "a"}}),
-                               candidate("E0002", {{at("f", 8, 0), "b"}, {at("f", 10, 2), "b"}})});
+                               candidate("E0002", {{at("f", 8, 0), "b"}, {at("f", 10, 2), "b"}})}).chosen;
     CHECK(other.size() == 1 && other.front().code == "E0002");
+    // One code, one span, two texts: neither applies, whatever the order,
+    // and a suggestion elsewhere still does. Another code with other text
+    // for the same span is no conflict of this kind; it waits for a round.
+    const auto differing = choose({candidate("E0201", {{at("f", 3, 2), "x"}}),
+                                   candidate("E0201", {{at("g", 1, 1), "z"}}),
+                                   candidate("E0201", {{at("f", 3, 2), "y"}}),
+                                   candidate("E0201", {{at("f", 3, 2), "x"}})});
+    CHECK(differing.chosen.size() == 1 && differing.chosen.front().suggestion.edits.front().span.file == "g");
+    CHECK(differing.conflicting.size() == 2);
+    const auto codes = choose({candidate("E0201", {{at("f", 3, 2), "x"}}), candidate("E0272", {{at("f", 3, 2), "y"}})});
+    CHECK(codes.chosen.size() == 1 && codes.conflicting.empty());
     return failures;
 }
 
@@ -282,6 +466,8 @@ int report_suite() {
         {Record::Kind::Edit, "E0272", elsewhere, 1, 1, 0, 1, ".", 1},
         {Record::Kind::Error, "E0101", inside("b.nra"), 2, 1, 15, 0, "invalid source character", 1},
         {Record::Kind::Edit, "E0272", inside("b.nra"), 3, 1, 20, 1, ".", 1},
+        {Record::Kind::Conflict, "E0201", inside("b.nra"), 5, 2, 40, 1, "needs a hand: its fixes differ, one is \"y\"", 1},
+        {Record::Kind::Conflict, "E0201", inside("b.nra"), 5, 2, 40, 1, "needs a hand: its fixes differ, one is \"x\"", 1},
     };
     const auto text = neura::cli::fix::report(records, 2, current);
     const std::string expected =
@@ -289,9 +475,11 @@ int report_suite() {
         "edit E0272 b.nra:3:1 20+1 \".\"\n"
         "edit E0201 b.nra:1:10 9+0 \";\\n\\\"\" round=2\n"
         "nofix E0284 b.nra:7:5 needs a hand: a name\n"
+        "conflict E0201 b.nra:5:2 needs a hand: its fixes differ, one is \"x\"\n"
+        "conflict E0201 b.nra:5:2 needs a hand: its fixes differ, one is \"y\"\n"
         "error E0101 b.nra:2:1 invalid source character\n"
         "refused stdlib/std/a.nra it is a standard library file\n"
-        "summary: 3 edits in 2 files, 1 site without a fix, 1 other error, 1 file refused, 2 rounds\n";
+        "summary: 3 edits in 2 files, 1 site without a fix, 1 conflict, 1 other error, 1 file refused, 2 rounds\n";
     CHECK(text == expected);
     if (text != expected) std::cout << text;
 
@@ -324,15 +512,23 @@ int options_suite(const fs::path& directory, const fs::path& executable) {
     CHECK(dry.out == "edit E0101 broken.nra:3:13 32+2 \" \"\n"
                      "edit E0201 broken.nra:1:10 9+0 \";\" round=2\n"
                      "edit E0201 broken.nra:2:10 19+0 \";\" round=2\n"
-                     "summary: 3 edits in 1 file, 0 sites without a fix, 0 other errors, 0 files refused, 2 rounds\n");
+                     "summary: 3 edits in 1 file, 0 sites without a fix, 0 conflicts, 0 other errors, 0 files refused, 2 rounds\n");
     CHECK(dry.err.empty());
+
+    // The parser's error limit (20) does not bound a round under --fix: 25
+    // missing ';' are fixed in one.
+    std::string many;
+    for (int index = 0; index < 25; ++index) many += "let v" + std::to_string(index) + " = 1\n";
+    write(directory / "many.nra", many);
+    const auto all = run({"check", "--fix", "--dry-run", "many.nra"}, neura::cli::check);
+    CHECK(count(all.out, "summary: 25 edits in 1 file, 0 sites without a fix") == 1 && count(all.out, ", 1 round\n") == 1);
 
     // E0201 alone: the lexer's error stops the check before the parser, so
     // the report names it as the error that hides the other sites.
     const auto only = run({"check", "--fix", "--dry-run", "--fix-only=E0201", "broken.nra"}, neura::cli::check);
     CHECK(only.status == 1);
     CHECK(only.out == "error E0101 broken.nra:3:13 invalid source character\n"
-                      "summary: 0 edits in 0 files, 0 sites without a fix, 1 other error, 0 files refused, 0 rounds\n");
+                      "summary: 0 edits in 0 files, 0 sites without a fix, 0 conflicts, 1 other error, 0 files refused, 0 rounds\n");
     const auto space = run({"check", "--fix", "--fix-only=E0101", "broken.nra"}, neura::cli::check);
     CHECK(space.status == 1);
     CHECK(read(file) == "let a = 1\nlet b = 2\nlet c = a  + b;\n");
@@ -358,7 +554,7 @@ int options_suite(const fs::path& directory, const fs::path& executable) {
     const auto listed = run({"check", "--fix", "--syntax-only", "--dry-run", "--stdin-filepath", "doc.nra"},
                             neura::cli::check, "let a = 1\n");
     CHECK(listed.out == "edit E0201 doc.nra:1:10 9+0 \";\"\n"
-                        "summary: 1 edit in 1 file, 0 sites without a fix, 0 other errors, 0 files refused, 1 round\n");
+                        "summary: 1 edit in 1 file, 0 sites without a fix, 0 conflicts, 0 other errors, 0 files refused, 1 round\n");
     const auto file_too = run({"check", "--fix", "--syntax-only", "--stdin-filepath", "doc.nra", "broken.nra"},
                               neura::cli::check, "let a = 1;\n");
     CHECK(file_too.status == 1 && count(file_too.err, "reads its fragment from standard input") == 1);

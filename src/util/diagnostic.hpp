@@ -47,6 +47,14 @@ struct DiagnosticSuggestion {
     Applicability applicability = Applicability::Unspecified;
 };
 
+inline bool same_suggestion(const DiagnosticSuggestion& a, const DiagnosticSuggestion& b) {
+    return a.applicability == b.applicability && a.message == b.message &&
+           std::ranges::equal(a.edits, b.edits, [](const DiagnosticEdit& x, const DiagnosticEdit& y) {
+               return x.span.file == y.span.file && x.span.offset == y.span.offset &&
+                      x.span.length == y.span.length && x.replacement == y.replacement;
+           });
+}
+
 // Everything a diagnostic carries beyond its primary span and message. A
 // diagnostic thrown as Diagnostic(span, message) has none of it, so that
 // construction stays as cheap as before for the speculative catches in the
@@ -213,18 +221,29 @@ public:
     }
     // Removes the entries at or after `from` that repeat an earlier entry at
     // or after `from`: the same severity, code, location, and message. A
-    // construct that a stage lowers twice reports its warnings once.
+    // construct that a stage lowers twice reports its warnings once. The
+    // entry kept gains the fixes of a repeat that differ from its own.
     void deduplicate(std::size_t from) {
         std::vector<Diagnostic> kept;
         for (std::size_t i = from; i < entries_.size(); ++i) {
             const auto& entry = entries_[i];
             bool repeated = false;
-            for (const auto& earlier : kept) {
+            for (auto& earlier : kept) {
                 repeated = earlier.severity() == entry.severity() && earlier.code() == entry.code() &&
                            earlier.span.file == entry.span.file && earlier.span.offset == entry.span.offset &&
                            earlier.span.length == entry.span.length &&
                            std::string_view(earlier.what()) == entry.what();
-                if (repeated) break;
+                if (!repeated) continue;
+                // A site reported again with a different fix, such as a
+                // generic body lowered for two instances, keeps both fixes,
+                // so that check --fix sees that they differ.
+                if (entry.data())
+                    for (const auto& suggestion : entry.data()->suggestions)
+                        if (!earlier.data() || std::ranges::none_of(earlier.data()->suggestions, [&](const auto& other) {
+                                return same_suggestion(other, suggestion);
+                            }))
+                            earlier.edit().suggestions.push_back(suggestion);
+                break;
             }
             if (!repeated) kept.push_back(entry);
         }

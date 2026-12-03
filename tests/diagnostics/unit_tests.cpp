@@ -194,6 +194,18 @@ int sink_suite() {
     const auto deferred = retired.take_deferred(0);
     CHECK(deferred.size() == 1 && std::string(deferred.front().what()) == "kept");
     CHECK(retired.size() == 0);
+    // A site reported again with another fix keeps both fixes; with the
+    // same fix, one.
+    {
+        const DiagnosticSinkScope scope(retired);
+        const auto site = at("b.nra", 1, 1, 0, 3);
+        for (const auto* text : {"x", "y", "x"})
+            report_retired_form(Diagnostic(site, "retired").with_code("E0201")
+                                    .suggest("fix", site, text, Applicability::MachineApplicable));
+    }
+    retired.deduplicate(0);
+    CHECK(retired.size() == 1 && retired.entries().front().data()->suggestions.size() == 2);
+    (void)retired.take_deferred(0);
 
     // Warning codes are registered with their names, and explain finds them.
     CHECK(find_warning("deprecated") && find_warning("deprecated")->code == "W0001");

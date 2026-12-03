@@ -27,12 +27,21 @@ struct Candidate {
 // twice does not conflict.
 bool conflicts(const DiagnosticEdit& a, const DiagnosticEdit& b);
 
+// What one round applies, and what it never will.
+struct Choice {
+    std::vector<Candidate> chosen;
+    // Suggestions of one code that cover the same spans with different
+    // text, such as a typed fix from a generic body whose instances
+    // disagree: none of them applies, and the site needs a hand.
+    std::vector<Candidate> conflicting;
+};
+
 // The suggestions one round applies, each whole: in the order of the file
 // and offset of their first edit, then code, a suggestion is taken when none
 // of its edits conflicts with an edit already taken. A suggestion repeated
 // with the same edits is taken once. The rest wait for the next round, which
 // sees the text these produce.
-std::vector<Candidate> choose(std::vector<Candidate> candidates);
+Choice choose(std::vector<Candidate> candidates);
 
 // Why `check --fix-library` may not edit the standard library `library` that
 // the executable `executable` uses when run in `current`, or nothing when it
@@ -54,7 +63,8 @@ std::string reason_without_fix(const Diagnostic& diagnostic, bool syntax_only);
 struct Record {
     // Error: an error of a code outside --fix-only, which can hide sites
     // after it (a stage that stops at an error reports nothing beyond it).
-    enum class Kind { Edit, NoFix, Error, Refused };
+    // Conflict: two fixes of one code for the same span (Choice::conflicting).
+    enum class Kind { Edit, NoFix, Conflict, Error, Refused };
     Kind kind = Kind::Edit;
     std::string code;
     std::string file;
@@ -68,7 +78,7 @@ struct Record {
 };
 
 // The report: one line per record, sorted by file, kind (edits, sites
-// without a fix, other errors, refusals), round, offset and code, then a
+// without a fix, conflicts, other errors, refusals), round, offset and code, then a
 // summary line.
 // Paths below `current` are written relative to it.
 std::string report(std::vector<Record> records, std::size_t rounds, const std::filesystem::path& current);

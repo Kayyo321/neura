@@ -3,6 +3,7 @@
 #include "tooling/json.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <sstream>
 #include <system_error>
@@ -53,7 +54,7 @@ bool conflicts(const DiagnosticEdit& a, const DiagnosticEdit& b) {
     return a.span.offset < b_end && b.span.offset < a_end;
 }
 
-std::vector<Candidate> choose(std::vector<Candidate> candidates) {
+Choice choose(std::vector<Candidate> candidates) {
     const auto first = [](const Candidate& candidate) {
         const auto& edit = *std::ranges::min_element(candidate.suggestion.edits, [](const auto& a, const auto& b) {
             return std::tie(a.span.file, a.span.offset) < std::tie(b.span.file, b.span.offset);
@@ -61,24 +62,37 @@ std::vector<Candidate> choose(std::vector<Candidate> candidates) {
         return std::tie(edit.span.file, edit.span.offset);
     };
     std::erase_if(candidates, [](const Candidate& candidate) { return candidate.suggestion.edits.empty(); });
+    if (candidates.empty()) return {};
     std::ranges::stable_sort(candidates, [&](const Candidate& a, const Candidate& b) {
         const auto [a_file, a_offset] = first(a);
         const auto [b_file, b_offset] = first(b);
         return std::tie(a_file, a_offset, a.code) < std::tie(b_file, b_offset, b.code);
     });
-    std::vector<Candidate> chosen;
+    // The spans a suggestion covers, without its text.
+    const auto spans = [](const Candidate& candidate) {
+        std::vector<std::tuple<std::string, std::size_t, std::size_t>> result;
+        for (const auto& [file, offset, length, _] : key(candidate.suggestion)) result.emplace_back(file, offset, length);
+        return std::pair{candidate.code, result};
+    };
+    std::map<decltype(spans(candidates.front())), std::set<decltype(key(DiagnosticSuggestion{}))>> texts;
+    for (const auto& candidate : candidates) texts[spans(candidate)].insert(key(candidate.suggestion));
+    Choice choice;
     std::vector<DiagnosticEdit> taken;
     std::set<decltype(key(DiagnosticSuggestion{}))> seen;
     for (auto& candidate : candidates) {
         if (!seen.insert(key(candidate.suggestion)).second) continue;
+        if (texts.at(spans(candidate)).size() > 1) {
+            choice.conflicting.push_back(std::move(candidate));
+            continue;
+        }
         const bool free = std::ranges::none_of(candidate.suggestion.edits, [&](const DiagnosticEdit& edit) {
             return std::ranges::any_of(taken, [&](const DiagnosticEdit& other) { return conflicts(edit, other); });
         });
         if (!free) continue;
         taken.insert(taken.end(), candidate.suggestion.edits.begin(), candidate.suggestion.edits.end());
-        chosen.push_back(std::move(candidate));
+        choice.chosen.push_back(std::move(candidate));
     }
-    return chosen;
+    return choice;
 }
 
 std::optional<std::string> library_refusal(const fs::path& executable, const fs::path& library,
@@ -134,6 +148,8 @@ std::string report(std::vector<Record> records, std::size_t rounds, const fs::pa
     std::size_t without = 0;
     std::size_t refused = 0;
     std::size_t errors = 0;
+    // A site whose fixes differ is one conflict, listed with each fix.
+    std::set<std::tuple<std::string, std::size_t, std::string>> conflicts;
     for (const auto& record : records) {
         const auto code = record.code.empty() ? std::string("-") : record.code;
         const auto place = display(record.file) + ":" + std::to_string(record.line) + ":" + std::to_string(record.column);
@@ -150,6 +166,10 @@ std::string report(std::vector<Record> records, std::size_t rounds, const fs::pa
             ++without;
             out << "nofix " << code << ' ' << place << ' ' << record.text << '\n';
             break;
+        case Record::Kind::Conflict:
+            conflicts.emplace(record.file, record.offset, record.code);
+            out << "conflict " << code << ' ' << place << ' ' << record.text << '\n';
+            break;
         case Record::Kind::Error:
             ++errors;
             out << "error " << code << ' ' << place << ' ' << record.text << '\n';
@@ -164,7 +184,8 @@ std::string report(std::vector<Record> records, std::size_t rounds, const fs::pa
         return std::to_string(n) + " " + std::string(n == 1 ? one : many);
     };
     out << "summary: " << count(edits, "edit", "edits") << " in " << count(edited.size(), "file", "files") << ", "
-        << count(without, "site", "sites") << " without a fix, " << count(errors, "other error", "other errors")
+        << count(without, "site", "sites") << " without a fix, " << count(conflicts.size(), "conflict", "conflicts")
+        << ", " << count(errors, "other error", "other errors")
         << ", " << count(refused, "file", "files") << " refused, "
         << count(rounds, "round", "rounds") << '\n';
     return std::move(out).str();

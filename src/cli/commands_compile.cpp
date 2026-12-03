@@ -568,6 +568,19 @@ bool machine_applicable(const neura::Diagnostic& diagnostic) {
 
 // Applies the chosen suggestions of one round to `texts`, the current text
 // of each file, and records each edit.
+// A record for each suggestion of a site whose fixes differ (one code, the
+// same spans, different text): the site needs a hand.
+void record_conflicts(const std::vector<fix::Candidate>& conflicting, std::size_t rounds,
+                      std::vector<fix::Record>& records) {
+    for (const auto& candidate : conflicting) {
+        const auto& edit = candidate.suggestion.edits.front();
+        records.push_back({fix::Record::Kind::Conflict, candidate.code, edit.span.file, edit.span.line,
+                           edit.span.column, edit.span.offset, edit.span.length,
+                           "needs a hand: its fixes differ, one is " + neura::tooling::Json(edit.replacement).dump(),
+                           rounds});
+    }
+}
+
 void apply_round(const std::vector<fix::Candidate>& chosen, std::size_t round,
                  std::map<std::string, std::string, std::less<>>& texts, std::vector<fix::Record>& records) {
     std::map<std::string, std::vector<neura::DiagnosticEdit>> edits;
@@ -593,6 +606,7 @@ int fix_fragment(const Options& options) {
     std::vector<neura::Diagnostic> found;
     constexpr std::size_t bound = 200;
     std::size_t rounds = 0;
+    std::vector<fix::Candidate> conflicting;
     for (;;) {
         sources.clear();
         sources.add(name, texts.at(name), neura::SourceKind::User);
@@ -618,11 +632,13 @@ int fix_fragment(const Options& options) {
                     candidates.push_back({std::string(diagnostic.code()), suggestion});
             }
         }
-        auto chosen = fix::choose(std::move(candidates));
-        if (chosen.empty() || rounds == bound) break;
-        apply_round(chosen, ++rounds, texts, records);
+        auto choice = fix::choose(std::move(candidates));
+        conflicting = std::move(choice.conflicting);
+        if (choice.chosen.empty() || rounds == bound) break;
+        apply_round(choice.chosen, ++rounds, texts, records);
     }
-    std::size_t left = 0;
+    record_conflicts(conflicting, rounds, records);
+    std::size_t left = conflicting.size();
     for (const auto& diagnostic : found) {
         if (!wanted(options, diagnostic)) {
             records.push_back({fix::Record::Kind::Error, std::string(diagnostic.code()), name, diagnostic.span.line,
@@ -675,6 +691,7 @@ int check_fix(const Options& options) {
     std::vector<neura::Diagnostic> found;
     std::size_t rounds = 0;
     bool unfinished = false;
+    std::vector<fix::Candidate> conflicting;
     const auto library_reason = options.fix_library
         ? "it is a standard library file outside this source tree"
         : "it is a standard library file (--fix-library allows the source tree's own)";
@@ -714,17 +731,20 @@ int check_fix(const Options& options) {
                 if (usable) candidates.push_back({std::string(diagnostic.code()), suggestion});
             }
         }
-        auto chosen = fix::choose(std::move(candidates));
-        if (chosen.empty()) break;
+        auto choice = fix::choose(std::move(candidates));
+        conflicting = std::move(choice.conflicting);
+        if (choice.chosen.empty()) break;
         if (rounds == bound) {
             unfinished = true;
             break;
         }
-        for (const auto& candidate : chosen)
+        for (const auto& candidate : choice.chosen)
             for (const auto& edit : candidate.suggestion.edits)
                 texts.try_emplace(edit.span.file, sources.find(edit.span.file)->text());
-        apply_round(chosen, ++rounds, texts, records);
+        apply_round(choice.chosen, ++rounds, texts, records);
     }
+    // Conflicts are those of the last round, placed in the final text.
+    record_conflicts(conflicting, rounds, records);
     // What is left after the edits, placed in the edited text.
     for (const auto& diagnostic : found) {
         if (!wanted(options, diagnostic)) {
@@ -758,11 +778,16 @@ int check_fix(const Options& options) {
         if (sink) sink->clear();
         const neura::SourceOverlayScope overlay(texts, true);
         const auto status = check_program(load_source_program(options));
-        return unfinished ? 1 : status;
+        return unfinished || !conflicting.empty() ? 1 : status;
     }
     // Every edited file is written, or none: a file that changed on disk
     // since it was read stops the whole write.
     std::vector<std::string> changed;
+    // A run that reached the bound writes nothing: its suggestions loop.
+    if (unfinished) {
+        applied = 0;
+        texts.clear();
+    }
     for (const auto& [name, text] : texts) {
         const auto bytes = read_file(name);
         if (neura::util::normalize_crlf(std::string(bytes.begin(), bytes.end())) != originals.at(name)) changed.push_back(name);
@@ -779,11 +804,15 @@ int check_fix(const Options& options) {
         std::cerr << "neura: check --fix did not edit " << name << ": it changed while it was being checked\n";
     for (const auto& [name, reason] : refused)
         std::cerr << "neura: check --fix did not edit " << name << ": " << reason << "\n";
+    for (const auto& record : records)
+        if (record.kind == fix::Record::Kind::Conflict)
+            std::cerr << "neura: check --fix did not edit " << record.file << ':' << record.line << ':'
+                      << record.column << ": " << record.code << ": " << record.text << "\n";
     if (unfinished) std::cerr << "neura: check --fix stopped after " << bound << " rounds with edits left\n";
     std::cerr << "neura: check --fix applied " << applied << (applied == 1 ? " edit" : " edits") << " to "
               << texts.size() << (texts.size() == 1 ? " file" : " files") << "\n";
     const auto status = check_program(load_source_program(options));
-    return unfinished || !changed.empty() ? 1 : status;
+    return unfinished || !changed.empty() || !conflicting.empty() ? 1 : status;
 }
 
 } // namespace
