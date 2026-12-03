@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <functional>
+#include <optional>
 
 namespace neura::testing {
 namespace {
@@ -283,6 +284,18 @@ std::vector<std::string> function_texts(const std::string& text, std::size_t cou
     return functions;
 }
 
+// The functions an exit can start: a call's target, and the function a
+// spawn or a parallel item runs (docs/runtime/NVR.md). Every function of an
+// image is entered through one of these; dispatch selects among call exits.
+std::optional<std::uint32_t> started_function(const nvr::Exit& exit) {
+    if (exit.kind == nvr::ExitKind::Call ||
+        (exit.kind == nvr::ExitKind::Scheduler &&
+         (exit.scheduler == nvr::SchedulerOp::Spawn || exit.scheduler == nvr::SchedulerOp::ParallelStart))) {
+        return exit.target;
+    }
+    return std::nullopt;
+}
+
 // Whether the image's call graph has a cycle: a function that can call
 // itself, directly or through others.
 bool calls_recursively(const nvr::Image& image) {
@@ -292,11 +305,11 @@ bool calls_recursively(const nvr::Image& image) {
         marks[f] = Mark::Open;
         for (const auto& block : image.functions[f].blocks) {
             for (const auto& exit : block.exits) {
-                if (exit.kind != nvr::ExitKind::Call) {
+                const auto target = started_function(exit);
+                if (!target) {
                     continue;
                 }
-                if (marks[exit.target] == Mark::Open ||
-                    (marks[exit.target] == Mark::None && visit(exit.target))) {
+                if (marks[*target] == Mark::Open || (marks[*target] == Mark::None && visit(*target))) {
                     return true;
                 }
             }
@@ -352,6 +365,25 @@ NEURA_TEST(lift, a_recursive_enums_members_are_recovered_as_loops_from_the_circu
     }
     // `===`, `hash_code` and `to_string` of Ints and of Chain.
     check_equal(walkers, std::size_t{6}, "functions that take a recursive enum's box");
+    // The control: a payload of the enum's own type that is not the last one
+    // is not a spine, and the member walks it with a call. With no recursive
+    // user function in that program, the same checks find the cycle and a
+    // box-taking function that calls itself.
+    const auto control =
+        without_provenance(build_program({backend_dir(environment) / "traps" / "value-member-location.nra"}));
+    check(calls_recursively(control), "value-member-location's to_string recurses through the first payload");
+    bool self_call = false;
+    for (std::uint32_t f = 0; f < control.functions.size(); ++f) {
+        if (!takes_a_recursive_layout(control, control.functions[f])) {
+            continue;
+        }
+        for (const auto& block : control.functions[f].blocks) {
+            for (const auto& exit : block.exits) {
+                self_call = self_call || started_function(exit) == f;
+            }
+        }
+    }
+    check(self_call, "a function that takes the tree's box calls itself");
 }
 
 NEURA_TEST(lift, a_recursive_enums_members_carry_their_names_from_metadata) {
