@@ -158,6 +158,25 @@ let g = func(c: Box) -> int => c.v;
 reads = re.findall(r'^  read %\d+ (plain|narrowed) at "[^"]*":(\d+):', listing.split("\nnil_reads {\n")[1], re.MULTILINE)
 assert ("narrowed", "5") in reads and ("plain", "9") in reads, reads
 
+# A record's generated equals, hash_code and to_string compare each reference
+# field with nil; that is not a seed.
+check("record-generated", """
+let Inner = record (v: int);
+let Pair = record (left: Inner, right: Inner);
+""", {"field left": ("present", None, None, None), "field right": ("present", None, None, None)})
+
+# A pattern's binding holds a value that passed `is`, never nil, even when
+# the tested value can be nil.
+check("pattern-binding", """
+let f = func(other: class) -> int {
+    if (other is not b: Box) {
+        return 0;
+    }
+    return b.v;
+};
+let g = func() -> int => f(nil);
+""", {"parameter other": ("nil", "nil", None, 8), "local b": ("present", None, None, None)})
+
 # Values the analysis cannot follow are unknown, not nil.
 check("unknown", """
 let f = func(g: func() -> Box) { let b = g(); };

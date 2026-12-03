@@ -22,6 +22,8 @@ the tables:
   (r2), and those of a class that can be subclassed that dispatch on
   `instance` or pass it on after that point (r3).
 
+Declarations the compiler made (a name beginning with `$`) carry the flow
+but are not counted: the migration rewrites what the source declares.
 A declaration seen in several programs is counted once, keyed by where it is
 declared; its state is the strongest any program gives it. `--only PREFIX`
 keeps the declarations and constructors declared in files under PREFIX (an
@@ -96,7 +98,7 @@ class Report:
             rows[match["id"] + (match["element"] or "")] = key
             parsed.append((key, match))
         for key, match in parsed:
-            if not self.kept(match["file"]):
+            if match["name"].startswith("$") or not self.kept(match["file"]):
                 continue
             entry = {
                 "state": match["state"], "reason": match["reason"], "export": bool(match["export"]),

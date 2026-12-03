@@ -1,5 +1,6 @@
 #include "nil_table.hpp"
 
+#include "attributes.hpp"
 #include "reference_storage.hpp"
 #include "tags.hpp"
 
@@ -9,6 +10,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace neura {
@@ -29,9 +31,12 @@ bool reference_type(const IrType& type) {
     return type.kind == TypeKind::Object && !is_primitive_reference(type) && !type.name.starts_with("$box");
 }
 
-bool optional_reference(const IrType& type) {
-    return type.kind == TypeKind::Enum && type.name == "Optional" && type.arguments.size() == 1 &&
-           reference_type(type.arguments.front());
+// `Optional<C>` for a reference type `C`: the generic form, or a specialized
+// instance (`optional_instances`: the instances whose `Some` holds a reference).
+bool optional_reference(const std::set<SymbolId>& optional_instances, const IrType& type) {
+    if (type.kind != TypeKind::Enum) return false;
+    if (type.name == "Optional") return type.arguments.size() == 1 && reference_type(type.arguments.front());
+    return type.name.starts_with("Optional<") && optional_instances.contains(type.symbol);
 }
 
 // The element type of an array or list of references, if `type` is one.
@@ -134,11 +139,25 @@ class Table {
 public:
     explicit Table(const IrProgram& program) : program_(program) {
         for (const auto& [span, binding] : program.non_nil_uses) narrowed_.insert(key_of(span));
+        for (const auto& item : program.symbols) {
+            if (item.kind == SymbolKind::Module || item.kind == SymbolKind::File) module_spans_.insert(key_of(item.span));
+            if (item.kind == SymbolKind::Function && find_attribute(item, AttributeId::Generated))
+                generated_sites_.insert({item.owner, key_of(item.span)});
+            if (item.kind == SymbolKind::Variant && item.name == "Some" && item.payload_types.size() == 1 &&
+                reference_type(item.payload_types.front()))
+                optional_instances_.insert(item.owner);
+        }
         for (SymbolId id = 0; id < program.symbols.size(); ++id) add_slots(id);
         link_overrides();
         for (const auto& body : program.bodies) {
             if (body.owner >= program.symbols.size() || in_template(body.owner)) continue;
             function_ = body.owner;
+            // A generated body (a record's equals, hash_code and to_string,
+            // and the copies of them made under another name at the same
+            // place) compares each reference field with nil to tolerate it;
+            // that is not evidence from the author that the field holds nil.
+            const auto& owner = program.symbols[body.owner];
+            generated_ = generated_sites_.contains({owner.owner, key_of(owner.span)});
             for (const auto& node : body.instructions) visit(node);
         }
         seed_unstored_fields();
@@ -193,6 +212,11 @@ private:
     std::vector<std::pair<SymbolId, std::string>> optionals_;
     std::vector<Contribution> contributions_;
     std::set<SpanKey> narrowed_;
+    std::set<SpanKey> module_spans_;
+    std::set<SymbolId> optional_instances_;
+    std::set<std::pair<SymbolId, SpanKey>> generated_sites_;
+    bool generated_ = false;
+    std::multiset<SymbolId> tested_;
     std::set<std::size_t> stored_;
     std::vector<std::tuple<Span, std::size_t, bool>> reads_;
     SymbolId function_ = no_symbol;
@@ -222,7 +246,7 @@ private:
         default: return;
         }
         if (in_template(id) || item.external) return;
-        if (optional_reference(item.type)) {
+        if (optional_reference(optional_instances_, item.type)) {
             optionals_.emplace_back(id, "optional");
             return;
         }
@@ -334,8 +358,19 @@ private:
         return value;
     }
 
+    // The declaration a branch's condition tests with `is` (`class_is` of a
+    // load or a field read), whose then-arm then holds a value that is not nil.
+    static std::optional<SymbolId> tested_symbol(const IrNode& node) {
+        if (node.operands.empty() || node.operands.front().op != IrOp::ClassIs || node.operands.front().operands.empty())
+            return std::nullopt;
+        const auto& value = node.operands.front().operands.front();
+        if (value.op != IrOp::Load && value.op != IrOp::Field) return std::nullopt;
+        return value.symbol;
+    }
+
     void compared_with_nil(const IrNode& node) {
-        if (node.op != IrOp::Binary || (node.text != "==" && node.text != "!=") || node.operands.size() != 2) return;
+        if (generated_ || node.op != IrOp::Binary || (node.text != "==" && node.text != "!=") || node.operands.size() != 2)
+            return;
         for (std::size_t i = 0; i < 2; ++i) {
             const auto& other = node.operands[1 - i];
             if (node.operands[i].op != IrOp::Nil) continue;
@@ -396,6 +431,9 @@ private:
     Value visit(const IrNode& node) {
         switch (node.op) {
         case IrOp::Nil: {
+            // Reflection's generated bodies carry the span of the module they
+            // are generated for; their `nil` is not one the program wrote.
+            if (module_spans_.contains(key_of(node.span))) return present(node);
             Value value;
             value.atoms.push_back(fixed(State::Nil, "nil", node.span));
             return value;
@@ -496,6 +534,14 @@ private:
             for (const auto& operand : node.operands) visit(operand);
             return opaque(node, "tuple-element");
         case IrOp::ClassCast:
+            // A pattern's binding: the cast of a value that the enclosing
+            // branch tested with `is`, which is false for nil.
+            if (!node.operands.empty() && (node.operands.front().op == IrOp::Load || node.operands.front().op == IrOp::Field) &&
+                tested_.contains(node.operands.front().symbol)) {
+                visit(node.operands.front());
+                return present(node);
+            }
+            [[fallthrough]];
         case IrOp::Convert:
         case IrOp::HookRead:
         case IrOp::HookAdmit:
@@ -514,9 +560,21 @@ private:
             return last_of(node.body);
         case IrOp::SelectValue: {
             for (const auto& operand : node.operands) visit(operand);
+            const auto tested = tested_symbol(node);
+            if (tested) tested_.insert(*tested);
             auto value = last_of(node.body);
+            if (tested) tested_.erase(tested_.find(*tested));
             join(value, last_of(node.alternative));
             return value;
+        }
+        case IrOp::Branch: {
+            for (const auto& operand : node.operands) visit(operand);
+            const auto tested = tested_symbol(node);
+            if (tested) tested_.insert(*tested);
+            for (const auto& item : node.body) visit(item);
+            if (tested) tested_.erase(tested_.find(*tested));
+            for (const auto& item : node.alternative) visit(item);
+            return present(node);
         }
         case IrOp::Receiver:
         case IrOp::MakeClosure:
