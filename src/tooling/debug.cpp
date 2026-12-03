@@ -845,10 +845,12 @@ bool Adapter::should_stop(const nvm::DebugPosition& position, bool visit) {
     if (pause_.exchange(false)) { lock.unlock(); stopped("pause", position); return true; }
     const auto key = location_key(position);
     if (key.empty()) return false;
-    // A return to a line the frame is already on is no new visit: only a
-    // step out ends there.
+    // A return to a line the frame is already on is no new visit, so no
+    // breakpoint hits there; a step that leaves the frame it started in ends
+    // there, in its caller.
     if (!visit) {
-        if (step_ != Step::Out || position.task != step_origin_.task || position.depth >= step_origin_.depth) return false;
+        if (step_ == Step::Continue || position.task != step_origin_.task || position.depth >= step_origin_.depth)
+            return false;
         lock.unlock(); stopped("step", position); return true;
     }
     if (stop_on_entry_) {

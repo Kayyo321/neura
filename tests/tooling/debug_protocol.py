@@ -934,6 +934,31 @@ let App = module:program.Entry (
         self.client.request('continue')
         self.assertEqual(self.client.event('exited')['exitCode'], 0)
 
+    def test_a_step_from_the_last_line_of_a_function_ends_in_its_caller(self):
+        # `show` (line 9) has one line, which calls a generated to_string. A
+        # step over or into it ends where `show` returns: main, on line 17.
+        for step in ('next', 'stepIn'):
+            with self.subTest(step=step):
+                if step == 'stepIn':
+                    self.client.close()
+                    self.client = Client()
+                    self.client.request('initialize', {'adapterID': 'neura', 'linesStartAt1': True, 'columnsStartAt1': True})
+                path = self.source('members.nra', self.VALUE_MEMBERS)
+                self.launch(path)
+                self.client.request('setBreakpoints', {'source': {'path': str(path)}, 'breakpoints': [{'line': 9}]})
+                self.client.request('configurationDone')
+                self.assertEqual(self.client.event('stopped')['reason'], 'breakpoint')
+                self.assertIn('show', self.frame()['name'])
+                thread = self.client.request('threads')['threads'][0]['id']
+                self.client.request(step, {'threadId': thread})
+                self.assertEqual(self.client.event('stopped')['reason'], 'step')
+                frame = self.frame()
+                self.assertIn('main', frame['name'])
+                self.assertEqual(frame['line'], 17)
+                self.client.request('setBreakpoints', {'source': {'path': str(path)}, 'breakpoints': []})
+                self.client.request('continue')
+                self.assertEqual(self.client.event('exited')['exitCode'], 0)
+
     def test_trap_inspection_and_no_reverse_debug_claim(self):
         path = self.source('trap.nra', '''let program = import:Std.Program;
 let App = module:program.Entry (
