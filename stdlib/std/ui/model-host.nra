@@ -51,7 +51,7 @@ export let ModelHost = module (
         new ui.Modifiers(alt, ctrl, meta, shift);
 
     // The modifiers of an event scripted without them.
-    let held = func(keys: ui.Modifiers) -> ui.Modifiers {
+    let held = func(keys: ui.Modifiers = nil) -> ui.Modifiers {
         if (keys == nil) {
             return new ui.Modifiers(false, false, false, false);
         }
