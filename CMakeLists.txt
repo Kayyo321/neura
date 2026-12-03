@@ -555,6 +555,7 @@ add_library(neura_compiler STATIC
     src/neura-ir/reference_initialization.cpp
     src/neura-ir/definite_assignment.cpp
     src/neura-ir/nil_narrowing.cpp
+    src/neura-ir/nil_table.cpp
     src/neura-ir/reference_storage.cpp
     src/ir-optimization/analysis.cpp
     src/ir-optimization/effects.cpp
@@ -1953,6 +1954,8 @@ if(BUILD_TESTING AND NEURA_SDK)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/nil-dispatch.py" "$<TARGET_FILE:neura>")
     add_test(NAME expressions-nil-summary-kinds COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/nil-summary-kinds.py" "$<TARGET_FILE:neura>")
+    add_test(NAME expressions-nil-table COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/nil-table.py" "$<TARGET_FILE:neura>")
     add_test(NAME expressions-nil-override-defaults COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/nil-override-defaults.py" "$<TARGET_FILE:neura>")
     add_test(NAME expressions-nil-loop-scaling COMMAND "${Python3_EXECUTABLE}"

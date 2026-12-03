@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Pin the per-declaration nil-state table of `neura emit-ir --nil-table`.
+
+One program per seed kind and per propagation edge, each checked by the rows
+of the declarations it names; the constructor table's unassigned fields and
+uses of `instance`; the receiver reads; that the listing before the table is
+the listing without the option; that two runs give the same bytes; and the
+usage errors.
+"""
+
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+NEURA = Path(sys.argv[1]).resolve()
+
+PRELUDE = """let Box = class ( export let v = 1; );
+"""
+
+
+def run(*args, expect=0):
+    result = subprocess.run([NEURA, *args], capture_output=True, text=True, timeout=60)
+    assert result.returncode == expect, result
+    return result
+
+
+def table(listing):
+    """Rows of the nil table by "kind name" (and "kind name[]" for an element)."""
+    body = listing.split("\nnil_table {\n", 1)[1].split("\n}\n", 1)[0]
+    rows = {}
+    for line in body.splitlines():
+        match = re.match(r'^  (\w+) %(\d+)(\[\])? "([^"]*)" : (.*?) declared "[^"]*":\d+:\d+( export)? '
+                         r'(present|unknown|nil|optional)(?: reason=(\S+))?(?: from=%(\d+(?:\[\])?))?'
+                         r'(?: at "[^"]*":(\d+):\d+)?$', line)
+        assert match, line
+        kind, ident, element, name, _, _, state, reason, origin, at = match.groups()
+        rows[f"{kind} {name}{element or ''}"] = {
+            "id": ident + (element or ""), "state": state, "reason": reason, "from": origin,
+            "line": int(at) if at else None,
+        }
+    return rows
+
+
+def check(name, source, expected, sources=None):
+    """`expected` maps a row key to (state, reason, from-key or None, line or None)."""
+    with tempfile.TemporaryDirectory(prefix="neura-nil-table-") as temporary:
+        path = Path(temporary) / f"{name}.nra"
+        path.write_text(PRELUDE + source, encoding="utf-8")
+        listing = run("emit-ir", "--no-optimize", "--nil-table", path).stdout
+        rows = table(listing)
+        by_id = {row["id"]: key for key, row in rows.items()}
+        for key, (state, reason, origin, line) in expected.items():
+            assert key in rows, (name, key, sorted(rows))
+            row = rows[key]
+            assert row["state"] == state, (name, key, row)
+            assert row["reason"] == reason, (name, key, row)
+            assert (by_id.get(row["from"]) if row["from"] else None) == origin, (name, key, row, by_id.get(row["from"]))
+            if line is not None:
+                assert row["line"] == line + PRELUDE.count("\n"), (name, key, row)
+        return listing
+
+
+# Seeds: each kind of evidence that a declaration can hold nil.
+check("seed-initializer", """
+let f = func() { let b: Box = nil; };
+""", {"local b": ("nil", "nil", None, 2)})
+
+check("seed-assignment", """
+let f = func() { let b: Box = new Box(); b = nil; };
+""", {"local b": ("nil", "nil", None, 2)})
+
+check("seed-argument", """
+let take = func(b: Box) -> int => 0;
+let f = func() -> int => take(nil);
+""", {"parameter b": ("nil", "nil", None, 3)})
+
+check("seed-return", """
+let make = func() -> Box => nil;
+""", {"result make": ("nil", "nil", None, 2)})
+
+check("seed-comparison", """
+let test = func(b: Box) -> bool => b == nil;
+""", {"parameter b": ("nil", "compared-with-nil", None, 2)})
+
+check("seed-never-stored", """
+let Holder = class ( export let item: Box; );
+""", {"field item": ("nil", "never-stored", None, 2)})
+
+check("seed-static-default", """
+let Holder = class ( export static let shared: Box; );
+""", {"global shared": ("nil", "default-nil", None, 2)})
+
+check("seed-field-initializer", """
+let Holder = class ( export let item: Box = nil; );
+""", {"field item": ("nil", "nil", None, 2)})
+
+check("seed-element-literal", """
+let f = func() { let items: Box[] = [new Box(), nil]; };
+""", {"local items[]": ("nil", "nil", None, 2)})
+
+check("seed-element-append", """
+let f = func() { let items: Box[list] = new(); items.append(nil); };
+""", {"local items[]": ("nil", "nil", None, 2)})
+
+# Propagation: each edge carries nil from one declaration to another.
+check("edge-initializer", """
+let f = func() { let a: Box = nil; let b = a; };
+""", {"local b": ("nil", "initializer", "local a", None)})
+
+check("edge-assignment", """
+let f = func() { let a: Box = nil; let b = new Box(); b = a; };
+""", {"local b": ("nil", "assignment", "local a", None)})
+
+check("edge-argument", """
+let take = func(b: Box) -> int => 0;
+let f = func() -> int { let a: Box = nil; return take(a); };
+""", {"parameter b": ("nil", "argument", "local a", None)})
+
+check("edge-return", """
+let make = func() -> Box { let a: Box = nil; return a; };
+let f = func() { let b = make(); };
+""", {"result make": ("nil", "return", "local a", None), "local b": ("nil", "initializer", "result make", None)})
+
+check("edge-element", """
+let f = func() { let items: Box[] = [nil]; let b = items[0]; };
+""", {"local b": ("nil", "initializer", "local items[]", None)})
+
+check("edge-alias", """
+let f = func() { let first: Box[list] = new(); let second = first; second.append(nil); };
+""", {"local second[]": ("nil", "nil", None, None), "local first[]": ("nil", "alias", "local second[]", None)})
+
+# Override: the base's result and parameter are marked through the override set.
+listing = check("edge-override-set", """
+let Base = class ( export let make = func(b: Box) -> Box => new Box(); );
+let Derived = class : Base ( export let.override make = func(b: Box) -> Box => nil; );
+let f = func(x: Base) -> Box => x.make(nil);
+""", {})
+results = [line for line in listing.splitlines() if re.match(r'^  result %\d+ "make"', line)]
+assert len(results) == 2 and all(" nil reason=" in line for line in results), results
+assert any(" reason=override " in line for line in results), results
+parameters = [line for line in listing.splitlines() if re.match(r'^  parameter %\d+ "b"', line)]
+assert len(parameters) == 2 and all(" nil reason=" in line for line in parameters), parameters
+
+# A read that today's nil analysis proves present stays present, and the
+# receiver reads are listed with whether they are narrowed.
+listing = check("narrowed", """
+let f = func(b: Box) -> int {
+    if (b != nil) {
+        return b.v;
+    }
+    return 0;
+};
+let g = func(c: Box) -> int => c.v;
+""", {"parameter b": ("nil", "compared-with-nil", None, None)})
+reads = re.findall(r'^  read %\d+ (plain|narrowed) at "[^"]*":(\d+):', listing.split("\nnil_reads {\n")[1], re.MULTILINE)
+assert ("narrowed", "5") in reads and ("plain", "9") in reads, reads
+
+# Values the analysis cannot follow are unknown, not nil.
+check("unknown", """
+let f = func(g: func() -> Box) { let b = g(); };
+""", {"local b": ("unknown", "function-value-result", None, None)})
+
+check("present", """
+let f = func() { let b = new Box(); let c = b; };
+""", {"local b": ("present", None, None, None), "local c": ("present", None, None, None)})
+
+check("optional", """
+let.promote _ = import:Std.Core.Optional;
+let f = func(o: Optional<Box>) -> int => 0;
+""", {"parameter o": ("optional", None, None, None)})
+
+# The constructor table.
+listing = check("constructors", """
+let Account = class (
+    export let owner: Box;
+    export let balance: int;
+    export let init = func(fill: bool) {
+        if (!fill) {
+            return;
+        }
+        owner = new Box();
+        balance = 1;
+    };
+);
+let Open = class (
+    export let name: Box;
+    export let describe = func() -> int => 1;
+    export let init = func() {
+        describe();
+        name = new Box();
+        describe();
+    };
+);
+let Bare = class ( export let count: int; );
+""", {})
+constructors = listing.split("\nconstructor_table {\n")[1].split("\n}\n")[0]
+account = next(line for line in constructors.splitlines() if '"Account"' in line)
+assert ' unassigned=%' in account and '"owner":reference' in account and '"balance":value' in account, account
+assert re.search(r'^  init %\d+ r2 dispatch-on-instance at "[^"]*":\d+:', constructors, re.MULTILINE), constructors
+assert re.search(r'^  init %\d+ r3 dispatch-on-instance at "[^"]*":\d+:', constructors, re.MULTILINE), constructors
+assert re.search(r'^  class %\d+ "Bare" open no-init unassigned=%\d+:"count":value', constructors, re.MULTILINE), constructors
+
+# The listing is unchanged by the option, and two runs give the same bytes.
+with tempfile.TemporaryDirectory(prefix="neura-nil-table-") as temporary:
+    path = Path(temporary) / "same.nra"
+    path.write_text(PRELUDE + """
+let Holder = class ( export let item: Box = nil; export let all: Box[list] = new(); );
+let f = func(h: Holder) -> Box { h.all.append(h.item); return h.all[0]; };
+""", encoding="utf-8")
+    for optimize in ([], ["--no-optimize"]):
+        plain = run("emit-ir", *optimize, path).stdout
+        first = run("emit-ir", *optimize, "--nil-table", path).stdout
+        second = run("emit-ir", *optimize, "--nil-table", path).stdout
+        assert first == second
+        assert first.startswith(plain) and first[len(plain):].startswith("nil_table {\n"), optimize
+    error = run("emit-ir", "--nil-table", path, "-o", Path(temporary) / "same.nir", expect=1).stderr
+    assert "--nil-table prints with the listing, not with -o" in error, error
+    error = run("check", "--nil-table", path, expect=1).stderr
+    assert "--nil-table applies only to emit-ir" in error, error
+
+print("nil-table: ok")
