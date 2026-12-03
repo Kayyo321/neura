@@ -34,7 +34,7 @@ export let TcpPending = module (
         last request = calls.start_read(socket, max, stream.started_timeout());
         return pending.of<Result<uint8[list]>>(started.Seal.Library, request.handle(), new func() -> Result<uint8[list]> {
             return match (request.wait()) {
-                started.HostOutcome.Ok(chunk) => stream.read_answered(chunk),
+                started.HostOutcome.Ok(chunk) => stream.read_answered(chunk, max),
                 started.HostOutcome.Error(code) => stream.read_failed(code),
             };
         });

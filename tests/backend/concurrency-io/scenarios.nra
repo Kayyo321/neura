@@ -23,11 +23,12 @@ let pause = func {
 };
 
 // Waits until the fake provider has `tag` released: the length of what it
-// returns is ten times the tag.
+// returns is ten times the tag, which a read of up to 65,536 bytes allows (a
+// longer answer than the read asked for is an error).
 let wait_for = func(tag: int) -> result.Result<int> {
     return match (open_fake(tag)) {
         result.Result.Err(problem) => result.Result<int>.Err(problem),
-        result.Result.Ok(stream) => match (stream.read(1)) {
+        result.Result.Ok(stream) => match (stream.read(65536)) {
             result.Result.Ok(chunk) => result.Result<int>.Ok(chunk.length),
             result.Result.Err(problem) => result.Result<int>.Err(problem),
         },

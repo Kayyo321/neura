@@ -78,7 +78,7 @@ export let QuicStream = module (
                 trap_with_message("invalid argument: maximum count below 1");
             }
             return match (host.stream_read(connection, id, maximum, nanos)) {
-                host.ReadOutcome.Ok(read) => read_result(read),
+                host.ReadOutcome.Ok(read) => read_result(read, maximum),
                 host.ReadOutcome.Error(code) => Result<Optional<uint8[list]>>.Err(
                     host.error_of(code, "QUIC stream read failed", label)),
             };
@@ -108,8 +108,14 @@ export let QuicStream = module (
             return Result<bool>.Ok(acknowledged);
         };
 
-        let read_result = func(read: [uint8[list], int, int64]) -> Result<Optional<uint8[list]>> {
+        let read_result = func(read: [uint8[list], int, int64], maximum: int) -> Result<Optional<uint8[list]>> {
             let [data, ending, code] = read;
+            // An answer longer than the read allowed is an error, never trusted.
+            if (data.length > maximum) {
+                return Result<Optional<uint8[list]>>.Err(errors.Error.Io { kind: errors.IoErrorKind.Other,
+                    message: "QUIC stream read answered " .. data.length.to_string() .. " bytes for at most "
+                    .. maximum.to_string(), path: label });
+            }
             if (ending != 0) {
                 return Result<Optional<uint8[list]>>.Err(ended(ending, code));
             }
@@ -144,10 +150,11 @@ export let QuicStream = module (
         .Hidden
         export let default_nanos = func -> int64 => timeout_nanos;
 
-        /// @brief What a read answered, as `read` returns it; for `Std.Net.Quic.QuicPending`.
+        /// @brief What a read of at most `maximum` bytes answered, as `read` returns it; for
+        /// `Std.Net.Quic.QuicPending`.
         .Hidden
-        export let read_answered = func(answer: [uint8[list], int, int64]) -> Result<Optional<uint8[list]>> =>
-            read_result(answer);
+        export let read_answered = func(answer: [uint8[list], int, int64], maximum: int)
+            -> Result<Optional<uint8[list]>> => read_result(answer, maximum);
 
         /// @brief The error of a failed read, as `read` returns it; for `Std.Net.Quic.QuicPending`.
         .Hidden

@@ -483,16 +483,26 @@ Replay replay(const nvr::Image& image, const Trace& expected, std::span<const st
         result.trace.peak_stack_cells = execution.peak_stack_cells();
             break;
         }
+        const auto index = position;
         const auto completion = replayer.answer(event.request, expected.entries, position, result.trace.entries, "");
         if (!completion) {
             result.difference = replayer.difference;
             return result;
         }
+        // Error 15 means that a cancel reached the operation, and nothing
+        // cancels a request of an image without tasks.
+        if (!completion->success && !completion->exit_status && completion->value.bits == 15) {
+            result.difference = "request " + std::to_string(index) + " (" + expected.entries[index].import +
+                                ") is answered with error 15 (Cancelled), but the run never cancelled it";
+            return result;
+        }
         execution.complete(*completion);
     }
     if (result.trace.entries.size() != expected.entries.size()) {
+        // Say how the run ended, which is what an edited answer changed.
         result.difference = "the run made " + std::to_string(result.trace.entries.size()) + " of " +
-                            std::to_string(expected.entries.size()) + " recorded requests";
+                            std::to_string(expected.entries.size()) + " recorded requests; the run ended with " +
+                            describe(result.trace.outcome);
         return result;
     }
     if (!(result.trace.outcome == expected.outcome)) {

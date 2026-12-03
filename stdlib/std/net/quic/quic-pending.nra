@@ -60,7 +60,7 @@ export let QuicPending = module (
         return pending.of<Result<Optional<uint8[list]>>>(started.Seal.Library, request.handle(),
             new func() -> Result<Optional<uint8[list]>> {
                 return match (request.wait()) {
-                    started.HostOutcome.Ok(answer) => stream.read_answered(answer),
+                    started.HostOutcome.Ok(answer) => stream.read_answered(answer, maximum),
                     started.HostOutcome.Error(code) => stream.read_failed(code),
                 };
             });
