@@ -15,6 +15,8 @@ The words of the property mean the following for 0.3.1.
   JIT machine code, which Tier 2 and Tier 3 generate from the image, is not native code in this sense. It is inside the trusted base, and `--deny-native` leaves it on. C imports and `Std.DynamicForeign` are outside the property. [Foreign interop](ForeignInterop.md)
 - **Live, authorized allocation.** At the image level, an access is authorized when its handle names a live entry of the running heap whose kind and type are compatible with the access, reached through the checked lookup. The runtime enforces that for every image, including one built by hand. The stronger claim, that a program built by the compiler reaches only what its references allow, is **argued and not verified**.
 
+**A limit: NeuraIR inputs.** A `.nir` file, built directly or imported, is trusted like source for the standard library's own invariants: its checks leave routes by which a crafted file can still obtain a value of a library-internal type ([NeuraIR](../Project.md#neurair-and-optimization)). Build or import a `.nir` only from a source you would trust with source code.
+
 The release also adds language features and one new standard library module, `Std.Core.Pointer`.
 
 ## Typed numeric literals
