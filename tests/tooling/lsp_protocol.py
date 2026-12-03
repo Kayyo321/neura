@@ -218,6 +218,92 @@ class LanguageServerTests(unittest.TestCase):
         [diagnostic] = self.template_diagnostics(template)[-1]
         self.assertEqual(diagnostic['code'], 'E0304')
 
+    def test_an_error_in_an_external_stylesheet_is_published_for_it_and_cleared(self):
+        stylesheet = self.root / 's.css'
+        stylesheet.write_text('p { color: red;\n')
+        path = self.root / 'app.nra'
+        source = 'const Page = css from "./s.css";\n'
+        path.write_text(source)
+        self.client.open(path, source)
+        [diagnostic] = self.template_diagnostics(stylesheet)[-1]
+        self.assertEqual(diagnostic['code'], 'E0253')
+        self.assertEqual(diagnostic['range'], {'start': {'line': 0, 'character': 2},
+                                               'end': {'line': 0, 'character': 3}})
+        stylesheet.write_text('p { color: red; }\n')
+        self.client.notify('textDocument/didChange', {'textDocument': {'uri': path.as_uri(), 'version': 2},
+                                                      'contentChanges': [{'text': source}]})
+        self.assertEqual(self.template_diagnostics(stylesheet)[-1], [])
+
+    def test_a_template_open_in_the_editor_is_published_once_and_follows_its_text(self):
+        template = self.root / 't.html'
+        template.write_text('<p>fine</p>\n')
+        self.open_template_program()
+        self.assertEqual(self.template_diagnostics(template), [])
+        # Opened and broken in the editor, without saving: its text is the editor's.
+        self.client.notify('textDocument/didOpen', {'textDocument': {'uri': template.as_uri(), 'languageId': 'html',
+                           'version': 1, 'text': '<p>{missing}</p>\n'}})
+        published = self.template_diagnostics(template)
+        self.assertTrue(published)
+        [diagnostic] = published[-1]
+        self.assertEqual(diagnostic['code'], 'E0304')
+        self.assertEqual(diagnostic['range'], {'start': {'line': 0, 'character': 4},
+                                               'end': {'line': 0, 'character': 11}})
+        self.client.notify('textDocument/didChange', {'textDocument': {'uri': template.as_uri(), 'version': 2},
+                                                      'contentChanges': [{'text': '<p>fixed</p>\n'}]})
+        self.assertEqual(self.template_diagnostics(template)[-1], [])
+        # Closed with the error back in the editor's text but not on disk: the disk's text is analyzed again.
+        self.client.notify('textDocument/didChange', {'textDocument': {'uri': template.as_uri(), 'version': 3},
+                                                      'contentChanges': [{'text': '<p>{missing}</p>\n'}]})
+        self.assertTrue(self.template_diagnostics(template)[-1])
+        self.client.notify('textDocument/didClose', {'textDocument': {'uri': template.as_uri()}})
+        self.assertEqual(self.template_diagnostics(template)[-1], [])
+
+    # An imported user .nra file the editor has not opened is published the same way.
+    BROKEN_MODULE = 'let Lib = module (\n    export let value = func -> int32 => missing;\n);\n'
+
+    def open_module_program(self, name='app.nra', version=1):
+        path = self.root / name
+        source = 'let lib = import:Lib;\nlet x = lib.value();\n'
+        path.write_text(source)
+        self.client.open(path, source, version)
+        return path, source
+
+    def test_an_error_in_an_unopened_imported_module_is_published_for_it(self):
+        module = self.root / 'lib.nra'
+        module.write_text(self.BROKEN_MODULE)
+        self.open_module_program()
+        [diagnostic] = self.template_diagnostics(module)[-1]
+        self.assertEqual(diagnostic['code'], 'E0304')
+        self.assertEqual(diagnostic['range'], {'start': {'line': 1, 'character': 40},
+                                               'end': {'line': 1, 'character': 47}})
+
+    def test_fixing_an_unopened_imported_module_clears_its_diagnostics(self):
+        module = self.root / 'lib.nra'
+        module.write_text(self.BROKEN_MODULE)
+        path, source = self.open_module_program()
+        self.assertTrue(self.template_diagnostics(module)[-1])
+        module.write_text(self.BROKEN_MODULE.replace('missing', '1'))
+        self.client.notify('textDocument/didChange', {'textDocument': {'uri': path.as_uri(), 'version': 2},
+                                                      'contentChanges': [{'text': source}]})
+        self.assertEqual(self.template_diagnostics(module)[-1], [])
+
+    def test_closing_the_importing_document_clears_the_module(self):
+        module = self.root / 'lib.nra'
+        module.write_text(self.BROKEN_MODULE)
+        path, _ = self.open_module_program()
+        self.assertTrue(self.template_diagnostics(module)[-1])
+        self.client.notify('textDocument/didClose', {'textDocument': {'uri': path.as_uri()}})
+        self.assertEqual(self.template_diagnostics(module)[-1], [])
+
+    def test_two_programs_sharing_a_module_do_not_clear_each_other(self):
+        module = self.root / 'lib.nra'
+        module.write_text(self.BROKEN_MODULE)
+        first, _ = self.open_module_program('first.nra')
+        self.open_module_program('second.nra')
+        self.client.notify('textDocument/didClose', {'textDocument': {'uri': first.as_uri()}})
+        [diagnostic] = self.template_diagnostics(module)[-1]
+        self.assertEqual(diagnostic['code'], 'E0304')
+
     def test_unsaved_symbols_completion_hover_and_tokens(self):
         path = self.root / 'new.nra'
         source = ('/// @brief Keep a value.\n'

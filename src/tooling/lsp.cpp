@@ -231,16 +231,15 @@ class Server {
     std::map<std::string, std::int64_t> published_;
     std::map<std::string, std::set<std::string>> dependencies_;
     std::map<std::string, std::map<std::string, Json>> diagnostic_reports_;
-    // The external files, not open in the editor, whose diagnostics were
+    // The imported files, not open in the editor, whose diagnostics were
     // last published non-empty: they are published again, empty, to clear.
-    std::set<std::string> externals_published_;
-    // An external template (`html() from "./t.html"`) or stylesheet (`css
-    // from "./s.css"`): a user file a program depends on that is not Neura
-    // source. Its errors have no open document to show in, so they are
-    // published under its own address.
-    static bool external_file(const EditorDocument &doc) {
-        return !doc.library && fs::path(doc.path).extension() != ".nra";
-    }
+    std::set<std::string> unopened_published_;
+    // A user file a program depends on that the editor has not opened: an
+    // imported `.nra` file, an external template (`html() from "./t.html"`)
+    // or a stylesheet (`css from "./s.css"`), never a library file. Its
+    // errors have no open document to show in, so they are published under
+    // its own address.
+    static bool unopened_user_file(const EditorDocument &doc) { return !doc.open && !doc.library; }
     // Why a whole JSON message is not a request or notification this server
     // can take (JSON-RPC 2.0, section 4); the reader answers -32600.
     enum class Invalid { NotObject, Batch, NoMethod, MethodNotString, BadId, Response };
@@ -288,10 +287,20 @@ class Server {
     }
     void publish(const std::string &uri) {
         const auto changed = uri_path(uri);
-        std::set<std::string> roots{uri};
+        std::set<std::string> roots;
+        bool imported = false;
         for (const auto &[root_uri, dependencies] : dependencies_)
-            if (dependencies.contains(changed))
+            if (dependencies.contains(changed)) {
                 roots.insert(root_uri);
+                imported = true;
+            }
+        // A template or stylesheet open in the editor is analyzed through the
+        // programs that import it, never as a program of its own.
+        const auto extension = fs::path(changed).extension();
+        const bool external = extension == ".html" || extension == ".htm" || extension == ".css" ||
+                              (imported && extension != ".nra");
+        if (!external)
+            roots.insert(uri);
         for (const auto &root_uri : roots) {
             session_.analyze(root_uri);
             auto &dependencies = dependencies_[root_uri];
@@ -302,19 +311,19 @@ class Server {
             reports.clear();
             for (const auto &[path, doc] : session_.documents)
                 if ((doc.open && (dependencies.contains(path) || doc.uri == root_uri)) ||
-                    (!doc.open && dependencies.contains(path) && external_file(doc)))
+                    (dependencies.contains(path) && unopened_user_file(doc)))
                     reports[path] = session_.diagnostics_for(doc);
         }
         publish_reports();
     }
 
-    // Publishes, for every open document and every external file that has or
-    // had diagnostics, the union of what each analyzed root reported for it,
+    // Publishes, for every open document and every unopened imported file
+    // that has or had diagnostics, the union of what each analyzed root reported for it,
     // so that two programs sharing a template do not clear each other's.
     void publish_reports() {
         for (const auto &[path, doc] : session_.documents) {
-            const bool external = !doc.open && external_file(doc);
-            if (!doc.open && !external)
+            const bool unopened = unopened_user_file(doc);
+            if (!doc.open && !unopened)
                 continue;
             Json::Array combined;
             std::set<std::string> seen;
@@ -326,13 +335,13 @@ class Server {
                     if (seen.insert(item.dump()).second)
                         combined.push_back(item);
             }
-            if (external) {
-                if (combined.empty() && !externals_published_.contains(path))
+            if (unopened) {
+                if (combined.empty() && !unopened_published_.contains(path))
                     continue;
                 if (combined.empty())
-                    externals_published_.erase(path);
+                    unopened_published_.erase(path);
                 else
-                    externals_published_.insert(path);
+                    unopened_published_.insert(path);
                 write_message(std::cout, Json{{"jsonrpc", "2.0"},
                                               {"method", "textDocument/publishDiagnostics"},
                                               {"params", Json{{"uri", doc.uri}, {"diagnostics", combined}}}});
@@ -914,13 +923,22 @@ class Server {
         }
         if (method == "textDocument/didClose") {
             const auto uri = params["textDocument"]["uri"].string();
+            // The programs that import the closed file read it from the disk
+            // again, as the editor's text is gone.
+            std::vector<std::string> importers;
+            for (const auto &[root_uri, dependencies] : dependencies_)
+                if (root_uri != uri && dependencies.contains(uri_path(uri)))
+                    importers.push_back(root_uri);
             session_.close(uri);
             dependencies_.erase(uri);
             diagnostic_reports_.erase(uri);
             Json clear{{"uri", uri}, {"diagnostics", Json::Array{}}};
             write_message(std::cout,
                           Json{{"jsonrpc", "2.0"}, {"method", "textDocument/publishDiagnostics"}, {"params", clear}});
-            // An external file's diagnostics that only this document reported go.
+            for (const auto &importer : importers)
+                if (session_.document(importer))
+                    publish(importer);
+            // An imported file's diagnostics that only this document reported go.
             publish_reports();
             return Json{};
         }

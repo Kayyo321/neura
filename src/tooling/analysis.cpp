@@ -774,11 +774,9 @@ void AnalysisSession::analyze(std::string_view uri) {
         } else {
             auto &doc = found->second;
             doc.library = file->kind() != SourceKind::User;
-            // An external template or stylesheet the editor has not opened is
-            // read again by each analysis; its diagnostics are placed in the
-            // text just read.
-            if (!doc.open && !doc.library && std::filesystem::path(doc.path).extension() != ".nra" &&
-                doc.source != file->text()) {
+            // A user file the editor has not opened is read again by each
+            // analysis; its diagnostics are placed in the text just read.
+            if (!doc.open && !doc.library && doc.source != file->text()) {
                 doc.source = file->text();
                 parse_document(doc);
             }
