@@ -74,7 +74,18 @@ class Server {
         std::exception_ptr reader_error;
         std::thread reader([&] {
             try {
-                while (auto incoming = read_message(std::cin)) {
+                for (;;) {
+                    std::optional<Json> incoming;
+                    try {
+                        incoming = read_message(std::cin);
+                    } catch (const InvalidMessage &error) {
+                        // JSON-RPC's parse error, with a null id: the frame
+                        // was whole, so the next message can still be read.
+                        reply_error(Json{}, -32700, std::string("Parse error: ") + error.what());
+                        continue;
+                    }
+                    if (!incoming)
+                        break;
                     const auto method = (*incoming)["method"].string();
                     std::unique_lock lock(input_mutex_);
                     if (method == "$/cancelRequest") {

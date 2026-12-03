@@ -111,6 +111,25 @@ class LanguageServerTests(unittest.TestCase):
         self.client.close()
         self.directory.cleanup()
 
+    def test_unparsable_message_gets_a_parse_error_and_the_server_keeps_serving(self):
+        # The JSON reader stops at 128 levels; a message nested deeper, or one that is not JSON, is answered with
+        # JSON-RPC's parse error and a null id, and the next message is served.
+        deep = b'{"jsonrpc":"2.0","id":99,"method":"initialize","params":{"x":' + b'[' * 200 + b']' * 200 + b'}}'
+        for body in (deep, b'{"jsonrpc": "2.0", "id": 98, '):
+            self.client.process.stdin.write(f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
+            self.client.process.stdin.flush()
+            message = self.client.messages.get(timeout=30)
+            while not isinstance(message, BaseException) and 'id' not in message:
+                self.client.notifications.append(message)
+                message = self.client.messages.get(timeout=30)
+            self.assertNotIsInstance(message, BaseException)
+            self.assertIsNone(message['id'])
+            self.assertEqual(message['error']['code'], -32700)
+        path = self.root / 'after.nra'
+        self.client.open(path, 'let value = 1;\n')
+        symbols = self.client.request('textDocument/documentSymbol', {'textDocument': {'uri': path.as_uri()}})
+        self.assertIsInstance(symbols, list)
+
     def test_unsaved_symbols_completion_hover_and_tokens(self):
         path = self.root / 'new.nra'
         source = ('/// @brief Keep a value.\n'

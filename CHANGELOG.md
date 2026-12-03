@@ -124,6 +124,7 @@ A pull request that changes observable behavior adds a line to **Unreleased** un
 
 ### Fixed
 
+- The language server answers a message that is not JSON, or that nests more than 128 levels, with the JSON-RPC parse error (-32700) and a null id, and reads on; before, it ended with status 1.
 - `neura check`, `build`, `fmt`, `test` and the language server no longer crash with a host stack overflow on deeply nested or long-chained input (about 500 nested lambdas or right-nested operators, 1,000 nested calls, parentheses, arrays or modules, a 1,000-term `1 + 1 + ...` chain, 2,000 chained aliases, a `match` with about 3,000 arms, or a chain or cycle of a few thousand enums); past a nesting limit they report E0809 or E0810.
 - `new SharedPointer(new(0 .. n))` is accepted: a range literal is a new list whose bounds are read by value, so it is a fresh target (E0465). A range bound to a local that is used again, or a list parameter, is still rejected. [E0465](docs/diagnostics/E0465.md)
 - E0608 on a `#ThreadSafe` standard-library method, such as `Guarded.with`, points at the program's call of the method, with the library's tag as a second label, instead of at the tag in library code. [E0608](docs/diagnostics/E0608.md)
