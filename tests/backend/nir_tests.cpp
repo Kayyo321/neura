@@ -762,13 +762,10 @@ NEURA_TEST(nir, a_nir_claiming_a_started_request_file_needs_the_artifact_check) 
 // lowered in a library copy where a helper module may name the internal
 // Started.Seal, then made program code by clearing that file's library path,
 // as an edited .nir can be. Every remaining library file is what the
-// installed tree lowers to, so the artifact check accepts it, and nothing
-// yet keeps a program body out of library-internal declarations: today it
-// verifies and builds. When the rule that keeps program code out of
-// library-internal declarations is on the base, set `seal_rule` to true: the
-// test then expects the lowered-IR verification to refuse the file.
-NEURA_TEST(nir, a_nir_program_body_constructing_a_pending_is_accepted_until_the_seal_rule) {
-    constexpr bool seal_rule = false;
+// installed tree lowers to, so the artifact check accepts it; the lowered-IR
+// verifier's visibility rule (visibility.hpp) keeps the program body out of
+// the library-internal seal and refuses the file with E0899.
+NEURA_TEST(nir, a_nir_program_body_constructing_a_pending_is_refused) {
     const auto library = fs::temp_directory_path() / ("neura-nir-seal-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const auto program_dir = library.string() + "-program";
     fs::remove_all(library);
@@ -813,18 +810,14 @@ export let Main = module:program.Entry (
     }
     check(cleared, "the forging module's file was found");
     const auto read = read_nir(write_nir(lowered), "v2_program.nir");
-    bool refused = false;
+    std::string code;
     try {
         require_valid_lowered_ir(read, "before specialization");
-    } catch (const Diagnostic&) {
-        refused = true;
+    } catch (const Diagnostic& error) {
+        code = std::string(error.code()) + ": " + error.what();
     }
-    if constexpr (seal_rule) {
-        check(refused, "a program body that names the seal is refused");
-    } else {
-        check(!refused, "today a program body that names the seal verifies");
-        check(!backend::build(read).image.functions.empty(), "and builds");
-    }
+    check(code.starts_with("E0899") && code.find("outside the standard library") != std::string::npos,
+          "the visibility rule refuses a program body that names the seal: " + code);
 }
 
 NEURA_TEST(nir, task_files_are_rejected_when_malformed_or_newer) {
