@@ -828,6 +828,21 @@ def main() -> int:
         "docs/diagnostics/E0101.md": "# E0101: invalid character\n\n<!-- diagnostic: not reproducible: bytes -->\n\n"
                                      "<!-- example: check -->\n```neura\nlet x = 1;\n```\n",
         "tests/ui/lexer/a.stderr": "error[E0101]: invalid character\n"}, None)
+    ui_page = ("# E0101: invalid character\n\n<!-- diagnostic: failing example: tests/ui/lexer/deep.nra -->\n\n"
+               "<!-- example: fragment: schematic -->\n```neura\nlet x = $;\n```\n\n"
+               "<!-- example: check -->\n```neura\nlet x = 1;\n```\n")
+    ui_test = {"docs/diagnostics/E0101.md": ui_page, "tests/ui/lexer/deep.nra": "let x = $;\n",
+               "tests/ui/lexer/deep.stderr": "error[E0101]: invalid character\n"}
+    diagnostics("a UI test named as the failing example", ui_test, None)
+    diagnostics("a UI test named as the failing example that does not exist",
+                {**ui_test, "tests/ui/lexer/deep.nra": None, "tests/ui/lexer/deep.stderr": None},
+                "the failing example tests/ui/lexer/deep.nra does not exist")
+    diagnostics("a UI test named as the failing example that reports another code",
+                {**ui_test, "tests/ui/lexer/deep.stderr": "error[E0102]: x\n\nerror[E0101]: invalid character\n"},
+                "the failing example tests/ui/lexer/deep.nra reports E0102 first, not E0101")
+    diagnostics("a failing example named outside tests/ui",
+                {**ui_test, "docs/diagnostics/E0101.md": ui_page.replace("tests/ui/lexer/deep.nra", "docs/deep.nra")},
+                "the failing example docs/deep.nra is not a .nra file under tests/ui")
     reserved = {
         "src/util/diagnostic_codes.def": DIAGNOSTIC_FILES["src/util/diagnostic_codes.def"]
                                      .replace("NEURA_DIAGNOSTIC", "NEURA_RESERVED_DIAGNOSTIC"),
