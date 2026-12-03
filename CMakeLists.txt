@@ -2086,7 +2086,7 @@ if(BUILD_TESTING AND NEURA_SDK)
         add_test(NAME project-web-browser COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/project/browser-check.py"
             --neura "${CMAKE_CURRENT_BINARY_DIR}/stdlib-install/prefix/bin/neura${CMAKE_EXECUTABLE_SUFFIX}"
-            --wasm "${NEURA_WEB_RUNTIME_DIR}" ${neura_web_browser_args})
+            --wasm "${NEURA_WEB_RUNTIME_DIR}" ${neura_web_browser_args} ${neura_web_require_browsers})
         set_tests_properties(project-web-browser PROPERTIES FIXTURES_REQUIRED stdlib)
         set_tests_properties(project-web-browser PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
     endif()

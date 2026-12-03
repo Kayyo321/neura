@@ -7,7 +7,7 @@ application/octet-stream for nvm.wasm (case 11): the page mounts under its conte
 starting parts from the shared contract. Then it builds the bundle under `neura dev` and opens it from the
 development server, whose page carries the reload script. Exits 77 (skipped) without Node.
 
-usage: browser-check.py --neura <neura> --wasm <runtime directory> [--browser chromium|firefox]...
+usage: browser-check.py --neura <neura> --wasm <runtime directory> [--browser chromium|firefox]... [--require-all-browsers]
 """
 
 import argparse
@@ -51,7 +51,14 @@ def main():
     parser.add_argument('--neura', required=True, type=Path)
     parser.add_argument('--wasm', required=True, type=Path)
     parser.add_argument('--browser', action='append', default=[])
+    parser.add_argument('--require-all-browsers', action='store_true',
+                        help='fail, instead of leaving it out, when a --browser is not found')
     args = parser.parse_args()
+    if args.require_all_browsers:
+        missing = [browser for browser in args.browser if not shutil.which(browser)]
+        if missing:
+            print(f'FAIL browsers not found: {missing}', file=sys.stderr)
+            return 1
     if not shutil.which('node'):
         print('skipped: Node is not installed')
         return 77
