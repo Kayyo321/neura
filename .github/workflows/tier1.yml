@@ -599,6 +599,31 @@ jobs:
       - name: Require every selected test to have run
         if: ${{ !cancelled() }}
         run: python scripts/check-test-report.py build-windows-msvc-tls/ctest-junit.xml --minimum 17
+      # A passing test prints nothing in the job's log, so the cases that only
+      # Windows compiles are shown to have run by the lines they print at their
+      # end, which LastTest.log keeps for passing tests: the four junction cases
+      # and five forbidden paths of tls-material, and the working-set quota
+      # refusal of host-windows-secret-memory.
+      - name: Require the Windows-only host cases to have run
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $log = 'build-windows-msvc-tls/Testing/Temporary/LastTest.log'
+          $text = if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log } else { @() }
+          $status = 0
+          foreach ($pattern in '^tls-material: 4 junction cases and 5 forbidden Windows paths passed$',
+                               '^windows-secret-memory: the working-set quota refused buffer [0-9]+ as too_large$',
+                               '^windows-secret-memory: ok$') {
+            $line = @($text | Select-String -Pattern $pattern)
+            if ($line.Count -ne 1) {
+              "::error::$log has $($line.Count) lines matching $pattern, not 1"
+              $status = 1
+            } else {
+              $line[0].Line
+              "Windows host case: $($line[0].Line)" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+            }
+          }
+          exit $status
       - name: Upload the build and test evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
