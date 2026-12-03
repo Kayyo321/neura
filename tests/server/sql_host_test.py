@@ -18,6 +18,7 @@ build is missing.
 
 import argparse
 import http.client
+import itertools
 import json
 import os
 import shutil
@@ -28,7 +29,6 @@ import sys
 import tempfile
 import threading
 import time
-import zlib
 from pathlib import Path
 
 FAILURES = []
@@ -115,23 +115,33 @@ def run_host(args, image, *options, env=None, timeout=120):
                           timeout=timeout)
 
 
-def curl_format(args, text):
-    """A -w argument no shell or C runtime rewrites: @file holding the format (a Cygwin curl brace-expands
-    "%{http_code}" when it rebuilds its arguments on Windows)."""
-    path = Path(args.work) / f"curl-format-{zlib.crc32(text.encode()):08x}.txt"
-    # curl drops the newlines of a format file: a line break is its escape, backslash and n.
-    path.write_bytes(text.replace("\n", "\\n").encode())
-    return "@" + path.as_posix()
+CURL_CALLS = itertools.count()
+
+
+def curl_text(value):
+    """A quoted value of a curl configuration file, with curl's own escapes."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
 
 
 def call(args, port, method, path, body=None, timeout=CALL_TIMEOUT):
     """One request: with curl when the build found it, otherwise with http.client."""
     if args.curl:
-        command = [args.curl, "-s", "-S", "--max-time", str(timeout), "-X", method, "-o", "-", "-w",
-                   curl_format(args, "\n%{http_code}"), f"http://127.0.0.1:{port}{path}"]
+        # The request is a configuration file and the body a file beside it, so the command line holds only a
+        # path. The Windows runner's curl is a Cygwin (MSYS2) program, whose runtime rebuilds its arguments
+        # from the Windows command line by rules of its own: it brace-expands "%{http_code}", reads an
+        # argument that starts with "@" as a file of more arguments, and with globbing off (MSYS=noglob)
+        # drops the quotes of a JSON body and keeps their backslashes. curl reads the file itself.
+        stem = Path(args.work) / f"curl-{next(CURL_CALLS)}"
+        options = ["silent", "show-error", f"max-time = {timeout}", f"request = {curl_text(method)}",
+                   'output = "-"', f"write-out = {curl_text(chr(10) + '%{http_code}')}",
+                   f"url = {curl_text(f'http://127.0.0.1:{port}{path}')}"]
         if body is not None:
-            command += ["--data-binary", body]
-        result = subprocess.run(command, capture_output=True, timeout=timeout + 10)
+            stem.with_suffix(".body").write_bytes(body)
+            options.append(f"data-binary = {curl_text('@' + stem.with_suffix('.body').as_posix())}")
+        stem.with_suffix(".config").write_bytes("".join(option + "\n" for option in options).encode())
+        # -q first: no .curlrc of the machine takes part.
+        result = subprocess.run([args.curl, "-q", "--config", stem.with_suffix(".config").as_posix()],
+                                capture_output=True, timeout=timeout + 10)
         text, _, code = result.stdout.rpartition(b"\n")
         return int(code or b"0"), text
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -630,10 +640,6 @@ def main():
     parser.add_argument("--postgres-build", action="store_true", help="the host has the PostgreSQL provider")
     parser.add_argument("--only")
     args = parser.parse_args()
-    # The Windows runner's curl is a Cygwin (MSYS2) program. Its runtime reads an argument that starts with "@"
-    # as a file of arguments and globs them, which turns the format file's "\n%{http_code}" into "n%http_code";
-    # with globbing off the format reaches curl unchanged.
-    os.environ["MSYS"] = (os.environ.get("MSYS", "") + " noglob").strip()
     os.makedirs(args.work, exist_ok=True)
     if args.postgres:
         if not args.postgres_build:
