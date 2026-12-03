@@ -1886,8 +1886,9 @@ if(BUILD_TESTING AND NEURA_SDK)
         "${CMAKE_CURRENT_SOURCE_DIR}/stdlib")
     add_test(NAME nir-core-roundtrip COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/nir-core-roundtrip.py" "$<TARGET_FILE:neura>")
-    # A program's own .nir builds the program: 21 programs that between them use every
-    # on-demand addition of lowering to a library file (tests/tools/nir-corpus-subset.py).
+    # A program's own .nir builds the program: 21 programs that between them use the
+    # on-demand additions of lowering to a library file that the repository's programs
+    # make (tests/tools/nir-corpus-subset.py).
     add_test(NAME nir-corpus-subset COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/nir-corpus-subset.py" "$<TARGET_FILE:neura>"
         "${CMAKE_CURRENT_SOURCE_DIR}")

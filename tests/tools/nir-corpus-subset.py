@@ -12,6 +12,10 @@ a primitive's companion, the descriptor of an HTML template (`$ui_descriptorN`,
 numbered by the symbols the program held), numbered closure, cast and generator
 names. This list holds programs that use each of them, so that a library file
 that lowering changes only for some programs is met here and not in the field.
+No program of the repository has a library file's `defer` or `using` hidden
+locals renumbered by its own (`$defer<N>_<k>`, `$using<N>`, `$closed<N>`);
+tests/backend/nir_tests.cpp covers those, and a library generator, with a
+copied library.
 It was chosen from a survey of the 1,169 programs under tests/ and examples/
 that build from source (every one of which builds both ways): the two smallest
 carrying each marker found in the emitted IR, and every program whose own .nir
