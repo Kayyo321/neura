@@ -129,8 +129,7 @@ export let DoqTransport = module (
                     stream = opened;
                 },
                 quic.StreamOutcome.Error(code) => {
-                    return [code == 1 ? failure_of(errors.IoErrorKind.Closed, "opening a stream: the connection is closed")
-                        : failure(code, "opening a stream"), NoError];
+                    return [on_connection(code, "opening a stream"), NoError];
                 },
             }
             match (quic.stream_write(connection, stream, payload, true, QueryNanos)) {
@@ -151,13 +150,13 @@ export let DoqTransport = module (
                     }
                 },
                 quic.WriteOutcome.Error(code) => {
-                    return [failure(code, code == 12 ? "the query was not sent within 0.5 s" : "sending the query"),
+                    return [on_connection(code, code == 12 ? "the query was not sent within 0.5 s" : "sending the query"),
                         NoError];
                 },
             }
             return match (quic.stream_fill(connection, stream, ReplyLimit, ReplyNanos, true)) {
                 quic.ReadOutcome.Ok(read) => judge(read),
-                quic.ReadOutcome.Error(code) => [failure(code, code == 12 ? "no reply within 5 s"
+                quic.ReadOutcome.Error(code) => [on_connection(code, code == 12 ? "no reply within 5 s"
                     : "reading the reply"), NoError],
             };
         };
@@ -212,6 +211,11 @@ export let DoqTransport = module (
             last kind = code == 17 ? 11 : code;
             return Result<uint8[list]>.Err(host_error.io(kind, "DoQ exchange failed: " .. step, server.to_string()));
         };
+
+        /// @brief The failure of a call on the open connection: code 1 is a connection the provider no longer
+        /// holds, `Closed`, as `Std.Net.Quic` reports it.
+        let on_connection = func(code: uint32, step: string) -> Result<uint8[list]> =>
+            code == 1 ? failure_of(errors.IoErrorKind.Closed, step .. ": the connection is closed") : failure(code, step);
 
         /// @brief A failure of `kind`, which no host code stands for here.
         let failure_of = func(kind: errors.IoErrorKind, step: string) -> Result<uint8[list]> =>

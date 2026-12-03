@@ -36,7 +36,7 @@ The following public declarations are taken from the module source; each links t
   One exchange on a new QUIC connection and stream.
 - **DoqTransport.DoqTransport** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/dns/doq-transport.nra#L98)
   Text such as "DoqTransport(192.0.2.53:853)".
-- **DoqTransport** · [`export let stream_payload = func(query: messages.Message) -> Result<uint8[list]>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/dns/doq-transport.nra#L249)
+- **DoqTransport** · [`export let stream_payload = func(query: messages.Message) -> Result<uint8[list]>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/dns/doq-transport.nra#L253)
   What a DoQ client writes on its stream: the query with ID 0 (RFC 9250 section 4.2.1, "DNS Message IDs") behind its two-byte length (section 4.2). Tagged `#NoDiscard`.
 <!-- END SOURCE API -->
 

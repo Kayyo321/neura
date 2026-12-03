@@ -7,6 +7,7 @@ read-reset: ConnectionReset: DoQ exchange failed: the server reset the stream wi
 read-closed: ConnectionReset: DoQ exchange failed: the connection closed with transport error 10 (127.0.0.1:853)
 cancelled: Cancelled: DoQ exchange failed: reading the reply (127.0.0.1:853)
 open-closed: Closed: DoQ exchange failed: opening a stream: the connection is closed (127.0.0.1:853)
+read-closed-id: Closed: DoQ exchange failed: reading the reply: the connection is closed (127.0.0.1:853)
 write-over: Other: DoQ exchange failed: the query write reported 99 of 35 bytes sent (127.0.0.1:853)
 write-negative: Other: DoQ exchange failed: the query write reported -5 of 35 bytes sent (127.0.0.1:853)
 code-big: Other: DoQ exchange failed: reading the reply: the host answered error code 4294967296 (127.0.0.1:853)

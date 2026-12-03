@@ -56,6 +56,8 @@ cases = [
   f"Cancelled: DoQ exchange failed: reading the reply {P}"),
  ("open-closed", [connect, ok_conn("doq"), open_, "error 1", close, "ok 0"],
   f"Closed: DoQ exchange failed: opening a stream: the connection is closed {P}"),
+ ("read-closed-id", [*sent, "error 1", close, "ok 0"],
+  f"Closed: DoQ exchange failed: reading the reply: the connection is closed {P}"),
  ("write-over", [connect, ok_conn("doq"), open_, "ok 0", write, f"ok [99, 0, {NONE}, 0]", close, "ok 0"],
   f"Other: DoQ exchange failed: the query write reported 99 of 35 bytes sent {P}"),
  ("write-negative", [connect, ok_conn("doq"), open_, "ok 0", write, f"ok [4294967291, 0, {NONE}, 0]", close, "ok 0"],
