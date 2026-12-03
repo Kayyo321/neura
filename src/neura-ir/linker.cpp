@@ -44,14 +44,53 @@ bool lexical_closure_name(const IrSymbol& symbol) {
     return symbol.kind == SymbolKind::Class && symbol.name.starts_with(stable_closure_prefix);
 }
 
+// The descriptor of an HTML template that lowering adds to the file that holds
+// it (lowering_ui.inc): "$ui_descriptor" and the number of symbols the program
+// had when the template was lowered, so the number depends on what else the
+// program held, as a closure's does.
+bool ui_descriptor_name(const IrSymbol& symbol) {
+    return symbol.kind == SymbolKind::Global && symbol.name.starts_with("$ui_descriptor") &&
+        index_number(std::string_view(symbol.name).substr(14)) != no_symbol;
+}
+
+// The class of a generator (lowering_lifetime.inc): "$generator" and the count
+// of generators the program had lowered before it.
+bool generator_name(const IrSymbol& symbol) {
+    return symbol.kind == SymbolKind::Class && symbol.name.starts_with("$generator") &&
+        index_number(std::string_view(symbol.name).substr(10)) != no_symbol;
+}
+
 bool cast_name(const IrSymbol& symbol) {
     return symbol.kind == SymbolKind::Function && symbol.name.starts_with("$as$") &&
         index_number(std::string_view(symbol.name).substr(4)) != no_symbol;
 }
 
+// The hidden locals of a `defer` or `using` statement (lowering_lifetime.inc):
+// "$defer<N>_<k>", "$using<N>" and "$closed<N>", where N counts the defer and
+// using statements the program had lowered before this one, so N depends on
+// what else the program held. The name without N, or empty for another name.
+std::string lifetime_local_name(const IrSymbol& symbol) {
+    if (symbol.kind != SymbolKind::Local) return {};
+    const std::string_view name = symbol.name;
+    for (const std::string_view prefix : {std::string_view("$using"), std::string_view("$closed")}) {
+        if (name.starts_with(prefix) && index_number(name.substr(prefix.size())) != no_symbol)
+            return std::string(prefix);
+    }
+    if (!name.starts_with("$defer")) return {};
+    const auto rest = name.substr(6);
+    const auto separator = rest.find('_');
+    if (separator == std::string_view::npos || index_number(rest.substr(0, separator)) == no_symbol ||
+        index_number(rest.substr(separator + 1)) == no_symbol)
+        return {};
+    return "$defer_" + std::string(rest.substr(separator + 1));
+}
+
 std::string stable_name(const IrSymbol& symbol) {
     if (numbered_closure_name(symbol) || lexical_closure_name(symbol)) return "$closure";
     if (cast_name(symbol)) return "$as";
+    if (ui_descriptor_name(symbol)) return "$ui_descriptor";
+    if (generator_name(symbol)) return "$generator";
+    if (auto name = lifetime_local_name(symbol); !name.empty()) return name;
     if (symbol.kind == SymbolKind::Function && legacy_overload_group(symbol.name) != no_symbol)
         return branch_name(symbol.name, "");
     return symbol.name;
@@ -186,16 +225,20 @@ bool generated_dependency(const IrSymbol& symbol) {
     return symbol.kind == SymbolKind::Import && (symbol.name == "$concurrent" || symbol.name == "$primitive");
 }
 
-std::vector<SymbolId> without_generated_dependencies(const IrProgram& program, const std::vector<SymbolId>& children,
+std::vector<SymbolId> without_generated_dependencies(const IrProgram& program, const Index& indexed, SymbolId parent,
                                                      const Span& site, std::string_view file, bool check) {
     std::vector<SymbolId> kept;
-    for (const auto child : children) {
+    for (const auto child : indexed.children[parent]) {
         const auto& symbol = program.symbols[child];
         if (!generated_dependency(symbol)) {
             kept.push_back(child);
             continue;
         }
         if (!check) continue;
+        // Nothing below a generated dependency is paired, so nothing below
+        // one would be compared.
+        if (!indexed.children[child].empty())
+            conflict(site, file, symbol.name, "a generated dependency has members");
         const auto module = symbol.type.symbol;
         const auto owner = module < program.symbols.size() ? source_file(program, module) : no_symbol;
         if (owner == no_symbol || program.symbols[owner].library_path.empty())
@@ -212,8 +255,8 @@ void pair_symbols(const IrProgram& destination, const Index& indexed, const IrPr
         const auto [old_id, new_id] = pending.back();
         pending.pop_back();
         mapping[new_id] = old_id;
-        const auto old_children = without_generated_dependencies(destination, indexed.children[old_id], site, file, false);
-        const auto new_children = without_generated_dependencies(incoming, imported.children[new_id], site, file, true);
+        const auto old_children = without_generated_dependencies(destination, indexed, old_id, site, file, false);
+        const auto new_children = without_generated_dependencies(incoming, imported, new_id, site, file, true);
         if (old_children.size() != new_children.size()) {
             // Name one member that has no partner, to say what differs.
             std::string odd;
