@@ -136,6 +136,9 @@ def public_aliases():
     return result
 
 
+BUILTIN_NAMES = {'func', 'void', 'any', 'class', 'nil', 'list', 'string', 'bool', 'int8', 'int16', 'int32', 'int64',
+                 'uint8', 'uint16', 'uint32', 'uint64', 'float16', 'bfloat16', 'float32', 'float64'}
+
 WALK = '''
 export let Main = module:program.Entry (
     export let.override main = func(args: string[]) -> program.ExitCode {
@@ -240,6 +243,14 @@ class ReflectBoundaryTests(unittest.TestCase):
                     binding = imports.setdefault(module, f'm{len(imports)}')
                     lines.append(f'let n{len(lines)} = nameof({binding}.{".".join(parts[1:])}); // {identity}\n')
                 self.assertGreater(len(lines), 30 if index else 500)
+                # A function type has no declaration of its own: each type it
+                # names must itself be in the universe.
+                listed = result.stdout.splitlines()
+                known = {identity.split(':', 1)[1].split('@')[0].split('<')[0].split('.')[-1] for identity in listed}
+                for identity in listed:
+                    if identity.startswith('12:'):
+                        for word in set(re.findall(r'[A-Za-z_]\w*', identity[3:])) - BUILTIN_NAMES:
+                            self.assertIn(word, known, identity)
                 names = directory / f'names{index}.nra'
                 names.write_text(''.join(f'let {b} = import:{m};\n' for m, b in imports.items()) + ''.join(lines))
                 result = run('check', str(names))
