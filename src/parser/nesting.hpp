@@ -13,9 +13,11 @@
 //
 // The count is per thread and shared by every parser on it, so a parser
 // started for an interpolation hole or a template continues the count of the
-// parser that started it. Past the limit, NestingExceeded is thrown: it is
-// not a Diagnostic, so no speculative parse or recovery point takes it, and
-// the outermost parser turns it into the error.
+// parser that started it. A template read from a file has no parser that
+// started it: it is the outermost parser, and the count starts at its first
+// element. Past the limit, NestingExceeded is thrown: it is not a Diagnostic,
+// so no speculative parse or recovery point takes it, and the outermost
+// parser turns it into the error.
 
 #include "util/diagnostic.hpp"
 
