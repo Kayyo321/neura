@@ -102,7 +102,8 @@ def browser_version(browser):
     window), so there the executable's version resource is read instead."""
     if os.name == 'nt':
         found = shutil.which(browser) or browser
-        script = f"(Get-Item -LiteralPath '{found}').VersionInfo | ForEach-Object {{ $_.ProductName + ' ' + $_.ProductVersion }}"
+        quoted = found.replace("'", "''")  # a single-quoted PowerShell string doubles its quotes
+        script = f"(Get-Item -LiteralPath '{quoted}').VersionInfo | ForEach-Object {{ $_.ProductName + ' ' + $_.ProductVersion }}"
         return subprocess.check_output(['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
                                        text=True, timeout=30).strip()
     return subprocess.check_output([browser, '--version'], text=True, timeout=10).strip()
