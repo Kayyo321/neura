@@ -519,7 +519,7 @@ def openssl_server(runner, openssl, certificates):
 
 
 def probe_openssl_server(runner, openssl, certificates):
-    """A reduced openssl-server interop, printed and never failed (RULINGS-13). OpenSSL's s_server reads a
+    """A reduced openssl-server interop, printed and never failed. OpenSSL's s_server reads a
     piped standard input before it looks at the socket on Windows (apps/s_server.c, has_stdin_waiting and
     raw_read_stdin), so nothing can be typed to it there: this starts it with -quiet and standard input at
     end of file from the start (-quiet prints no ACCEPT line, so the port is chosen here). Mutual
