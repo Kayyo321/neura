@@ -17,10 +17,12 @@ kind of file that holds Neura source, so that one commit is one category:
    parses with no diagnostic but the category's own codes before the fix,
    and with none at all after it. One that checks as a program on its own
    is fixed as one, with typed fixes, the others with `--syntax-only`. A
-   literal that fails the rule is never edited; when it holds the retired
-   spelling (the category's `spelling` pattern), it is listed, and so is
-   every other line of these files that holds it. Every literal edit is
-   printed with its file, line, and both texts;
+   literal that fails the rule is never edited, nor one with an edit that
+   does not touch the retired spelling (the category's `spelling` pattern;
+   a category without one edits no literal). A literal left alone is listed
+   when it holds the spelling or a site, and so is every other line of
+   these files that holds the spelling. Every literal edit is printed with
+   its file, line, and both texts;
 4. the ```neura blocks of the Markdown documentation: `check`, `run` and
    `test` blocks as programs, the others with `--syntax-only`. Running text
    is never edited; the lines that mention the retired form (the category's
@@ -36,7 +38,10 @@ without a fix, blocks it could not rewrite, files refused, prose to edit.
 Usage: migrate.py CATEGORY --neura BIN [--dry-run] [--jobs N] [--paths PREFIX...]
        migrate.py CATEGORY --neura BIN --verify PARENT COMMIT [--hand FILE...]
 
-The exit status is 0 when nothing needs a hand and 1 otherwise.
+The exit status is 0 when nothing needs a hand and 1 otherwise. A
+demonstration category runs only with --dry-run (or inside --verify's
+scratch tree). Edits are counted once per file, offset and round, whichever
+program's check reaches the file.
 
 --verify checks that COMMIT is this script's output: it extracts PARENT into
 a scratch tree (with a throwaway repository of its own, so the library's
@@ -74,9 +79,14 @@ class Category:
     skip: tuple[str, ...] = ()
     # Running text that mentions the retired form, listed for the docs.
     prose: str | None = None
-    # The retired spelling, for listing literals and lines of test files
-    # that hold it but are not edited.
+    # The retired spelling. A literal in a test is edited only when every
+    # edit in it touches text that matches it, so a category without one
+    # edits no literal; literals and lines that hold it are listed.
     spelling: str | None = None
+    # A demonstration exercises the script with a real fix but edits text
+    # that is not a retired form (such as test templates): it runs only
+    # with --dry-run.
+    demonstration: bool = False
 
 
 HISTORY = ("CHANGELOG.md", "docs/design/*030.md", "docs/design/*031.md")
@@ -84,9 +94,11 @@ HISTORY = ("CHANGELOG.md", "docs/design/*030.md", "docs/design/*031.md")
 CATEGORIES = {
     # The parser's missing ';' fix: no retired form, but a real fix that
     # exercises every step of the script. Its own tests keep the old text.
+    # A demonstration: it would also add ';' to test templates.
     "missing-semicolon": Category(
         codes=("E0201",),
         skip=HISTORY + ("tests/ui/parser/*", "docs/diagnostics/E0201.md", "tests/frontend.cmake"),
+        demonstration=True,
     ),
 }
 
@@ -104,6 +116,9 @@ NEURA_HINT = re.compile(r"\b(let|func|import:|class|module|enum)\b")
 @dataclasses.dataclass
 class Report:
     edits: dict[str, int] = dataclasses.field(default_factory=dict)
+    # The places already counted: (file, offset, round), whichever program's
+    # report reaches a file, so an imported file counts once.
+    places: set[tuple[str, str, str]] = dataclasses.field(default_factory=set)
     changed: set[str] = dataclasses.field(default_factory=set)
     hands: list[str] = dataclasses.field(default_factory=list)
     refused: set[str] = dataclasses.field(default_factory=set)
@@ -113,12 +128,24 @@ class Report:
     # Literals and lines that hold the retired spelling and are left alone.
     left_alone: list[str] = dataclasses.field(default_factory=list)
 
-    def read(self, where: str, output: str, count_edits: bool = True) -> None:
-        """Takes in one `check --fix --dry-run` report."""
+    def read(self, where: str, output: str, base: Path | None = None) -> None:
+        """Takes in one `check --fix --dry-run` report.
+
+        `base` is the directory the report's paths are relative to, for a
+        file in the tree; without it (a block checked as a scratch file)
+        the places are those of `where`.
+        """
         for line in output.splitlines():
             kind, _, rest = line.partition(" ")
-            if kind == "edit" and count_edits:
-                code = rest.split(" ", 1)[0]
+            if kind == "edit":
+                code, place, span = rest.split(" ")[:3]
+                name = place.rsplit(":", 2)[0]
+                file = str((base / name).resolve()) if base else f"{where}|{name}"
+                round_ = rest.rsplit(" round=", 1)[1] if " round=" in rest else "1"
+                key = (file, span.split("+")[0], round_ + "|" + code)
+                if key in self.places:
+                    continue
+                self.places.add(key)
                 self.edits[code] = self.edits.get(code, 0) + 1
             elif kind in ("nofix", "conflict"):
                 self.hands.append(f"{where}: {rest}")
@@ -154,8 +181,8 @@ def tracked(prefixes: list[str]) -> list[str]:
     return [name for name in names if not prefixes or name.startswith(tuple(prefixes))]
 
 
-def fix_file(neura: Path, path: str, codes: str, dry_run: bool, library: bool) -> tuple[str, str, bool]:
-    """Fixes one file in place; returns (path, the dry-run report, whether it changed)."""
+def fix_file(neura: Path, path: str, codes: str, dry_run: bool, library: bool) -> tuple[str, str, bool, Path]:
+    """Fixes one file in place; returns (path, the dry-run report, whether it changed, the report's base)."""
     source = ROOT / path
     before = source.read_bytes()
     flags = ["check", "--fix", f"--fix-only={codes}"] + (["--fix-library"] if library else [])
@@ -165,10 +192,10 @@ def fix_file(neura: Path, path: str, codes: str, dry_run: bool, library: bool) -
     argument = str(source) if library else source.name
     report = neura_command(neura, [*flags, "--dry-run", argument], cwd).stdout
     if dry_run:
-        return path, report, has_edits(report)
+        return path, report, has_edits(report), cwd
     if has_edits(report):
         neura_command(neura, [*flags, argument], cwd)
-    return path, report, source.read_bytes() != before
+    return path, report, source.read_bytes() != before, cwd
 
 
 def fix_text(neura: Path, text: str, name: str, codes: str, whole: bool) -> tuple[str | None, str]:
@@ -226,6 +253,29 @@ def literal_verdict(before: str, found: str, after: str | None) -> str | None:
     return None
 
 
+def edits_off_spelling(content: str, found: str, spelling: re.Pattern | None) -> str | None:
+    """Why the edits of a literal's fix are not all on its retired spelling, or None.
+
+    Each edit's span (a byte range of the literal's text; an insertion is
+    a point) must touch a match of `spelling`: overlap it, or for an
+    insertion, lie within it or at its edge.
+    """
+    if spelling is None:
+        return "the category has no retired spelling, so it edits no literal"
+    data = content.encode("utf-8")
+    matches = [(m.start(), m.end()) for m in re.finditer(spelling.pattern.encode("utf-8"), data)]
+    for line in records(found, "edit"):
+        fields = line.split(" ")
+        if " round=" in line:
+            return "an edit of a later round cannot be checked against the spelling"
+        offset, length = (int(n) for n in fields[3].split("+"))
+        touches = any(start <= offset <= end if length == 0 else offset < end and start < offset + length
+                      for start, end in matches)
+        if not touches:
+            return f"an edit at byte {offset} does not touch the retired spelling"
+    return None
+
+
 def literal_changes(path: str, first_line: int, old: str, new: str) -> list[str]:
     """The changed lines of a literal, each with its file, line, and both texts."""
     import difflib
@@ -279,6 +329,8 @@ def fix_embedded(neura: Path, path: str, category: Category, dry_run: bool, repo
             refusal = "it is written with escapes"
         if refusal is None:
             refusal = literal_verdict(before, found, syntax_report(neura, fixed or "", None))
+        if refusal is None:
+            refusal = edits_off_spelling(content, found, spelling)
         if refusal is not None:
             sited = records(before, "edit", "nofix", "conflict") or records(found, "edit", "nofix", "conflict")
             if spelled or sited:
@@ -413,6 +465,9 @@ def main() -> int:
     # The tree to rewrite instead of this script's own (used by --verify).
     parser.add_argument("--root", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
+    if CATEGORIES[options.category].demonstration and not options.dry_run and not options.verify and not options.root:
+        parser.error(f"{options.category} is a demonstration, which edits text that is not a retired form; "
+                     "it runs only with --dry-run")
     if options.root:
         ROOT = options.root.resolve()
     if options.verify:
@@ -435,23 +490,19 @@ def main() -> int:
 
     library = [path for path in files if path.startswith("stdlib/") and path.endswith(".nra")]
     for path in library:
-        _, found, changed = fix_file(neura, path, codes, options.dry_run, library=True)
-        report.read(path, found)
+        _, found, changed, base = fix_file(neura, path, codes, options.dry_run, library=True)
+        report.read(path, found, base)
         if changed:
             report.changed.add(path)
 
     programs = [path for path in files if path.startswith(("tests/", "examples/", "templates/"))
                 and path.endswith(".nra")]
-    counted = set()
     for _ in range(1 if options.dry_run else 3):
         before = set(report.changed)
         with concurrent.futures.ThreadPoolExecutor(max_workers=options.jobs) as pool:
-            for path, found, changed in pool.map(
+            for path, found, changed, base in pool.map(
                     lambda path: fix_file(neura, path, codes, options.dry_run, library=False), programs):
-                # The first pass counts the edits; a later one only finishes
-                # what a race between two programs left.
-                report.read(path, found, count_edits=path not in counted)
-                counted.add(path)
+                report.read(path, found, base)
                 if changed:
                     report.changed.add(path)
         if report.changed == before:

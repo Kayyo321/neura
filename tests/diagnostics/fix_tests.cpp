@@ -367,6 +367,46 @@ int retired_suite(const fs::path& directory, const fs::path& library) {
         visits = 0;
         return run({"check", "--color=never", abandoned.string()}, neura::cli::check);
     };
+    // A declaration first resolved on a speculative path: `typeof` lowers
+    // `Tools.fresh` under SpeculativeDiagnostics, which resolves `fresh` and
+    // lowers its initializer; the path is kept. Lowering runs twice here
+    // (a trace showed two whole passes over `main`, as when the source
+    // loader lowers again), so the site is met twice, reported once, and
+    // fixed with one edit.
+    const auto declared = directory / "declared.nra";
+    const std::string declared_text =
+        "let program = import:Std.Program;\nlet retired_value = 1;\nlet current_value = 1;\n\n"
+        "let Main = module:program.Entry (\n"
+        "    export let.override main = func(args: string[]) -> program.ExitCode {\n"
+        "        let t = typeof(Tools.fresh);\n        return program.ExitCode.Ok;\n    };\n);\n\n"
+        "let Tools = module (\n    export let fresh = retired_value + 1;\n);\n";
+    write(declared, declared_text);
+    visits = 0;
+    const auto resolved = run({"check", "--color=never", declared.string()}, neura::cli::check);
+    CHECK(resolved.status == 1 && visits == 2 && count(resolved.err, retired_message) == 1);
+    CHECK(count(resolved.err, "declared.nra:13:24") == 1);
+    if (visits != 2 || count(resolved.err, retired_message) != 1) std::cout << visits << '\n' << resolved.err;
+    const auto resolved_fix = run({"check", "--fix", declared.string()}, neura::cli::check);
+    CHECK(resolved_fix.status == 0 && count(resolved_fix.err, "applied 1 edit to 1 file") == 1);
+    // A member of a primitive whose companion module is not loaded yet
+    // (Std.Core.Int16) stops lowering; the source loader adds the module
+    // and lowers again. The site, met in both attempts, is reported once
+    // and fixed with one edit.
+    const auto wrapper = directory / "wrapper.nra";
+    write(wrapper, "let program = import:Std.Program;\nlet retired_value = 1;\nlet current_value = 1;\n\n"
+                   "let Main = module:program.Entry (\n"
+                   "    export let.override main = func(args: string[]) -> program.ExitCode {\n"
+                   "        let a = retired_value;\n        let v: int16 = 3;\n        let w = v.abs();\n"
+                   "        return program.ExitCode.Ok;\n    };\n);\n");
+    visits = 0;
+    const auto retried = run({"check", "--color=never", wrapper.string()}, neura::cli::check);
+    CHECK(retried.status == 1 && visits == 2 && count(retried.err, retired_message) == 1);
+    if (visits != 2 || count(retried.err, retired_message) != 1) std::cout << visits << '\n' << retried.err;
+    const auto retried_fix = run({"check", "--fix", "--dry-run", wrapper.string()}, neura::cli::check);
+    CHECK(count(retried_fix.out, "edit E0201 ") == 1 && count(retried_fix.out, "summary: 1 edit in 1 file") == 1);
+    const auto retried_write = run({"check", "--fix", wrapper.string()}, neura::cli::check);
+    CHECK(retried_write.status == 0 && count(retried_write.err, "applied 1 edit to 1 file") == 1);
+
     const auto kept = with("let t = typeof([retired_value]);");
     CHECK(kept.status == 1 && visits == 2 && count(kept.err, retired_message) == 1);
     if (visits != 2) std::cout << visits << '\n' << kept.err;

@@ -285,6 +285,14 @@ inline void report_warning(Diagnostic diagnostic) {
 // returned: lowering throws instead of producing a program, and no later
 // stage sees it. With no sink installed, the error is thrown at once, as
 // any other error.
+//
+// A path that lowering abandons discards what it reported only when it
+// runs under SpeculativeDiagnostics; every place in lowering that catches
+// an error and goes on does (the others rethrow, which ends lowering). So
+// a form that is retired whatever its types are may be reported wherever
+// lowering meets it, but a typed report (one whose diagnosis or fix
+// depends on a type that lowering computes) may be made only where the
+// types are final for the path that is kept.
 inline void report_retired_form(Diagnostic diagnostic) {
     diagnostic.edit().severity = Severity::Error;
     diagnostic.edit().deferred = true;

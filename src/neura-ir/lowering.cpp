@@ -37,7 +37,6 @@
 #include "util/suggest.hpp"
 
 #include <algorithm>
-#include <tuple>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -51,6 +50,7 @@
 #include <set>
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace neura {

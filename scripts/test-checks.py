@@ -811,10 +811,33 @@ def migrate_reading() -> None:
     same("migrate: a literal edit, with its file, line and both texts",
          str(module.literal_changes("tests/a.cmake", 10, "let a = 1\nlet b = 2;\n", "let a = 1;\nlet b = 2;\n")),
          "['tests/a.cmake:10: - let a = 1\\n    + let a = 1;']")
-    spelling = __import__("re").compile(r"#[A-Z]")
+    spelling = re.compile(r"#[A-Z]")
     cmake = "#[[ a #Deprecated note ]]\nset(X [[plain]])\n"
     same("migrate: a literal that holds only the spelling is a candidate",
          str([b[2] for b in module.embedded_blocks("tests/a.cmake", cmake, spelling)]), "[' a #Deprecated note ']")
+
+    # A literal is edited only when every edit touches the retired spelling.
+    spelled = re.compile(r"#[A-Z]\w*")
+    found = 'edit E0272 literal.nra:1:1 0+1 "."\nsummary: ...\n'
+    off = 'edit E0272 literal.nra:1:1 0+1 "."\nedit E0272 literal.nra:1:9 8+0 ";"\nsummary: ...\n'
+    later = 'edit E0272 literal.nra:1:1 0+1 "." round=2\nsummary: ...\n'
+    same("migrate: edits on the spelling", str([module.edits_off_spelling("#Tag x;", found, spelled),
+                                                 module.edits_off_spelling("#Tag x; y", off, spelled) is not None,
+                                                 module.edits_off_spelling("#Tag x;", later, spelled) is not None,
+                                                 module.edits_off_spelling("#Tag x;", found, None) is not None]),
+         "[None, True, True, True]")
+
+    # An imported file's edit counts once, whichever program reaches it.
+    report = module.Report()
+    root = Path("/work")
+    report.read("a.nra", 'edit E0201 lib/x.nra:1:10 9+0 ";"\nedit E0201 a.nra:2:10 19+0 ";"\n', root)
+    report.read("b/b.nra", 'edit E0201 ../lib/x.nra:1:10 9+0 ";"\nedit E0201 ../lib/x.nra:1:10 9+0 ";" round=2\n',
+                root / "b")
+    same("migrate: an edit counted once per file, offset and round", str(report.edits), "{'E0201': 3}")
+    refusal = subprocess.run([sys.executable, str(SCRIPTS / "migrate.py"), "missing-semicolon", "--neura", "neura"],
+                             capture_output=True, text=True)
+    same("migrate: a demonstration runs only with --dry-run",
+         str(refusal.returncode == 2 and "runs only with --dry-run" in refusal.stderr), "True")
 
     # --verify compares blobs of the produced tree and of the commit.
     produced = module.tree_blobs("100644 aaa 0\ta.nra\n100644 bbb 0\tb.nra\n160000 ccc 0\tthird_party/x\n")
