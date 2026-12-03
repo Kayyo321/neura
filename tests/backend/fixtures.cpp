@@ -366,7 +366,8 @@ const std::vector<CorpusImage>& image_corpus(const Environment& environment) {
             }
         }
     }
-    for (const auto* fixture : {"arithmetic", "both", "shared-multiplier", "structures", "floats", "generics"}) {
+    for (const auto* fixture : {"arithmetic", "both", "shared-multiplier", "structures", "floats", "generics",
+                                 "enum-spine"}) {
         programs.push_back({std::string("fixtures/") + fixture, {backend / "fixtures" / (std::string(fixture) + ".nra")}, {}});
     }
     programs.push_back({"initialization", {backend / "initialization" / "main.nra"}, {}});
