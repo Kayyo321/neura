@@ -995,6 +995,49 @@ let App = module:program.Entry (
         self.client.request('continue')
         self.assertEqual(self.client.event('exited')['exitCode'], 139)
 
+    def test_a_class_payloads_own_to_string_runs_through_a_generated_member(self):
+        # The generated to_string of an enum calls its class payload's own
+        # to_string (line 5). A breakpoint there stops once; a step out of it
+        # ends on the line that called the generated member, not in it; a step
+        # in from that line reaches the class's to_string.
+        source = """let program = import:Std.Program;
+let console = import:Std.Io.Console;
+let Label = class (
+    export let text: string = "";
+    export let.override to_string = func -> string => "<" + text + ">";
+);
+let Tag = enum (Plain(int), Named(Label));
+let App = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let label: Label = new;
+        label.text = "a";
+        let tag = Tag.Named(label);
+        console.print_line(tag.to_string());
+        console.print_line("done");
+        return program.ExitCode.Ok;
+    };
+);
+"""
+        path = self.source('label.nra', source)
+        self.assertEqual(self.stop_lines(path, [5]), [5])
+        for line, step, name, expected in ((5, 'stepOut', 'App.main', 13), (13, 'stepIn', 'Label.to_string', 5)):
+            with self.subTest(step=step):
+                self.client.close()
+                self.client = Client()
+                self.client.request('initialize', {'adapterID': 'neura', 'linesStartAt1': True, 'columnsStartAt1': True})
+                self.launch(path)
+                self.client.request('setBreakpoints', {'source': {'path': str(path)}, 'breakpoints': [{'line': line}]})
+                self.client.request('configurationDone')
+                self.assertEqual(self.client.event('stopped')['reason'], 'breakpoint')
+                self.client.request('setBreakpoints', {'source': {'path': str(path)}, 'breakpoints': []})
+                thread = self.client.request('threads')['threads'][0]['id']
+                self.client.request(step, {'threadId': thread})
+                self.assertEqual(self.client.event('stopped')['reason'], 'step')
+                frame = self.frame()
+                self.assertEqual((frame['name'], frame['line']), (name, expected))
+                self.client.request('continue')
+                self.assertEqual(self.client.event('exited')['exitCode'], 0)
+
     def test_trap_inspection_and_no_reverse_debug_claim(self):
         path = self.source('trap.nra', '''let program = import:Std.Program;
 let App = module:program.Entry (
