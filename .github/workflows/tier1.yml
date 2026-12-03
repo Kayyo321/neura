@@ -112,6 +112,15 @@ jobs:
           "-DNEURA_SERVER_TEST_OPENSSL=$HOME/server-components/openssl/bin/openssl"
           -DNEURA_TEST_TIMEOUT_SCALE=3
 
+      # The server host test's curl cases need a curl with HTTP/2 (the runner
+      # image has one); an image without it is a regression, not a skip.
+      - name: Require a curl with HTTP/2
+        run: |
+          grep -q '^NEURA_SERVER_TEST_CURL_HTTP2:INTERNAL=ON$' build/CMakeCache.txt || {
+            echo "::error::CMake found no curl with HTTP/2 on this runner (NEURA_SERVER_TEST_CURL_USED: $(sed -n 's/^NEURA_SERVER_TEST_CURL_USED:INTERNAL=//p' build/CMakeCache.txt))"
+            exit 1
+          }
+
       # The configured CTest inventory, for the expected-inventory check
       # (docs/ContinuousIntegration.md, "Test inventories").
       - name: Save the test inventory
@@ -413,6 +422,188 @@ jobs:
           Write-Output "::error::desktop-native-child, desktop-shell, desktop-app and desktop-package did not run: $env:REASON"
           exit 1
 
+  # B7 (RULINGS-21 Q2): Windows with TLS and HTTP/2 over the pinned server
+  # components, a separate job while the Winsock TLS branches are qualified,
+  # so build-and-test-windows above stays green. Not in tier1.needs yet; it
+  # is folded into build-and-test-windows (windows-msvc with the cached
+  # components) before rc.1, and this job is then removed.
+  build-and-test-windows-tls:
+    name: Build and test (Windows x86-64, TLS and HTTP/2)
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      NEURA_SERVER_COMPONENTS: ${{ github.workspace }}\server-components
+    steps:
+      - name: Keep LF line endings before checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - name: Check out the repository and its submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Select the Windows build environment
+        uses: ./.github/actions/windows
+      # The pinned archives and their signatures, fetched and verified in a
+      # step of their own: the build below never downloads (RULINGS-21 Q1).
+      - name: Restore the server component sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: server-downloads
+          key: server-sources-${{ hashFiles('packaging/server-components.lock.toml') }}
+      - name: Fetch and verify the server component sources
+        timeout-minutes: 15
+        shell: pwsh
+        run: ./packaging/build-server-components.ps1 -Fetch -Downloads server-downloads
+      - name: Name the built server components
+        id: server-key
+        shell: pwsh
+        env:
+          RECIPE: ${{ hashFiles('packaging/server-components.lock.toml', 'packaging/build-server-components.ps1', 'packaging/server-component-keys/*.asc') }}
+        run: |
+          $compiler = (Get-Item -LiteralPath (Get-Command cl.exe).Source).VersionInfo.FileVersion -replace '[^0-9A-Za-z_.-]', '-'
+          $nasm = if (Get-Command nasm -ErrorAction SilentlyContinue) { 'nasm' } else { 'no-asm' }
+          "key=server-components-windows-x64-$compiler-$nasm-$env:RECIPE" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+      - name: Restore the built server components
+        id: server-built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: server-components
+          key: ${{ steps.server-key.outputs.key }}
+      # Each program the script runs has its own limit (the script names the
+      # step that exceeded it); this is the outer bound, well under the job's.
+      - name: Build the server components
+        if: ${{ steps.server-built.outputs.cache-hit != 'true' }}
+        timeout-minutes: 75
+        shell: pwsh
+        run: ./packaging/build-server-components.ps1 -Downloads server-downloads -Jobs $env:JOBS $env:NEURA_SERVER_COMPONENTS
+      # Which OpenSSL build this run got: NASM or the no-asm fallback.
+      - name: Report the server components
+        shell: pwsh
+        run: |
+          Get-Content -LiteralPath "$env:NEURA_SERVER_COMPONENTS\components.txt"
+          Get-Content -LiteralPath "$env:NEURA_SERVER_COMPONENTS\components.txt" | Select-String '^openssl-assembler' |
+            ForEach-Object { "Server components: $($_.Line)" } | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+      # The server host test's curl cases that need HTTP/2 want a curl that has
+      # it. The runner's curls (Windows' own curl.exe and Git's, both Schannel)
+      # have none so far. This step only gathers facts and never ends the job: it
+      # lists every curl.exe it can find with its version (whatever is chosen),
+      # picks the first whose Features include HTTP2 and passes it to the preset
+      # (NEURA_SERVER_TEST_CURL). With none, CMake takes the first curl that runs
+      # and the test skips only the checks that need curl's HTTP/2 (the next
+      # step says which, as a warning).
+      - name: Find a curl with HTTP/2
+        shell: pwsh
+        run: |
+          $candidates = @(Get-Command curl.exe -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+          $extra = @('C:\msys64\usr\bin', 'C:\msys64\mingw64\bin', 'C:\msys64\ucrt64\bin',
+                     (Join-Path $env:ProgramFiles 'Git\ucrt64\bin'), (Join-Path $env:ProgramFiles 'Git\mingw64\bin'),
+                     (Join-Path $env:ProgramFiles 'Git\usr\bin'))
+          foreach ($directory in $extra) {
+            $path = "$directory\curl.exe"
+            if ((Test-Path -LiteralPath $path) -and ($candidates -notcontains $path)) { $candidates += $path }
+          }
+          $chosen = $null
+          foreach ($candidate in $candidates) {
+            $version = (& $candidate --version 2>&1 | Out-String).TrimEnd()
+            "---- $candidate"
+            $version
+            if (-not $chosen -and $version -match '(?m)^Features:.*\bHTTP2\b') { $chosen = $candidate }
+          }
+          if ($chosen) {
+            "Server host test curl: $chosen (HTTP/2)" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+            if ((& $chosen --version | Select-Object -First 1) -notmatch 'OpenSSL') {
+              "::warning::$chosen does not report OpenSSL on its first line; --cacert with a PEM file may not work with its TLS backend"
+            }
+            "NEURA_SERVER_TEST_CURL=$chosen" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          } else {
+            "Server host test curl: none of $($candidates.Count) candidates ($($candidates -join ', ')) lists HTTP2" |
+              Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+      - name: Configure
+        run: cmake --preset windows-msvc-tls -DNEURA_TEST_TIMEOUT_SCALE=12
+      # Which curl the server host test uses and whether the HTTP/2 checks that
+      # need curl run; never fails the job (docs/ContinuousIntegration.md).
+      - name: Report the curl cases
+        shell: pwsh
+        run: |
+          function Cached($name) {
+            $line = Select-String -LiteralPath build-windows-msvc-tls/CMakeCache.txt -Pattern "^${name}:[A-Z]*=(.*)$"
+            if ($line) { $line.Matches[0].Groups[1].Value } else { '' }
+          }
+          $curl = Cached 'NEURA_SERVER_TEST_CURL_USED'
+          $http2 = Cached 'NEURA_SERVER_TEST_CURL_HTTP2'
+          "curl: $curl, HTTP/2: $http2"
+          if ($curl -and $http2 -eq 'ON') {
+            "Server host test curl cases: all run (curl with HTTP/2: $curl)" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          } else {
+            $skipped = 'SKIPPED on this runner (no curl has HTTP/2): test_http2_curl of server-host and server-host-h2c, the "curl --http2 negotiates" check of test_tls and the curl check of test_http2_reload. The HTTPS curl checks that need no HTTP/2 run with: ' + $(if ($curl) { $curl } else { 'no curl (all curl checks skipped)' })
+            "::warning::$skipped"
+            $skipped | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+      # FindOpenSSL on MSVC caches the libraries as SSL_EAY_RELEASE and
+      # LIB_EAY_RELEASE; OPENSSL_SSL_LIBRARY is an ordinary variable there.
+      - name: Require the pinned server components
+        shell: pwsh
+        run: |
+          $status = 0
+          foreach ($entry in 'SSL_EAY_RELEASE', 'LIB_EAY_RELEASE', 'OPENSSL_INCLUDE_DIR', 'NEURA_NGHTTP2_LIBRARY') {
+            $line = Select-String -LiteralPath build-windows-msvc-tls/CMakeCache.txt -Pattern "^${entry}:[A-Z]*=(.*)$"
+            $value = if ($line) { $line.Matches[0].Groups[1].Value } else { '' }
+            "${entry}: $value"
+            $normalized = $value.Replace('\', '/')
+            if (-not $normalized.StartsWith($env:NEURA_SERVER_COMPONENTS.Replace('\', '/'))) {
+              "::error::$entry is $value, not under $env:NEURA_SERVER_COMPONENTS"
+              $status = 1
+            }
+          }
+          exit $status
+      - name: Build
+        run: cmake --build --preset windows-msvc-tls --parallel 4 2>&1 | tee build-windows-msvc-tls/build.log
+      - name: Require an MSVC build without Neura compiler warnings
+        shell: pwsh
+        run: ./.github/scripts/check-msvc-warnings.ps1 build-windows-msvc-tls/build.log
+      # The TLS and HTTP/2 entries, and the Windows crypto host test; the
+      # rest of the suite runs in build-and-test-windows above.
+      - name: Test the TLS and HTTP/2 entries
+        run: >
+          ctest --test-dir build-windows-msvc-tls --parallel 6 --no-tests=error
+          --output-on-failure --output-junit ctest-junit.xml
+          -R "^(tls-material|stdlib-net-tls|stdlib-net-tls-loopback|stdlib-net-dtls-loopback|server-http-tls|server-http-listeners|server-host|server-host-h2c|hpack-codec|stdlib-net-http-h2-loopback|stdlib-net-http-h2-interop|stdlib-net-http-native-fetch|stdlib-net-http-proto|stdlib-net-rpc|host-windows-secret-memory)$"
+      # stdlib-net-dtls-loopback skips its interactive OpenSSL-tool cases on
+      # Windows (OpenSSL's s_server and s_client read a piped standard input
+      # before they look at the socket) and prints the result of a reduced
+      # interop probe. This step shows both in the annotations and the summary;
+      # it never fails the job (docs/ContinuousIntegration.md).
+      - name: Report the DTLS interoperability exception
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $log = 'build-windows-msvc-tls/Testing/Temporary/LastTest.log'
+          $lines = if (Test-Path -LiteralPath $log) { @(Select-String -LiteralPath $log -Pattern '^(SKIP: public-|PROBE openssl-server-reduced)' | ForEach-Object { $_.Line }) } else { @() }
+          $skipped = @($lines | Where-Object { $_ -like 'SKIP:*' })
+          $probe = @($lines | Where-Object { $_ -like 'PROBE*' })
+          "::warning::DTLS interoperability with OpenSSL's command-line tool is not checked on Windows ($($skipped.Count) cases skipped: $(($skipped -replace '^SKIP: public-([^:]*):.*','$1') -join ', ')); the Neura-to-Neura DTLS cases run."
+          "DTLS interop with OpenSSL's tool skipped on Windows: $($skipped.Count) cases" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          foreach ($line in $probe) { $line; "Reduced interop probe: $line" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
+          if (-not $probe) { "No probe line in $log" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
+      - name: Require every selected test to have run
+        if: ${{ !cancelled() }}
+        run: python scripts/check-test-report.py build-windows-msvc-tls/ctest-junit.xml --minimum 15
+      - name: Upload the build and test evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tier1-windows-tls
+          path: |
+            build-windows-msvc-tls/build.log
+            build-windows-msvc-tls/ctest-junit.xml
+            build-windows-msvc-tls/Testing/Temporary/LastTest.log
+            server-components/components.txt
+          if-no-files-found: warn
+          retention-days: 30
+
   runtime-only-windows:
     name: Runtime-only build (Windows x86-64)
     needs: build-and-test-windows
@@ -450,8 +641,90 @@ jobs:
           if stage/bin/neura.exe build x.nra -o x.nvr 2> missing.txt; then exit 1; fi
           grep -F 'part of the Neura-sdk component' missing.txt
 
+  # The memory-safety case's entries under the address and undefined-behavior
+  # sanitizers (docs/design/MemorySafety031.md, gap 7), configured as Tier 2's
+  # sanitizer shards. By the times of Tier 2 run 46216579390 (a664b732): at
+  # most 20 minutes from the job's start to its first test, and 895 s of
+  # these entries' CTest time if they ran one at a time, so about 35 minutes.
+  # It is not in the Tier 1 aggregator yet: a branch rule requires it once it
+  # has run green.
+  sanitizer-core:
+    name: Sanitizer core (Linux x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC: gcc-14
+      CXX: g++-14
+      NEURA_LIBCLANG_REQUIRED: "1"
+      NEURA_TEST_SANITIZERS: "1"
+      ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:abort_on_error=0
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - name: Check out the repository and its submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install the build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            gcc-14 g++-14 libffi-dev libclang1-19 libclang-common-19-dev
+
+      # As in Tier 2's sanitizer shards: no static launcher or dispatcher,
+      # which cannot carry the sanitizer runtime, and time limits times 6.
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNEURA_TEST_FRAME_HOOKS=ON
+          -DNEURA_STATIC_LAUNCHER=OFF
+          -DNEURA_STATIC_DISPATCHER=OFF
+          -DNEURA_TEST_TIMEOUT_SCALE=6
+          "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+          "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+          "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
+          "-DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)" 2>&1 | tee build/build.log
+
+      # The loader, heap and runtime checks, the Tier 3 verifier's entry,
+      # host completions, the scheduler under its limits, the Pointer
+      # contract, parallel items and the service's isolation of launches.
+      # Seconds in run 46216579390: backend-host 29,
+      # backend-tier3-check 9, concurrency-schedules 26,
+      # concurrency-tiers-schedules 93, concurrency-monitors 69,
+      # concurrency-tiers-monitors 96, pointer-qualification 201,
+      # pointer-unused-import 24, backend-vm 36, backend-heap 4,
+      # backend-format 27, service-isolation 17, backend-concurrency 266.
+      # backend-tier3 (5,373 s) and program-fuzz (3,878 s)
+      # do not fit and stay in the shards; image-fuzz-corpus and
+      # image-fuzz-append-runs had no measured time there.
+      - name: Test
+        run: |
+          ulimit -s 1048576
+          ctest --test-dir build --parallel "$(nproc)" --no-tests=error \
+            --output-on-failure --output-junit ctest-junit.xml \
+            -R "^(backend-host|backend-tier3-check|concurrency-schedules|concurrency-tiers-schedules|concurrency-monitors|concurrency-tiers-monitors|pointer-qualification|pointer-unused-import|backend-vm|backend-heap|backend-format|service-isolation|backend-concurrency)$"
+
+      - name: Require every selected test to have run
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-test-report.py build/ctest-junit.xml --minimum 13
+
+      - name: Upload the test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tier1-sanitizer-core
+          path: |
+            build/build.log
+            build/ctest-junit.xml
+            build/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 14
+
   # The one status check that branch rules require. It fails unless every
-  # job above succeeded, so a skipped or cancelled job cannot pass for it.
+  # job it needs succeeded, so a skipped or cancelled job cannot pass for it.
   tier1:
     name: Tier 1
     if: ${{ always() }}

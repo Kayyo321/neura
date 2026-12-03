@@ -430,6 +430,45 @@ elseif(SUITE STREQUAL "container")
     if(malformed_status STREQUAL "0" OR NOT malformed_stderr MATCHES "comma-separated list of origins")
         message(FATAL_ERROR "invalid HTTP origin list: ${malformed_stdout}${malformed_stderr}")
     endif()
+
+    # Host memory (docs/runtime/NVM.md, "Host memory"): the launcher ends a failed
+    # allocation with status 71 and a size refusal with status 70, one line each.
+    # tests/server/host_fault_preload.cpp fails the main thread's first allocation
+    # of exactly NEURA_HOST_FAULT_SIZE bytes; the launcher copies each argument
+    # into a std::string inside main's try block, so an argument of 4242
+    # characters allocates 4243. The preload reaches only a launcher linked to
+    # the shared libstdc++ (FAULT_LAUNCHER), and is not built on other hosts or
+    # in sanitizer builds (CMakeLists.txt).
+    # Windows has no LD_PRELOAD: its launcher's clauses are not exercised (a known gap).
+    if(FAULT_LAUNCHER AND FAULT_PRELOAD)
+        success("${NEURA}" build --native --launcher "${FAULT_LAUNCHER}" hello.nvr -o fault-hello)
+        string(REPEAT "x" 4242 long_argument)
+        invoke(control "${CMAKE_COMMAND}" -E env "LD_PRELOAD=${FAULT_PRELOAD}" "NEURA_HOST_FAULT=bad_alloc"
+            "NEURA_HOST_FAULT_SIZE=999999" "${TEST_DIR}/fault-hello" "${long_argument}")
+        invoke(plain "${TEST_DIR}/hello" "${long_argument}")
+        if(NOT control_status STREQUAL plain_status OR NOT control_stdout STREQUAL plain_stdout OR
+           NOT control_stderr STREQUAL plain_stderr)
+            message(FATAL_ERROR "the fault launcher with the preload loaded but no fault differs from the shipped launcher: "
+                "${control_status} ${control_stderr} against ${plain_status} ${plain_stderr}")
+        endif()
+        foreach(case IN ITEMS "bad_alloc|71|neura: fatal: out of host memory"
+                "length_error|70|neura: fatal: internal error: host_fault_preload"
+                "bad_array_new_length|70|neura: fatal: internal error: std::bad_array_new_length")
+            string(REPLACE "|" ";" case "${case}")
+            list(GET case 0 fault)
+            list(GET case 1 want_status)
+            list(GET case 2 want_line)
+            invoke(faulted "${CMAKE_COMMAND}" -E env "LD_PRELOAD=${FAULT_PRELOAD}" "NEURA_HOST_FAULT=${fault}"
+                "NEURA_HOST_FAULT_SIZE=4243" "${TEST_DIR}/fault-hello" "${long_argument}")
+            if(NOT faulted_status STREQUAL want_status OR NOT faulted_stdout STREQUAL "" OR
+               NOT faulted_stderr STREQUAL "${want_line}\n")
+                message(FATAL_ERROR "launcher host memory, ${fault}: status ${faulted_status}, want ${want_status}; "
+                    "stdout '${faulted_stdout}', stderr '${faulted_stderr}', want '${want_line}'")
+            endif()
+        endforeach()
+    else()
+        message(STATUS "native-container: the launcher host-memory cases need the fault preload (Linux, no sanitizer)")
+    endif()
 else()
     message(FATAL_ERROR "unknown native test suite: ${SUITE}")
 endif()
