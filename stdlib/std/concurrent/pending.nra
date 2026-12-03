@@ -22,7 +22,6 @@ export let Pending = module (
         last finish: func() -> T;
         let kept: T[list];
         let abandoned: bool = false;
-        let cancel_asked: bool = false;
 
         /// @brief A Pending of a request a starting host binding started, whose result `collect` makes from the
         /// request's outcome. Only the library holds the seal; see `of`.
@@ -52,7 +51,6 @@ export let Pending = module (
         /// @brief Asks the host to cancel the request if it has not completed, and returns at once. A later
         /// `wait` returns the completion, if the operation finished first, or its Cancelled error.
         export let cancel = func {
-            cancel_asked = true;
             if (id != 0) {
                 request_cancel(id);
             }
@@ -83,20 +81,6 @@ export let Pending = module (
         /// @brief The result of a wait that a select committed. Used by the select statement.
         .Hidden
         export let wait_selected = func(code: uint32) -> T => wait();
-
-        /// @brief Whether `cancel` was called, for an operation that continues in further requests: it then
-        /// starts none. Library use.
-        .Hidden
-        export let cancel_requested = func -> bool => cancel_asked;
-
-        /// @brief The request that continues the operation, for an operation of several requests: `cancel`,
-        /// `abandon` and a select act on it from now on. Library use.
-        .Hidden
-        export let follow_with = func(request: uint64) {
-            if (kept.length == 0 && !abandoned) {
-                id = request;
-            }
-        };
 
         /// @brief Names the pending request.
         export let.override to_string = func -> string => "Pending";

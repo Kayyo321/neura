@@ -758,11 +758,78 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
         return operation;
     };
 
+    // neura.net.write version 3, as on POSIX: one request that writes every
+    // byte, answering the data's length, the count taken when a cancel
+    // reaches it (15 with none), 1 once its stream is closed, or the error.
+    const HostSignature write_all_signature{"neura.net.write", 3, {int64(), byte_list()}, int32(), uint32()};
+    const FunctionService::Handler write_all_now = [=](const HostRequest& request) {
+        if (!granted->net) return denied();
+        auto* stream = lookup(request.arguments.at(0), false);
+        const auto& bytes = request.arguments.at(1).bytes;
+        if (stream == nullptr || bytes.size() > INT32_MAX) return fail(host_error::invalid_input);
+        std::size_t sent = 0;
+        while (sent < bytes.size()) {
+            const int count = ::send(stream->descriptor, bytes.data() + sent, static_cast<int>(bytes.size() - sent), 0);
+            if (count >= 0) {
+                sent += static_cast<std::size_t>(count);
+            } else if (::WSAGetLastError() != WSAEINTR) {
+                return wsa_failure();
+            }
+        }
+        return HostCompletion::ok(int32_value(static_cast<std::int32_t>(sent)));
+    };
+    const auto begin_write_all = [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
+        if (!granted->net) return denied();
+        const auto id = as_int64(request.arguments.at(0));
+        auto* stream = lookup(request.arguments.at(0), false);
+        const auto& bytes = request.arguments.at(1).bytes;
+        if (stream == nullptr || bytes.size() > INT32_MAX) return fail(host_error::invalid_input);
+        if (bytes.empty()) return HostCompletion::ok(int32_value(0));
+        const auto held = std::make_shared<const HeldSocket>(stream->descriptor);
+        const auto data = std::make_shared<const std::string>(bytes);
+        const auto sent = std::make_shared<std::size_t>(0);
+        const auto write_more = [=](bool cancelled) -> std::optional<HostCompletion> {
+            const auto found = sockets->sockets.find(id);
+            if (found == sockets->sockets.end() || found->second.listener) return fail(host_error::not_found);
+            while (*sent < data->size() && ready_now(held->socket, platform::poll_out)) {
+                const auto result = without_blocking(held->socket, [&] {
+                    return static_cast<long long>(::send(held->socket, data->data() + *sent,
+                                                         static_cast<int>(data->size() - *sent), 0));
+                });
+                if (result.result >= 0) {
+                    *sent += static_cast<std::size_t>(result.result);
+                } else if (result.error == WSAEINTR) {
+                    continue;
+                } else if (result.error == WSAEWOULDBLOCK) {
+                    break;
+                } else {
+                    return fail(host_error::from_wsa(result.error));
+                }
+            }
+            if (*sent == data->size()) return HostCompletion::ok(int32_value(static_cast<std::int32_t>(*sent)));
+            if (cancelled) {
+                return *sent > 0 ? HostCompletion::ok(int32_value(static_cast<std::int32_t>(*sent)))
+                                 : cancelled_answer();
+            }
+            return std::nullopt;
+        };
+        if (auto done = write_more(false)) return *done;
+        PendingOperation operation;
+        operation.wait_source = PosixWait{{}, [=] {
+            return sockets->sockets.contains(id)
+                ? PosixWait::Interest{wait_descriptor(held->socket), PosixWait::Events::Write}
+                : PosixWait::Interest{};
+        }};
+        operation.attempt = write_more;
+        return operation;
+    };
+
     overlap(connect_now_signature, connect_now, begin_connect);
     overlap(accept_now_signature, accept_now(false), begin_accept(false));
     overlap(accept_peer_signature, accept_now(true), begin_accept(true));
     overlap(read_now_signature, read_now, begin_read);
     overlap(write_now_signature, write_now, begin_write);
+    overlap(write_all_signature, write_all_now, begin_write_all);
 
     add(signature("neura.net.close", {int64()}, void_type()), [=](const HostRequest& request) {
         if (!granted->net) return denied();
@@ -1514,11 +1581,85 @@ void add_net_services(const Adder& add, const OverlapAdder& overlap, StandardSer
         return operation;
     };
 
+    // neura.net.write version 3, which Std.Net.TcpPending starts: one
+    // request that writes every byte. It goes on while the task does other
+    // work, until the socket has taken all the data (the answer is its
+    // length), a cancel reaches it (the answer is the count already taken,
+    // or 15 with none), its stream is closed (1, at the next check) or a
+    // send fails (the error, whatever was taken before).
+    const HostSignature write_all_signature{"neura.net.write", 3, {int64(), byte_list()}, int32(), uint32()};
+    const FunctionService::Handler write_all_now = [=](const HostRequest& request) {
+        if (!granted->net) return denied();
+        auto* stream = lookup(request.arguments.at(0), false);
+        const auto& bytes = request.arguments.at(1).bytes;
+        if (stream == nullptr || bytes.size() > INT32_MAX) return fail(host_error::invalid_input);
+#ifdef MSG_NOSIGNAL
+        constexpr int flags = MSG_NOSIGNAL;
+#else
+        constexpr int flags = 0;
+#endif
+        std::size_t sent = 0;
+        while (sent < bytes.size()) {
+            const auto count = ::send(stream->descriptor, bytes.data() + sent, bytes.size() - sent, flags);
+            if (count >= 0) {
+                sent += static_cast<std::size_t>(count);
+            } else if (!retry_send(errno)) {
+                return errno_failure();
+            }
+        }
+        return HostCompletion::ok(int32_value(static_cast<std::int32_t>(sent)));
+    };
+    const auto begin_write_all = [=](const HostRequest& request) -> std::variant<HostCompletion, PendingOperation> {
+        if (!granted->net) return denied();
+        const auto id = as_int64(request.arguments.at(0));
+        auto* stream = lookup(request.arguments.at(0), false);
+        const auto& bytes = request.arguments.at(1).bytes;
+        if (stream == nullptr || bytes.size() > INT32_MAX) return fail(host_error::invalid_input);
+        if (bytes.empty()) return HostCompletion::ok(int32_value(0));
+        const auto held = hold(id, stream->descriptor);
+        if (!held) return errno_failure();
+        const auto data = std::make_shared<const std::string>(bytes);
+        const auto sent = std::make_shared<std::size_t>(0);
+#ifdef MSG_NOSIGNAL
+        constexpr int flags = MSG_NOSIGNAL | MSG_DONTWAIT;
+#else
+        constexpr int flags = MSG_DONTWAIT;
+#endif
+        const auto write_more = [=](bool cancelled) -> std::optional<HostCompletion> {
+            const auto found = sockets->sockets.find(id);
+            if (found == sockets->sockets.end() || found->second.listener) return fail(host_error::not_found);
+            while (*sent < data->size() && ready_now(held->fd, POLLOUT)) {
+                const auto count = ::send(held->fd, data->data() + *sent, data->size() - *sent, flags);
+                if (count >= 0) {
+                    *sent += static_cast<std::size_t>(count);
+                } else if (retry_send(errno)) {
+                    continue;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else {
+                    return errno_failure();
+                }
+            }
+            if (*sent == data->size()) return HostCompletion::ok(int32_value(static_cast<std::int32_t>(*sent)));
+            if (cancelled) {
+                return *sent > 0 ? HostCompletion::ok(int32_value(static_cast<std::int32_t>(*sent)))
+                                 : cancelled_answer();
+            }
+            return std::nullopt;
+        };
+        if (auto done = write_more(false)) return *done;
+        PendingOperation operation;
+        operation.wait_source = held_interest(held, PosixWait::Events::Write);
+        operation.attempt = write_more;
+        return operation;
+    };
+
     overlap(connect_now_signature, connect_now, begin_connect);
     overlap(accept_now_signature, accept_now(false), begin_accept(false));
     overlap(accept_peer_signature, accept_now(true), begin_accept(true));
     overlap(read_now_signature, read_now, begin_read);
     overlap(write_now_signature, write_now, begin_write);
+    overlap(write_all_signature, write_all_now, begin_write_all);
 
     add(signature("neura.net.close", {int64()}, void_type()), [=](const HostRequest& request) {
         if (!granted->net) return denied();
