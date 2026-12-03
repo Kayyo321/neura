@@ -153,6 +153,23 @@ void expect_code(const HostCompletion& completion, std::uint32_t code, const cha
     }
 }
 
+// The line std::system runs for `openssl <arguments>`, with its output
+// discarded. The program path is quoted: on Windows the job passes one with
+// mixed separators (D:\...\server-components/openssl/bin/openssl.exe), and
+// cmd.exe ends an unquoted command name at the first '/', which it reads as
+// a switch. std::system runs `cmd /c <line>` there, and when the line starts
+// with a quote and holds more than two, cmd strips its first and last quote,
+// so the whole line gets one more pair of quotes around it. `-subj /CN=...`
+// is passed as written: the pinned openssl is a native program, and only an
+// MSYS build would rewrite an argument that starts with '/'.
+std::string openssl_command(const std::string& openssl, const std::string& arguments) {
+#ifdef _WIN32
+    return "\"\"" + openssl + "\" " + arguments + " > NUL 2>&1\"";
+#else
+    return "\"" + openssl + "\" " + arguments + " >/dev/null 2>&1";
+#endif
+}
+
 std::int64_t first_int(const HostCompletion& completion) {
     assert(completion.success);
     return as_int64(completion.value.elements.at(0));
@@ -171,22 +188,15 @@ int main(int argc, char** argv) {
     fs::create_directories(dir);
     const auto cert = (dir / "cert.pem").string();
     const auto key = (dir / "key.pem").string();
-    // Double quotes and the null device of the shell std::system runs:
-    // cmd.exe on Windows, sh elsewhere.
-#ifdef _WIN32
-    const std::string quiet = " > NUL 2>&1";
-#else
-    const std::string quiet = " >/dev/null 2>&1";
-#endif
-    const auto command = std::string(argv[1]) + " req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "
-                         "-days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout \"" + key +
-                         "\" -out \"" + cert + "\"" + quiet;
+    const auto command = openssl_command(argv[1], "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes "
+                                         "-days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout \"" +
+                                         key + "\" -out \"" + cert + "\"");
     assert(std::system(command.c_str()) == 0);
     const auto client_cert = (dir / "client.pem").string();
     const auto client_key = (dir / "client.key").string();
-    const auto client_command = std::string(argv[1]) + " req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 "
-                                "-nodes -days 2 -subj /CN=quic-client -keyout \"" + client_key + "\" -out \"" +
-                                client_cert + "\"" + quiet;
+    const auto client_command = openssl_command(argv[1], "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 "
+                                                "-nodes -days 2 -subj /CN=quic-client -keyout \"" + client_key +
+                                                "\" -out \"" + client_cert + "\"");
     assert(std::system(client_command.c_str()) == 0);
     {
         Fixture f;
