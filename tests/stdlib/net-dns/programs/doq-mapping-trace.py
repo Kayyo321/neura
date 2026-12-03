@@ -7,7 +7,9 @@ answers a loopback server cannot be made to give. Its requests are exactly
 the ones the library makes, so they pin every argument of the exchange: the
 server 127.0.0.1:853 and name "localhost", ALPN "doq", the transport
 parameters (idle 30 s, payload 1,200), the three limits (5 s handshake,
-0.5 s query, 5 s reply), the fill read of 65,538 bytes and the 1 ns close.
+0.5 s query, 5 s reply), the fill read of 65,538 bytes and the 1 ns close,
+whose application error code is DOQ_PROTOCOL_ERROR (2) after a reply that
+breaks the protocol and DOQ_NO_ERROR (0) otherwise.
 A change to any of them, to the query, or to a message the program prints
 must change this generator, and the replay fails until it does.
 
@@ -31,6 +33,12 @@ open_ = f'request neura.net.quic.open_stream 1 [{C}, 1]'
 write = f'request neura.net.quic.stream_write 1 [{C}, 0, {Q}, 1, 500000000]'
 read = f'request neura.net.quic.stream_read 2 [{C}, 0, 65538, 5000000000, 1]'
 close = f'request neura.net.quic.close 1 [{C}, 0, 0, 1]'
+close_broken = f'request neura.net.quic.close 1 [{C}, 2, 0, 1]'
+sent = [connect, ok_conn("doq"), open_, "ok 0", write, f"ok [35, 0, {NONE}, 1]", read]
+# Replies that break the protocol: another ID, the QR bit clear, a byte after the reply.
+BAD_ID = R.replace(r'"\x00!\x00\x00', r'"\x00!\x12\x34', 1)
+NOT_RESPONSE = R.replace(r'\x81', r'\x01', 1)
+TRAILING = R[:-1] + 'X"'
 P = "(127.0.0.1:853)"
 cases = [
  ("handshake", [connect, "error 12"], f"TimedOut: DoQ exchange failed: the handshake did not complete within 5 s {P}"),
@@ -46,6 +54,26 @@ cases = [
   f"ConnectionReset: DoQ exchange failed: the connection closed with transport error 10 {P}"),
  ("cancelled", [connect, ok_conn("doq"), open_, "ok 0", write, f"ok [35, 0, {NONE}, 1]", read, r'ok ["\x00!\x00\x00", 5, 15]', close, "ok 0"],
   f"Cancelled: DoQ exchange failed: reading the reply {P}"),
+ ("open-closed", [connect, ok_conn("doq"), open_, "error 1", close, "ok 0"],
+  f"Closed: DoQ exchange failed: opening a stream: the connection is closed {P}"),
+ ("write-over", [connect, ok_conn("doq"), open_, "ok 0", write, f"ok [99, 0, {NONE}, 0]", close, "ok 0"],
+  f"Other: DoQ exchange failed: the query write reported 99 of 35 bytes sent {P}"),
+ ("write-negative", [connect, ok_conn("doq"), open_, "ok 0", write, f"ok [4294967291, 0, {NONE}, 0]", close, "ok 0"],
+  f"Other: DoQ exchange failed: the query write reported -5 of 35 bytes sent {P}"),
+ ("code-big", [*sent, r'ok ["\x00!", 5, 4294967296]', close, "ok 0"],
+  f"Other: DoQ exchange failed: reading the reply: the host answered error code 4294967296 {P}"),
+ ("code-negative", [*sent, rf'ok ["\x00!", 5, {NONE}]', close, "ok 0"],
+  f"Other: DoQ exchange failed: reading the reply: the host answered error code -1 {P}"),
+ ("short", [*sent, rf'ok ["\x00\x05\x00\x00\x81\x00\x00", 4, {NONE}]', close_broken, "ok 0"],
+  f"InvalidInput: DoQ exchange failed: the reply is shorter than a DNS header {P}"),
+ ("bad-id", [*sent, f"ok [{BAD_ID}, 4, {NONE}]", close_broken, "ok 0"],
+  f"InvalidInput: DoQ exchange failed: the reply's DNS ID is not 0 {P}"),
+ ("not-response", [*sent, f"ok [{NOT_RESPONSE}, 4, {NONE}]", close_broken, "ok 0"],
+  f"InvalidInput: DoQ exchange failed: the reply is not a response {P}"),
+ ("trailing", [*sent, f"ok [{TRAILING}, 4, {NONE}]", close_broken, "ok 0"],
+  f"InvalidInput: DoQ exchange failed: bytes follow the reply {P}"),
+ ("truncated", [*sent, rf'ok ["\x00!\x00\x00\x81", 4, {NONE}]', close_broken, "ok 0"],
+  f"UnexpectedEnd: DoQ exchange failed: the stream ended inside the reply {P}"),
  ("valid", [connect, ok_conn("doq"), open_, "ok 0", write, f"ok [35, 0, {NONE}, 1]", read, f"ok [{R}, 4, {NONE}]", close, "ok 0"],
   "reply id 4660, response true"),
 ]
