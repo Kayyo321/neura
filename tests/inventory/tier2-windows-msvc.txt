@@ -178,6 +178,7 @@ native-pe-no-toolchain
 native-pe-policy
 native-pe-unicode
 native-replay
+nesting-limits
 neura-libclang-cwd
 neura-libclang-env
 neura-libclang-load

@@ -1999,6 +1999,14 @@ if(BUILD_TESTING AND NEURA_SDK)
     add_test(NAME lifetime-wide-recursive-enum COMMAND neura check
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/lifetime/accepted-wide-recursive-enum.nra")
     set_tests_properties(lifetime-wide-recursive-enum PROPERTIES TIMEOUT 30)
+    # The language's nesting limits (docs/lang/CoreLanguage.md, "Limits"): the
+    # largest accepted and the smallest rejected program of each, and each
+    # shape far past its limit through check, build, fmt, test and the
+    # language server, which before crashed with a host stack overflow. The
+    # script generates every input.
+    add_test(NAME nesting-limits COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/diagnostics/nesting_limits.py" "$<TARGET_FILE:neura>" --tools)
+    set_tests_properties(nesting-limits PROPERTIES TIMEOUT 600)
     # Whether value members support an enum is decided once per enum. On
     # these 42 enums held by value in layers, following each path took
     # minutes in `neura build`.
