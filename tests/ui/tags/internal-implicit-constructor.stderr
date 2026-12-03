@@ -1,8 +1,8 @@
 error[E0911]: the constructor of 'Origin' is internal to its library
-  --> $DIR/internal-implicit-constructor.nra:7:12
+  --> $DIR/internal-implicit-constructor.nra:7:18
    |
- 7 | let zero = new Zero();
-   |            ^^^^^^^^^^ used outside the library that declares it
+ 7 | let Zero = class:shapes.Origin ();
+   |                  ^^^^^^^^^^^^^ used outside the library that declares it
   ::: $DIR/acme/shapes.nra:12:9
    |
 12 |         .Internal

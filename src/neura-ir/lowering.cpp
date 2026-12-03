@@ -383,9 +383,11 @@ private:
     void check_constructor(SymbolId id, const Declaration& decl);
     void check_constructor_shorthand(SymbolId id, const Declaration& decl);
     // The base constructor that a class without one, or `=> set`, calls with
-    // no arguments: E0506 when there is none, and its tags as a use from
-    // `scope` at `span`.
-    void require_implicit_constructor(SymbolId cls, const Span& span, SymbolId scope);
+    // no arguments, or no_symbol when no base declares one: E0506 when it
+    // takes arguments. Its tags are checked by the class directly below its
+    // owner (check_implicit_base_use, or the `=> set` path), not here.
+    SymbolId require_implicit_constructor(SymbolId cls, const Span& span);
+    void check_implicit_base_use(SymbolId id, const Declaration& decl);
 
     SymbolId own_member(SymbolId owner, std::string_view name) const;
     SymbolId member(SymbolId owner, std::string_view name, bool exported) const;
@@ -3076,7 +3078,7 @@ IrNode Lowering::call(const Expr& expr, Context& context, const IrType* expected
         if (!expr.type_arguments.empty())
             throw Diagnostic(expr.span, "super.init takes no type arguments").with_code("E0417");
         if (target == no_symbol)
-            require_implicit_constructor(callee.operands.front().type.symbol, expr.span, lexical_owner(context));
+            require_implicit_constructor(callee.operands.front().type.symbol, expr.span);
         else
             check_tagged_use(program_, target, expr.span, lexical_owner(context));
         result.op = IrOp::BaseInitialize;
@@ -3218,7 +3220,7 @@ IrNode Lowering::allocate(const Expr& expr, Context& context, const IrType* targ
         // apply here (E0911, W0001, W0002). Alternatives share the group's.
         check_tagged_use(program_, target, expr.span, lexical_owner(context));
     } else {
-        require_implicit_constructor(id, expr.span, lexical_owner(context));
+        require_implicit_constructor(id, expr.span);
     }
     auto result = node(IrOp::Allocate, expr.span, object);
     result.symbol = select_overload(target, expr, 0, receiver_arguments(object), context, result);
@@ -5747,7 +5749,11 @@ void Lowering::check_constructor_shorthand(SymbolId id, const Declaration& decl)
     }
     if (symbol(owner).base != no_symbol && symbol(owner).base != root_class_) {
         try {
-            require_implicit_constructor(owner, *decl.set_shorthand, owner);
+            // The constructor uses its direct base's: a constructor further up
+            // is used by the implicit constructor of the class between.
+            const auto inherited = require_implicit_constructor(owner, *decl.set_shorthand);
+            if (inherited != no_symbol && symbol(inherited).owner == symbol(owner).base)
+                check_tagged_use(program_, inherited, *decl.set_shorthand, owner);
         } catch (Diagnostic& error) {
             // Only a missing zero-argument base constructor (E0506) is helped
             // by an explicit super.init; an internal one (E0911) is not.
@@ -5791,7 +5797,7 @@ void Lowering::check_constructor(SymbolId id, const Declaration& decl) {
     throw Diagnostic(decl.span, "derived constructor must start with super.init").with_code("E0506");
 }
 
-void Lowering::require_implicit_constructor(SymbolId cls, const Span& span, SymbolId scope) {
+SymbolId Lowering::require_implicit_constructor(SymbolId cls, const Span& span) {
     for (auto base = symbol(cls).base; base != no_symbol; base = symbol(base).base) {
         const auto inherited = own_member(base, "init");
         if (inherited == no_symbol) continue;
@@ -5804,9 +5810,22 @@ void Lowering::require_implicit_constructor(SymbolId cls, const Span& span, Symb
         if (!accepts_zero(inherited) && std::ranges::none_of(branches, accepts_zero))
             throw Diagnostic(span, "class '" + symbol(cls).name + "' needs a constructor to initialize its base")
                 .with_code("E0506");
-        check_tagged_use(program_, inherited, span, scope);
-        return;
+        return inherited;
     }
+    return no_symbol;
+}
+
+// A class without a constructor has an implicit one, which calls its direct
+// base's constructor: that is the class's use of it, made once, at the base
+// in its header, whether or not the class is ever constructed. A base without
+// a constructor of its own makes the same check for the constructor above it.
+void Lowering::check_implicit_base_use(SymbolId id, const Declaration& decl) {
+    const auto base = symbol(id).base;
+    if (!decl.base || base == no_symbol || base == root_class_ || own_member(id, "init") != no_symbol) return;
+    const auto inherited = own_member(base, "init");
+    if (inherited == no_symbol) return;
+    resolve(inherited);
+    check_tagged_use(program_, inherited, decl.base->span, id);
 }
 
 void Lowering::lower_declaration(SymbolId id) {
@@ -5853,6 +5872,7 @@ void Lowering::lower_declaration(SymbolId id) {
         // (satisfies_by_conformance); any other module's is rejected here.
         if (declaration.kind == DeclKind::Module && !companion_primitive(id)) check_module_conformance(id);
         if (symbol(id).kind == SymbolKind::Class) {
+            check_implicit_base_use(id, declaration);
             const auto fields = reference_fields(declaration);
             if (!fields.empty()) {
                 auto ctx = context(id);

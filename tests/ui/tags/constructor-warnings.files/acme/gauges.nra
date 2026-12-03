@@ -16,4 +16,7 @@ let Gauges = module (
             value = 2;
         };
     );
+
+    // The library's own subclass: its implicit constructor uses Dial's.
+    export let Pointer = class:Dial ();
 );
