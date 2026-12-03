@@ -842,6 +842,10 @@ The campaigns of section 5.3 ran on a Mac, where tier 3 has no machine code. The
 - **Hooks are not covered by these campaigns.** The `hooks` focus ran 4,206 executions in 14 minutes (the verifier makes each slow): too few to count as a clean result, so the case does not cite it as one. The hook operations are pinned by `hook-operations`, `hook-references` and the macOS campaign of section 5.3 (2,737 executions), which are the evidence, and the native Tier 3 path of a hook is not fuzzed.
 - The same limits as section 5.3: mutated images reach the loader's checks far more often than the runtime's; coverage was not measured; host services are stubs, so the providers are not reached.
 
+### 5.5 The `.nir` library identity, over the whole library
+
+`tests/tools/nir-strip-library.py <build> <source>` runs the `backend-nir` test `a_library_copy_without_its_metadata_is_refused_at_any_format_version` over every file of the installed library instead of its fixed list: each kind of metadata a library file's copy in a `.nir` holds is removed alone and all together, and every copy must be refused with its kind's reason (gap 11; [Tooling](../lang/Tooling.md)). It is not a CTest entry, because it lowers every library file several times; run it once before a release. On 2026-12-03 (`1919fff1`): 535 library files, 6,283 cases, 0 unexpected.
+
 ### 5.2 The sanitizer shards
 
 `.github/workflows/tier2.yml:155-245` (R):

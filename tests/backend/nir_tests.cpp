@@ -736,7 +736,8 @@ NEURA_TEST(nir, linking_rejects_conflicting_embedded_code) {
     link_ir(trusted, embedded, site);
     check(before == write_nir(trusted), "embedded library files must use the installed definitions");
     // A copy without a field the installed file has is another file, whatever
-    // the format version of the artifact.
+    // the format version of the artifact. (link_ir has no version-dependent
+    // leniency to switch on; the strip test below covers the version.)
     for (auto& symbol : embedded.symbols) symbol.variadic = VariadicKind::None;
     try {
         link_ir(trusted, std::move(embedded), site);
@@ -2661,6 +2662,66 @@ NEURA_TEST(nir, a_library_copy_without_metadata_the_installed_library_lacks_is_r
     for (const auto* kind : {"user cast", "singleton instance", "static constants", "overload group", "variadic",
                              "payload names"})
         check(covered.contains(kind), std::string("the sample holds no ") + kind);
+}
+
+// Payload names that nothing in the program observes are still written when
+// the file needs format 1.13 or later for another reason (here a law, 1.16),
+// and always for a standard library file, whose names the identity check
+// compares with the installed file's.
+NEURA_TEST(nir, payload_names_are_written_when_the_version_can_carry_them) {
+    const auto library = fs::canonical(environment.source_dir / "stdlib");
+    const auto directory = fs::temp_directory_path() / "neura-nir-hidden-names";
+    fs::remove_all(directory);
+    fs::create_directories(directory);
+    const auto with_law = directory / "hidden.nra";
+    std::ofstream(with_law) << R"(let HiddenNames = module (
+    let Mode = enum (Slow { speed: int }, Fast);
+    let pick = func(fast: bool) -> Mode => fast ? Mode.Fast : Mode.Slow { speed: 3 };
+    export let DoubleInversion = law (
+        for flag: bool;
+        claim: { (not (not flag)) == flag : bool };
+    );
+        | proof: {
+            match (flag) {
+                false => {==},
+                true => {==},
+            }
+        };
+);
+)";
+    const auto with_library = directory / "breaker.nra";
+    std::ofstream(with_library) << R"(let breaker = import:Std.Net.Resilience.CircuitBreaker;
+
+let HiddenLibraryNames = module (
+    let closed = func() -> bool => true;
+);
+)";
+    const auto written = [&](const fs::path& file, std::string_view variant) {
+        const auto program = lower_sources({fs::canonical(file)}, {directory}, library);
+        std::uint16_t minor = 0;
+        const auto reread = read_nir(write_nir(program), file.string() + ".nir", &minor);
+        bool found = false;
+        for (SymbolId id = 0; id < reread.symbols.size(); ++id) {
+            const auto& symbol = reread.symbols[id];
+            if (symbol.kind != SymbolKind::Variant || symbol.name != variant) continue;
+            found = true;
+            check(!symbol.payload_names.empty(),
+                  file.filename().string() + ": " + std::string(variant) + " lost its payload names at 1." +
+                      std::to_string(minor));
+        }
+        check(found, file.filename().string() + " declares " + std::string(variant));
+        return std::pair{program, minor};
+    };
+    const auto [law_program, law_minor] = written(with_law, "Slow");
+    check(!law_program.laws.empty(), "the program has a law");
+    check(law_minor >= nir_laws_minor, "a law needs 1.16, got 1." + std::to_string(law_minor));
+    const auto [library_program, library_minor] = written(with_library, "Time");
+    check(library_minor >= nir_records_minor, "1." + std::to_string(library_minor));
+    std::uint16_t ignored = 0;
+    check_equal(identity_verdict(fs::canonical(with_library),
+                                 read_nir(write_nir(library_program), "breaker.nir", &ignored), library),
+                std::string(), "the library file's names link with the installed file's");
+    fs::remove_all(directory);
 }
 
 // A library variant whose payloads have no names may not gain them in a

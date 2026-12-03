@@ -212,9 +212,10 @@ enum LinkFlag : std::uint8_t {
     HasAttributes = 32
 };
 
-// A program may load a standard library with named variants even when no
-// user declaration exposes them and no value member can observe their names.
-// Keep such programs at their earlier format minor.
+// Whether a standard library file of the program declares named payloads.
+// Linking compares a library file's payload names with the installed file's
+// in both directions, so a .nir that holds such a file carries them even when
+// nothing in the program could observe them.
 bool library_payload_names(const IrProgram& program) {
     const auto& symbols = program.symbols;
     for (const auto& item : symbols) {
@@ -229,6 +230,10 @@ bool library_payload_names(const IrProgram& program) {
     return false;
 }
 
+// Whether a reader of the program could observe payload names: a user
+// declaration exposes a named variant, or a value member prints one. A
+// program whose named variants are in no library file and that nothing
+// observes keeps its earlier format minor.
 bool needs_payload_names(const IrProgram& program) {
     const auto& symbols = program.symbols;
     std::vector<std::vector<SymbolId>> children(symbols.size());

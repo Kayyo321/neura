@@ -237,7 +237,7 @@ Specialization replaces each conformance call with a direct call of the function
 
 NeuraIR 1.13 can append a named-payload table after the native library record. The four bytes `PNAM` are followed by a `u32` entry count. Each entry contains the variant symbol id, its `u32` payload count and one length-prefixed identifier per field in declaration order. Each variant occurs once, each has at least one payload, and its field names are distinct. A 1.13 file without the table remains readable.
 
-A conformance call requires 1.13. The writer also selects 1.13 when exported types or value text can expose named payload fields, or when a standard library file in the program declares them, so that linking compares them with the installed file's. A linked dependency that only appeared in the build and contributes no observable names leaves an earlier format available. Older files can execute their original operations. Re-emit a dependency when a named constructor needs field metadata its file omitted. The executable embeds any labels it prints as ordinary text constants.
+A conformance call requires 1.13. The writer also selects 1.13 when exported types or value text can expose named payload fields, or when a standard library file in the program declares them, so that linking compares them with the installed file's. A linked dependency that is not a standard library file, only appeared in the build and contributes no observable names leaves an earlier format available. Older files can execute their original operations. Re-emit a dependency when a named constructor needs field metadata its file omitted. The executable embeds any labels it prints as ordinary text constants.
 
 ### Revision 1.14: cleanup and generators
 
