@@ -381,6 +381,28 @@ let GrpcStreamTests = module (
         });
     };
 
+    // The documented limit of this release: a connection's calls are served one at a time, in stream order. An
+    // Echo opened after a Slow call (its handler waits 400 ms) is answered only after Slow's handler returns,
+    // although Echo needs no wait of its own. A later release serves each stream in a task of its own; this test
+    // then changes with it.
+    export let test_calls_on_one_connection_run_in_turn = func() -> void {
+        with_server(func(channel: grpc.GrpcChannel, client: h2.H2Client) {
+            last start = now_millis();
+            last slow = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Slow"), meta.empty(), none()));
+            test.assert_ok<unit.Unit>(slow.send(strings.to_bytes("first")));
+            test.assert_ok<unit.Unit>(slow.close_send());
+            last quick = test.assert_ok<grpc.ClientCall>(channel.open_call(path("Echo"), meta.empty(), none()));
+            test.assert_ok<unit.Unit>(quick.send(strings.to_bytes("second")));
+            test.assert_ok<unit.Unit>(quick.close_send());
+            test.assert_equal_string("SECOND", strings.from_bytes_lossy(optional.expect<uint8[list]>(
+                test.assert_ok<optional.Optional<uint8[list]>>(quick.receive()), "second")));
+            // A lower bound only: Echo waited for Slow's 400 ms, however fast this machine is.
+            test.assert(now_millis() - start >= 400);
+            test.assert_equal_string("first", strings.from_bytes_lossy(optional.expect<uint8[list]>(
+                test.assert_ok<optional.Optional<uint8[list]>>(slow.receive()), "first")));
+        });
+    };
+
     // A received grpc-timeout bounds the whole call on the server, not only its waits for the client: a handler
     // that keeps sending, each send inside any per-read bound, ends with DEADLINE_EXCEEDED once 1,000 ms have
     // passed, within one of its 200 ms steps (and a margin for this machine). The raw client here has no deadline
