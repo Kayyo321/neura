@@ -25,6 +25,14 @@ namespace neura {
 // The table is computed by one flow analysis over the bodies of the
 // program it is given, in body and operand order, to a fixed point. The
 // output depends only on the program: two runs give the same bytes.
+//
+// It approximates in these ways. A read counts as narrowed exactly when the
+// nil analysis lists it in `non_nil_uses`. The analysis is context-
+// insensitive within a specialization. A pattern's binding is present in the
+// then-arm of a branch that tests the same load or field with `is`. Generated
+// bodies' comparisons with nil are not seeds. Templates are skipped, so a
+// generic body no instance uses is not seen. In the constructor table, no
+// callee is proved init-safe: an r3 use is an upper bound.
 void print_nil_table(std::ostream& output, const IrProgram& program);
 
 } // namespace neura

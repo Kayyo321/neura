@@ -44,12 +44,13 @@ def table(listing):
     return rows
 
 
-def check(name, source, expected, sources=None):
-    """`expected` maps a row key to (state, reason, from-key or None, line or None)."""
+def check(name, source, expected, sources=None, optimize=False):
+    """`expected` maps a row key to (state, reason, from-key or None, line or None).
+    With `optimize`, the table is the one of the default path, after specialization."""
     with tempfile.TemporaryDirectory(prefix="neura-nil-table-") as temporary:
         path = Path(temporary) / f"{name}.nra"
         path.write_text(PRELUDE + source, encoding="utf-8")
-        listing = run("emit-ir", "--no-optimize", "--nil-table", path).stdout
+        listing = run("emit-ir", *([] if optimize else ["--no-optimize"]), "--nil-table", path).stdout
         rows = table(listing)
         by_id = {row["id"]: key for key, row in rows.items()}
         for key, (state, reason, origin, line) in expected.items():
@@ -176,6 +177,20 @@ let f = func(other: class) -> int {
 };
 let g = func() -> int => f(nil);
 """, {"parameter other": ("nil", "nil", None, 8), "local b": ("present", None, None, None)})
+
+# The same on the default path, where generic types are specialized
+# instances: `Optional<Box>` is an instance, and a record's members may be
+# copied under another name.
+check("optional-specialized", """
+let.promote _ = import:Std.Core.Optional;
+let f = func(o: Optional<Box>) -> int => 0;
+let g = func() -> int => f(Optional<Box>.Some(new Box()));
+""", {"parameter o": ("optional", None, None, None)}, optimize=True)
+check("record-generated-specialized", """
+let Inner = record (v: int);
+let Pair = record (left: Inner, right: Inner);
+let f = func(a: Pair, b: Pair) -> bool => a === b;
+""", {"field left": ("present", None, None, None), "field right": ("present", None, None, None)}, optimize=True)
 
 # Values the analysis cannot follow are unknown, not nil.
 check("unknown", """
