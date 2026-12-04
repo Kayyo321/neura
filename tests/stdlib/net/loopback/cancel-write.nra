@@ -6,6 +6,7 @@
 let console = import:Std.Io.Console;
 let duration = import:Std.Time.Duration;
 let errors = import:Std.Core.Error;
+let hex = import:Std.Encoding.Hex;
 let program = import:Std.Program;
 let result = import:Std.Core.Result;
 let tcp_listener = import:Std.Net.TcpListener;
@@ -15,12 +16,18 @@ let.promote _ = import:Std.Core.Unit;
 
 const Size = 4194304;
 
+// Byte i is i % 251. One period is made by a loop and its hex text doubled, which keeps the work in the built-in
+// concatenation and hex kernels instead of 4 MiB of single appends.
 let data = func -> uint8[list] {
-    let bytes: uint8[list] = new;
-    for (let i: int = 0; i < Size; i++) {
-        bytes.append((i % 251) as uint8);
+    let period: uint8[list] = new;
+    for (let i: int = 0; i < 251; i++) {
+        period.append(i as uint8);
     }
-    return bytes;
+    let text = hex.encode(period);
+    while (text.byte_length < 2 * Size) {
+        text = text .. text;
+    }
+    return result.expect<uint8[list]>(hex.decode(text.slice(0, 2 * Size)), "data");
 };
 
 let read_all = func(stream: tcp_stream.TcpStream) -> int {

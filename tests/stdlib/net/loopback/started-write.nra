@@ -17,6 +17,7 @@ let channels = import:Std.Concurrent.Channel;
 let console = import:Std.Io.Console;
 let duration = import:Std.Time.Duration;
 let errors = import:Std.Core.Error;
+let hex = import:Std.Encoding.Hex;
 let int32 = import:Std.Core.Int32;
 let program = import:Std.Program;
 let result = import:Std.Core.Result;
@@ -30,13 +31,22 @@ let.promote _ = import:Std.Core.Unit;
 
 const Size = 4194304;
 
-let data = func -> uint8[list] {
-    let bytes: uint8[list] = new;
-    for (let i: int = 0; i < Size; i++) {
-        bytes.append((i % 251) as uint8);
+// The data as hex text: byte i is i % 251, so a lost, repeated or reordered run of bytes shows wherever its length
+// is not a multiple of 251. One period is made by a loop and the text doubled, which keeps the work in the
+// built-in concatenation and hex kernels instead of 4 MiB of single appends.
+let data_text = func -> string {
+    let period: uint8[list] = new;
+    for (let i: int = 0; i < 251; i++) {
+        period.append(i as uint8);
     }
-    return bytes;
+    let text = hex.encode(period);
+    while (text.byte_length < 2 * Size) {
+        text = text .. text;
+    }
+    return strings.slice(text, 0, 2 * Size);
 };
+
+let data = func -> uint8[list] => result.expect<uint8[list]>(hex.decode(data_text()), "data");
 
 let sleep_ms = func(ms: int64) {
     let _ = system_clock.create().sleep(duration.of_millis(ms));
@@ -106,18 +116,24 @@ let drain = func(port: int, chunk: int, pause: int64, done: channels.Sender<int>
     }
 };
 
-// Appends what `stream` gives to `all` until it holds at least `count` bytes or
-// the stream ends.
-let read_into = func(stream: tcp_stream.TcpStream, all: uint8[list], count: int) {
-    while (all.length < count) {
+// What the peer has read: each part as hex text, in order, and the byte count.
+let Received = class (
+    export let parts: string[list] = new;
+    export let total: int = 0;
+    export let init = func {};
+);
+
+// Reads from `stream` into `into` until it holds at least `count` bytes or the
+// stream ends.
+let read_into = func(stream: tcp_stream.TcpStream, into: Received, count: int) {
+    while (into.total < count) {
         match (stream.read(65536)) {
             result.Result.Ok(part) => {
                 if (part.length == 0) {
                     return;
                 }
-                for (let byte in part) {
-                    all.append(byte);
-                }
+                into.parts.append(hex.encode(part));
+                into.total = into.total + part.length;
             },
             result.Result.Err(_) => {
                 return;
@@ -126,24 +142,32 @@ let read_into = func(stream: tcp_stream.TcpStream, all: uint8[list], count: int)
     }
 };
 
-// Whether `all` is a prefix of data() followed by "TAIL".
-let prefix_then_tail = func(all: uint8[list]) -> bool {
-    last prefix = all.length - 4;
+// The parts joined in order, by concatenating neighbours level by level.
+let joined = func(parts: string[list]) -> string {
+    let level = parts;
+    while (level.length > 1) {
+        let next: string[list] = new;
+        for (let i: int = 0; i < level.length; i += 2) {
+            if (i + 1 < level.length) {
+                next.append(level[i] .. level[i + 1]);
+            } else {
+                next.append(level[i]);
+            }
+        }
+        level = next;
+    }
+    return level.length == 1 ? level[0] : "";
+};
+
+// Whether the peer read a prefix of data() followed by "TAIL", compared as hex
+// text.
+let prefix_then_tail = func(received: Received) -> bool {
+    last prefix = received.total - 4;
     if (prefix <= 0 || prefix >= Size) {
         return false;
     }
-    for (let i: int = 0; i < prefix; i++) {
-        if (all[i] != (i % 251) as uint8) {
-            return false;
-        }
-    }
-    last tail = strings.to_bytes("TAIL");
-    for (let i: int = 0; i < 4; i++) {
-        if (all[prefix + i] != tail[i]) {
-            return false;
-        }
-    }
-    return true;
+    last expected = strings.slice(data_text(), 0, 2 * prefix) .. hex.encode(strings.to_bytes("TAIL"));
+    return joined(received.parts) == expected;
 };
 
 let with_slow_peer = func(listener: tcp_listener.TcpListener, chunk: int, pause: int64, mode: string) {
@@ -239,12 +263,12 @@ export let Main = module:program.Entry (
                 // The peer reads only now every byte the cancel reported sent, which empties the way for the
                 // tail, and the rest after the close. A fixed amount instead would wait for ever when the socket
                 // took less before the cancel, as a smaller send buffer can (Windows).
-                let all: uint8[list] = new;
-                read_into(silent, all, reported_sent(outcome));
+                let received = new Received();
+                read_into(silent, received, reported_sent(outcome));
                 console.print_line("tail: " .. describe(client.write(strings.to_bytes("TAIL"))));
                 let _ = client.close();
-                read_into(silent, all, Size + 4);
-                console.print_line("peer holds a prefix of the data, then TAIL: " .. prefix_then_tail(all).to_string());
+                read_into(silent, received, Size + 4);
+                console.print_line("peer holds a prefix of the data, then TAIL: " .. prefix_then_tail(received).to_string());
             }
             let _ = client.close();
             let _ = silent.close();
