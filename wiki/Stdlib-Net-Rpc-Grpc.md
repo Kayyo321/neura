@@ -146,37 +146,37 @@ The following public declarations are taken from the module source; each links t
   The custom trailing metadata, once the call ended. Tagged `#NoDiscard`.
 - **Grpc.ClientCall** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L989)
   The method and whether the call ended.
-- **Grpc** · [`export let call_unary = func<Req, Resp>(channel: GrpcChannel, path: calls.MethodPath, request: Req, request_codec: codecs.RpcCodec<Req>, response_codec: codecs.RpcCodec<Resp>, call_metadata: meta.Metadata, budget: optional.Optional<Duration>) -> Result<Resp>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1259)
+- **Grpc** · [`export let call_unary = func<Req, Resp>(channel: GrpcChannel, path: calls.MethodPath, request: Req, request_codec: codecs.RpcCodec<Req>, response_codec: codecs.RpcCodec<Resp>, call_metadata: meta.Metadata, budget: optional.Optional<Duration>) -> Result<Resp>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1260)
   A typed unary call through `codec`s for the request and response. Tagged `#NoDiscard`.
-- **Grpc** · [`export let unary_handler = func(body: func(uint8[list]) -> Result<uint8[list]>) -> Service<calls.RpcRequest, calls.RpcResponse>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1272)
+- **Grpc** · [`export let unary_handler = func(body: func(uint8[list]) -> Result<uint8[list]>) -> Service<calls.RpcRequest, calls.RpcResponse>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1273)
   A unary handler from a function over message bytes. Tagged `#NoDiscard`.
-- **Grpc** · [`export let BytesHandler = class implements Service<calls.RpcRequest, calls.RpcResponse>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1277)
+- **Grpc** · [`export let BytesHandler = class implements Service<calls.RpcRequest, calls.RpcResponse>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1278)
   A unary handler over the request's one message. Tagged `#Final`.
-- **Grpc.BytesHandler** · [`export let init = func(run: func(uint8[list]) -> Result<uint8[list]>)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1282)
+- **Grpc.BytesHandler** · [`export let init = func(run: func(uint8[list]) -> Result<uint8[list]>)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1283)
   Wraps `run`.
-- **Grpc.BytesHandler** · [`export let call = func(request: calls.RpcRequest) -> Result<calls.RpcResponse>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1287)
+- **Grpc.BytesHandler** · [`export let call = func(request: calls.RpcRequest) -> Result<calls.RpcResponse>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1288)
   Runs the function on the first message.
-- **Grpc.BytesHandler** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1291)
+- **Grpc.BytesHandler** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1292)
   `BytesHandler`.
-- **Grpc** · [`export let H2Transport = class implements Service<calls.WireRequest, calls.WireResponse>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1296)
+- **Grpc** · [`export let H2Transport = class implements Service<calls.WireRequest, calls.WireResponse>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1297)
   A gRPC transport over one `H2Client`: each call is one stream. Tagged `#Final`, `#NotThreadSafe`.
-- **Grpc.H2Transport** · [`export last client: h2.H2Client`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1298)
+- **Grpc.H2Transport** · [`export last client: h2.H2Client`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1299)
   The connection.
-- **Grpc.H2Transport** · [`export last max_body: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1300)
+- **Grpc.H2Transport** · [`export last max_body: int`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1301)
   The largest response body accepted, framing included.
-- **Grpc.H2Transport** · [`export let init = func(connection: h2.H2Client, limit: int)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1303)
+- **Grpc.H2Transport** · [`export let init = func(connection: h2.H2Client, limit: int)`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1304)
   A transport over `connection`, accepting response bodies of at most `limit` octets.
-- **Grpc.H2Transport** · [`export let call = func(request: calls.WireRequest) -> Result<calls.WireResponse>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1311)
+- **Grpc.H2Transport** · [`export let call = func(request: calls.WireRequest) -> Result<calls.WireResponse>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1312)
   Sends the request's headers and body on a new stream and reads the whole response. A response that ends after its headers is Trailers-Only: its status is in the headers. Tagged `#NoDiscard`.
-- **Grpc.H2Transport** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1381)
+- **Grpc.H2Transport** · [`export let.override to_string = func -> string`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1382)
   "H2Transport(CLIENT)".
-- **Grpc** · [`export let channel_over = func(client: h2.H2Client, subtype: string, max_message_size: int) -> GrpcChannel`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1386)
+- **Grpc** · [`export let channel_over = func(client: h2.H2Client, subtype: string, max_message_size: int) -> GrpcChannel`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1387)
   A channel over `client`, for the content subtype `subtype` (such as "proto"). Tagged `#NoDiscard`. Since 0.3.1.
-- **Grpc** · [`export let connect = func(authority: string, protocol: Protocol, tls: bool, subtype: string) -> Result<GrpcChannel>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1394)
+- **Grpc** · [`export let connect = func(authority: string, protocol: Protocol, tls: bool, subtype: string) -> Result<GrpcChannel>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1395)
   A channel over a new HTTP/2 connection to `authority` (`host:port`, or `[ipv6]:port`): TLS with ALPN h2 and system trust when `tls`, h2c with prior knowledge otherwise, with a thirty-second TCP connect for h2c. `Protocol.Http3` fails with a typed `Unsupported`. Needs the net capability, and the clock for TLS. Tagged `#NoDiscard`.
-- **Grpc** · [`export let connect_with = func(authority: string, config: tls_config.TlsConfig, subtype: string) -> Result<GrpcChannel>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1415)
+- **Grpc** · [`export let connect_with = func(authority: string, config: tls_config.TlsConfig, subtype: string) -> Result<GrpcChannel>`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1416)
   As `connect` over TLS, with an explicit client configuration offering exactly ALPN h2. Tagged `#NoDiscard`. Since 0.3.1.
-- **Grpc** · [`export let as_status_error = func(problem: errors.Error) -> errors.Error`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1457)
+- **Grpc** · [`export let as_status_error = func(problem: errors.Error) -> errors.Error`](https://github.com/Kayyo321/neura/blob/main/stdlib/std/net/rpc/grpc.nra#L1459)
   The status error of a transport failure: a status error as is, otherwise UNAVAILABLE. Tagged `#NoDiscard`.
 <!-- END SOURCE API -->
 

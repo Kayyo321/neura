@@ -2,8 +2,8 @@
 """Whole-call gRPC deadlines of Std.Net.Rpc.Grpc's client (deadline/client.nra) against misbehaving HTTP/2 peers.
 
 Each case makes one call with a deadline to a raw h2c (or TLS) peer written here, and the call must end with
-DEADLINE_EXCEEDED within the deadline plus GRANULARITY_MS of its start, its status message naming the wait that
-ended (a read, or a TLS write), or complete inside it:
+DEADLINE_EXCEEDED within the deadline plus GRANULARITY_MS of its start, its status message naming where the deadline
+was noticed (a read or a TLS write that it ended, or the start of a wait after it passed), or complete inside it:
 
 - send: the peer never grants flow-control window, so a 200,000-octet message stalls after 65,535 octets.
 - stall: the peer answers the header fields, then nothing.
@@ -41,19 +41,33 @@ DATA, HEADERS, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE = 0, 1, 3, 4, 6
 END_STREAM, END_HEADERS, ACK = 1, 4, 1
 GRANULARITY_MS = 500
 GRACE = 3
-# Each case: its deadline in milliseconds, a pattern of the client's first line, and the wait its status message must
-# name (None for a call that succeeds). trickle gets about five messages; one either way is a loaded machine's jitter.
+# The two places a client's deadline is noticed. A read that is waiting when the deadline passes times out (READ). A
+# deadline that passes while the client computes, between two waits, is noticed as the next wait would start, which
+# then fails at once (STARTED_LATE).
+READ = "stream read failed"
+STARTED_LATE = "the stream's deadline passed"
+# Each case: its deadline in milliseconds, a pattern of the client's first line, and where its status message may say
+# the deadline was noticed (None for a call that succeeds). trickle gets about five messages; one either way is a
+# loaded machine's jitter.
+# send and trickle accept both places, because both happen there. send encodes and frames its 200,000-octet message
+# before its last wait, which at tier 0 takes about half its deadline on an idle machine, so on a loaded one the
+# deadline can pass first. A trickle message can arrive just before the deadline, and the next read then starts after
+# it. stall and unary-stall accept only the read: they compute for a few milliseconds before the read that the
+# deadline ends, so STARTED_LATE there would mean a read ended before the deadline or the client computed for most
+# of it.
 CASES = {
-    "send": (600, "status 4, 0 messages, on time", "stream read failed"),
-    "stall": (600, "status 4, 0 messages, on time", "stream read failed"),
-    "trickle": (1100, r"status 4, [456] messages, on time", "stream read failed"),
+    "send": (600, "status 4, 0 messages, on time", (READ, STARTED_LATE)),
+    "stall": (600, "status 4, 0 messages, on time", (READ,)),
+    "trickle": (1100, r"status 4, [456] messages, on time", (READ, STARTED_LATE)),
     "prompt": (1000, "status 0, 1 messages, inside", None),
-    "unary-stall": (600, "status 4, 0 messages, on time", "stream read failed"),
+    "unary-stall": (600, "status 4, 0 messages, on time", (READ,)),
 }
 # tls-send's deadline per tier: the client must fill the socket buffers (about 27 messages of 64 KiB on Linux) before
 # it, so that a blocked TLS write is what the deadline ends, and the status message must say so. Filling them is
 # computation the deadline does not interrupt, several seconds at tier 0; each message of it takes well under
-# GRANULARITY_MS, so the call still ends within the granularity once the deadline passes between two of them.
+# GRANULARITY_MS, so the call still ends within the granularity if the deadline passes between two of them. It would
+# then end with STARTED_LATE, which this case does not accept: it is here to show that the deadline ends a blocked
+# TLS write.
 # Both stay well under a TLS stream's own 30 s write timeout, so the deadline, not that timeout, ends the write.
 FLOOD_DEADLINE_MS = {"tier 0": 15000, "tier 2": 6000}
 # Building the flood's messages takes more than the default step limit at tier 0.
@@ -176,7 +190,13 @@ def tiers():
     return [("tier 0", ["--tier=0"]), (f"tier 2, jit {jit}", ["--tier=2", f"--jit={jit}"])]
 
 
-def run_case(args, image, work, name, expected, cause, deadline=None, context=None, ca=None):
+def ended_by(name, line, causes):
+    """Whether `line` is the status message of a deadline that one of `causes` noticed."""
+    return line.startswith(f"{name}: deadline exceeded: ") and \
+        any(line.endswith(f"passed in a wait ({cause})") for cause in causes)
+
+
+def run_case(args, image, work, name, expected, causes, deadline=None, context=None, ca=None):
     for label, options in tiers():
         within = deadline if deadline is not None else FLOOD_DEADLINE_MS[label.split(",")[0]]
         peer = Peer(name, context)
@@ -191,11 +211,10 @@ def run_case(args, image, work, name, expected, cause, deadline=None, context=No
         assert live.returncode == 0, (name, label, live.stdout, live.stderr)
         lines = live.stdout.strip().split("\n")
         assert re.match(f"{re.escape(name)}: {expected}", lines[0]), (label, lines, expected)
-        if cause is None:
+        if causes is None:
             assert len(lines) == 1, (label, lines)
         else:
-            assert len(lines) == 2 and lines[1].startswith(f"{name}: deadline exceeded: ") and \
-                lines[1].endswith(f"passed in a wait ({cause})"), (label, lines, cause)
+            assert len(lines) == 2 and ended_by(name, lines[1], causes), (label, lines, causes)
         replay = subprocess.run([args.neura, "run", *options, *steps, "--deny-all", "--replay", str(trace), str(image), "--",
                                  *command[command.index("--") + 1:]], capture_output=True, text=True, timeout=120)
         assert replay.returncode == 0 and replay.stdout == live.stdout, (name, label, replay.stdout, replay.stderr)
@@ -254,8 +273,8 @@ def main():
         image = work / "client.nvr"
         source = pathlib.Path(args.source) / "tests/stdlib/net-rpc/deadline/client.nra"
         subprocess.run([args.neura, "build", str(source), "-o", str(image)], check=True)
-        for case, (deadline, expected, cause) in CASES.items():
-            run_case(args, image, work, case, expected, cause, deadline)
+        for case, (deadline, expected, causes) in CASES.items():
+            run_case(args, image, work, case, expected, causes, deadline)
         if args.openssl:
             certificate, key = work / "certificate.pem", work / "key.pem"
             subprocess.run([args.openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj",
@@ -264,8 +283,8 @@ def main():
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(str(certificate), str(key))
             context.set_alpn_protocols(["h2"])
-            run_case(args, image, work, "tls-send", "status 4, 0 messages, on time", "TLS write failed", None, context,
-                     str(certificate))
+            run_case(args, image, work, "tls-send", "status 4, 0 messages, on time", ("TLS write failed",), None,
+                     context, str(certificate))
             run_case(args, image, work, "keep-timeout",
                      "write timeout 7 s after a call without a deadline, 7 s after one with$", None, 0, context,
                      str(certificate))

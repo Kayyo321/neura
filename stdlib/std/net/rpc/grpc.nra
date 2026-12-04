@@ -1132,7 +1132,8 @@ export let Grpc = module (
     );
 
     /// @brief The status of a call whose stream or connection failed: DEADLINE_EXCEEDED for a wait that timed
-    /// out in a call with a timeout (its message names the wait), or a wait cancelled once the call's own deadline passed on the clock;
+    /// out in a call with a timeout (its message names the wait, or says the stream's deadline had passed before it
+    /// began), or a wait cancelled once the call's own deadline passed on the clock;
     /// CANCELLED for a wait cancelled otherwise, a scope deadline above the call included (asking the scheduler for
     /// the task's deadline would keep a program that makes calls from using native bindings). For a stream the server reset, the status its RST_STREAM error code maps to: CANCEL is
     /// CANCELLED, REFUSED_STREAM UNAVAILABLE, ENHANCE_YOUR_CALM RESOURCE_EXHAUSTED, INADEQUATE_SECURITY
@@ -1433,7 +1434,8 @@ export let Grpc = module (
         _ => false,
     };
 
-    /// @brief The message of an I/O failure, which names the wait that ended; empty for another failure.
+    /// @brief The message of an I/O failure, which names the wait that ended or says that a deadline passed before it
+    /// began; empty for another failure.
     let wait_message = func(problem: errors.Error) -> string => match (problem) {
         errors.Error.Io { kind: _, message: text, path: _ } => text,
         _ => "",

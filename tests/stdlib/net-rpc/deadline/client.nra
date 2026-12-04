@@ -3,7 +3,7 @@
 // code, how many response messages arrived, and whether it ended within [deadline, deadline + granularity] of the
 // call's start on the monotonic clock ("on time"), before it ("early"), or after ("late"). Under --replay the clock
 // readings come from the trace, so the line is the same. A call that fails prints its status message on a second
-// line, which names the wait that ended it.
+// line, which names the wait that ended it, or says the stream's deadline passed when it passed between two waits.
 //
 // - send: sends one 200,000-octet message, more than the peer's stream window; the peer grants no more.
 // - stall: the peer answers the header fields, then nothing.
