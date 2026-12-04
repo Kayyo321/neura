@@ -374,6 +374,7 @@ stdlib-net-mesh
 stdlib-net-quic
 stdlib-net-resilience
 stdlib-net-rpc
+stdlib-net-rpc-deadline
 stdlib-net-socket
 stdlib-net-socket-ebpf
 stdlib-net-socket-mptcp
