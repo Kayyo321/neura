@@ -56,6 +56,15 @@ def serve(listener, context, case, release):
             return
         try:
             connection = context.wrap_socket(accepted, server_side=True)
+        except (ConnectionError, ssl.SSLEOFError):
+            # In these cases the client ends the connection itself, as soon as it has seen the certificate or the
+            # protocol the server chose. Its handshake can be complete while this end is still finishing its own
+            # (sending session tickets), and it closes without a TLS shutdown; on Windows the close then reaches
+            # this end as an aborted connection or as an end of stream under the handshake. No preface was read
+            # then either; what the client reported is checked by the caller.
+            if case in {"wrong-hostname", "untrusted", "default-trust", "wrong-alpn"}:
+                return
+            raise
         except ssl.SSLError:
             if case in {"wrong-hostname", "untrusted", "default-trust"}:
                 return
@@ -64,7 +73,13 @@ def serve(listener, context, case, release):
             if case in {"wrong-hostname", "untrusted", "default-trust"}:
                 raise AssertionError("unverified connection completed")
             if case == "wrong-alpn":
-                assert connection.recv(1) == b"", "preface sent without h2 ALPN"
+                try:
+                    received = connection.recv(1)
+                except (ConnectionError, ssl.SSLEOFError):
+                    # The client's close reached this end as a reset, or as an end of stream without a TLS
+                    # shutdown, with nothing read before it.
+                    received = b""
+                assert received == b"", "preface sent without h2 ALPN"
                 return
             assert connection.selected_alpn_protocol() == "h2"
             assert receive_exact(connection, 24) == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
