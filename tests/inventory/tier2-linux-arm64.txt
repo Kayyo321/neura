@@ -95,6 +95,8 @@ expressions-nil-override-defaults
 expressions-nil-summary-kinds
 expressions-nil-warnings
 expressions-range-loop-stack
+expressions-string-joins
+expressions-returned-conditionals
 frontend
 hook-operations
 hook-references

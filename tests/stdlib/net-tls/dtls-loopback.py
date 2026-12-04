@@ -39,8 +39,9 @@ CASES = ("round-trip", "mutual", "wrong-hostname", "wrong-ca", "missing-client-c
          "idle-read", "receive-error",
          "client-timeout", "server-timeout", "denied-net", "openssl-server", "openssl-client",
          "key-update", "key-update-drop", "key-update-reorder")
-# The cases that drive OpenSSL's command-line tool interactively, through a pipe on its standard input.
-INTERACTIVE_OPENSSL = ("openssl-server", "openssl-client", "key-update", "key-update-drop", "key-update-reorder")
+# The cases that drive OpenSSL's command-line tool interactively, through a pipe on its standard input. The
+# key-update cases use neura_dtls_key_update_peer instead (tests/host-standalone/dtls-key-update-peer.cpp).
+INTERACTIVE_OPENSSL = ("openssl-server", "openssl-client")
 # A probe of a reduced openssl-server interop; it runs by default on Windows only and never fails the test.
 PROBE = "openssl-server-reduced"
 
@@ -257,7 +258,7 @@ class Relay:
                 return
         # With the pinned peers' five-byte unified header and 16-byte AEAD tag,
         # a standalone KeyUpdate is 35 bytes; an ACK is 40 bytes or longer.
-        # The CLI transcript also has to show the matching update in each direction.
+        # The key-update peer's records also have to show the matching update in each direction.
         if self.mode == "key-drop" and side == 0 and len(data) == 35 and not self.events["key-drop"]:
             self.events["key-drop"] += 1
             return
@@ -433,7 +434,7 @@ def timeout(runner, certificates, server):
     print(f"PASS public-{'server' if server else 'client'}-timeout", flush=True)
 
 
-def openssl_client(runner, openssl, certificates, key_update=False, drop=False, reorder=False):
+def openssl_client(runner, openssl, certificates):
     cert, key, client_cert, client_key, _ = certificates
     with contextlib.ExitStack() as stack:
         relay = Relay()
@@ -450,22 +451,7 @@ def openssl_client(runner, openssl, certificates, key_update=False, drop=False, 
         client.send(wire_text("ping-one"))
         client.expect(wire_text("pong-one").rstrip("\n"))
         server.expect("NEXT")
-        # Second exchange proves the connection still carries both directions
-        # after the requested reciprocal update, not merely a buffered reply.
         server.send()
-        if key_update:
-            relay.arm("key-drop" if drop else "key-reorder" if reorder else "plain")
-            acknowledgments = client.count(">>> DTLS 1.3, ACK")
-            updates = client.count("<<< DTLS 1.3, Handshake [length 000d], KeyUpdate")
-            client.send("K\n")
-            client.expect("KEYUPDATE", stream="stderr")
-            client.expect(">>> DTLS 1.3, Handshake [length 000d], KeyUpdate")
-            client.expect("<<< DTLS 1.3, ACK", exact=False)
-            if reorder:
-                # The reciprocal update preceded the ACK in the reordered
-                # output, so its callback may already have been consumed.
-                client.expect_count("<<< DTLS 1.3, Handshake [length 000d], KeyUpdate", updates + 1)
-                client.expect_count(">>> DTLS 1.3, ACK", acknowledgments + 1)
         client.send(wire_text("ping-two"))
         client.expect(wire_text("pong-two").rstrip("\n"))
         server.expect("DONE")
@@ -475,13 +461,61 @@ def openssl_client(runner, openssl, certificates, key_update=False, drop=False, 
         assert [line for line in server.output["stdout"] if line.startswith("RECEIVED ")] == [
             "RECEIVED ping-one", "RECEIVED ping-two"], server.diagnostic()
         assert client.count(wire_text("pong-two").rstrip("\n")) == 1, client.diagnostic()
-        if key_update:
-            assert any(line.startswith("<<< ") and line.endswith(", KeyUpdate")
-                       for line in client.output["stdout"]), client.diagnostic()
-            assert not any("NewSessionTicket" in line for line in client.output["stdout"]), client.diagnostic()
+        relay.check()
+    print("PASS openssl-client-mutual-round-trip", flush=True)
+
+
+def key_update(runner, peer, certificates, drop=False, reorder=False):
+    """A key update requested by an OpenSSL client (neura_dtls_key_update_peer, over the pinned library) of the
+    Neura server, between two exchanges, with the update lost once or the server's ACK of it delivered after the
+    server's reciprocal update. The peer prints each handshake and ACK record it sends and receives."""
+    cert, key, client_cert, client_key, _ = certificates
+    with contextlib.ExitStack() as stack:
+        relay = Relay()
+        stack.callback(relay.close)
+        server = neura_peer(stack, runner, relay, True, cert, key, client_cert)
+        client = Peer([str(peer), relay.endpoint(0), str(cert), str(client_cert), str(client_key), "localhost"])
+        stack.callback(client.close)
+        client.related = server
+        client.relay = relay
+        server.expect("READY")
+        client.expect("READY")
+        server.send()
+        client.send()
+        client.expect("RECEIVED pong-one")
+        server.expect("NEXT")
+        # Second exchange proves the connection still carries both directions
+        # after the requested reciprocal update, not merely a buffered reply.
+        server.send()
+        relay.arm("key-drop" if drop else "key-reorder" if reorder else "plain")
+        client.send()
+        client.expect("KEYUPDATE")
+        # The peer prints UPDATED once its update was acknowledged, then sends ping-two. The server sends its
+        # reciprocal update with its next record (before pong-two, or before its ACK in the reorder case, when
+        # the client's retransmitted update makes it write); the peer fails unless it arrived and was acknowledged.
+        client.expect("UPDATED")
+        client.expect("RECEIVED pong-two")
+        client.expect("RESULT ok")
+        client.finish()
+        server.expect("DONE")
+        server.send()
+        server.expect("RESULT ok")
+        server.finish()
+        assert [line for line in server.output["stdout"] if line.startswith("RECEIVED ")] == [
+            "RECEIVED ping-one", "RECEIVED ping-two"], server.diagnostic()
+        # After the client's update: the server's ACK of it, the server's reciprocal update, and the client's ACK
+        # of that, in the order the client saw them.
+        records = client.output["stdout"]
+        assert "MSG >>> KeyUpdate" in records[:records.index("KEYUPDATE")], client.diagnostic()
+        after = records[records.index("MSG >>> KeyUpdate") + 1:]
+        assert "MSG <<< ACK" in after and "MSG <<< KeyUpdate" in after, client.diagnostic()
+        assert "MSG >>> ACK" in after[after.index("MSG <<< KeyUpdate") + 1:], client.diagnostic()
+        assert not any("NewSessionTicket" in line for line in records), client.diagnostic()
+        if drop:
+            # The lost update was sent again.
+            assert records.count("MSG >>> KeyUpdate") >= 2, client.diagnostic()
         relay.check(*(["key-drop"] if drop else ["key-reorder", "distinct-key-reorder"] if reorder else []))
-    label = ("key-update-drop" if drop else "key-update-reorder" if reorder
-             else "key-update" if key_update else "mutual-round-trip")
+    label = "key-update-drop" if drop else "key-update-reorder" if reorder else "key-update"
     print(f"PASS openssl-client-{label}", flush=True)
 
 
@@ -566,6 +600,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--neura", type=pathlib.Path, required=True)
     parser.add_argument("--openssl", type=pathlib.Path, required=True)
+    parser.add_argument("--key-update-peer", type=pathlib.Path, required=True,
+                        help="neura_dtls_key_update_peer, the client of the key-update cases")
     parser.add_argument("--case", action="append", choices=CASES + (PROBE,),
                         help="run only the selected case; repeat to select several")
     args = parser.parse_args()
@@ -607,9 +643,11 @@ def main():
                 print("PASS public-denied-net", flush=True)
             elif case == "openssl-server":
                 openssl_server(runner, args.openssl, certificates)
-            elif case in {"openssl-client", "key-update", "key-update-drop", "key-update-reorder"}:
-                openssl_client(runner, args.openssl, certificates, key_update=case != "openssl-client",
-                               drop=case == "key-update-drop", reorder=case == "key-update-reorder")
+            elif case == "openssl-client":
+                openssl_client(runner, args.openssl, certificates)
+            elif case in {"key-update", "key-update-drop", "key-update-reorder"}:
+                key_update(runner, args.key_update_peer, certificates, drop=case == "key-update-drop",
+                           reorder=case == "key-update-reorder")
             else:
                 pair(runner, root, certificates, case, record=case == "round-trip")
         if sys.platform == "win32" and not args.case:
