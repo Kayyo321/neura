@@ -196,6 +196,7 @@ nil-conditions
 nir-link
 nir-library-identity
 nir-core-roundtrip
+migration-listings
 nir-visibility-routes
 nvm-wait-source
 parameters-equivalence

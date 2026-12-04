@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Check the listing comparison of scripts/check-migration-images.py on real builds.
+
+Each case is a pair of commits in a throwaway repository that holds this
+tree's standard library and one program, tests/program.nra:
+
+- a meaning-changing edit in a generic function that nothing instantiates
+  and in a function that nothing calls: the images are the same, the
+  listings differ, and the difference is reported at both lines; listed
+  with --expected, both lines pass, and one listed line leaves the other;
+- a respelling that moves columns (`not x` to `!x`) in the program's
+  entry point and in a generic function: the images and the listings are
+  the same, and the first site is in an image while the second is in the
+  listing only;
+- tags respelled from `#` to `.` on a called function, on a function that
+  nothing calls and on a class: the listings are the same, and only the
+  first tag is in an image;
+- an edit in a library module that the program does not import, which the
+  whole-library program lists, and a comment in a library file that nothing
+  loads, which no listing holds.
+
+Usage: migration-listings.py <neura>
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+NEURA = Path(sys.argv[1]).resolve()
+ROOT = Path(__file__).resolve().parents[2]
+CHECKER = ROOT / "scripts" / "check-migration-images.py"
+GIT = ["git", "-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false"]
+TIMEOUT = 1200 * int(os.environ.get("NEURA_TEST_TIMEOUT_SCALE", "1"))
+
+UNCALLED = """\
+// Code that no image holds: a generic function that nothing instantiates and
+// a function that nothing calls.
+let console = import:Std.Io.Console;
+let program = import:Std.Program;
+
+let pick = func<T>(x: T, y: T, c: int) -> T {
+    if (c == 0 or 1) { return x; }
+    return y;
+};
+let unused = func(c: int) -> bool => c == 0 or 1;
+
+let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        console.print_line("hi");
+        return program.ExitCode.Ok;
+    };
+);
+"""
+
+RESPELLED = """\
+// A negation in the entry point and in a generic function that nothing
+// instantiates.
+let console = import:Std.Io.Console;
+let program = import:Std.Program;
+
+let either = func<T>(flag: bool, x: T, y: T) -> T {
+    if (not flag) { return y; }
+    return x;
+};
+
+let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        console.print_line((not false).to_string());
+        return program.ExitCode.Ok;
+    };
+);
+"""
+
+TAGGED = """\
+// Tags on a called function, on a function that nothing calls and on a
+// class.
+let console = import:Std.Io.Console;
+let program = import:Std.Program;
+
+#Pure
+let total = func(n: int) -> int {
+    if (n == 0) { return 0; }
+    return n + total(n - 1);
+};
+
+#Pure
+let unused = func(n: int) -> int => n + 1;
+
+#Final
+let Point = class (
+    export let x: int = 0;
+);
+
+let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        console.print_line(total(3).to_string());
+        return program.ExitCode.Ok;
+    };
+);
+"""
+
+LIBRARY_EDIT = ("stdlib/std/collections/bit-set.nra", "one << (value % 32)", "one << (value % 31)")
+UNLOADED = "stdlib/std/internal/kernels/math.nra"
+
+failures = 0
+
+
+def check(label: str, condition: bool, output: str = "") -> None:
+    global failures
+    if condition:
+        print(f"PASS {label}")
+    else:
+        failures += 1
+        print(f"FAIL {label}\n{output}")
+
+
+def git(repository: Path, *arguments: str) -> str:
+    return subprocess.run([*GIT, *arguments], cwd=repository, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def commit(repository: Path, parent: str | None, files: dict[str, str], message: str) -> str:
+    if parent:
+        git(repository, "checkout", "-q", "--detach", parent)
+    for name, text in files.items():
+        path = repository / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    git(repository, "add", "-A")
+    git(repository, "commit", "-q", "-m", message)
+    return git(repository, "rev-parse", "HEAD")
+
+
+def line_of(text: str, needle: str) -> int:
+    return next(number for number, line in enumerate(text.splitlines(), 1) if needle in line)
+
+
+def run(repository: Path, base: str, tip: str, *extra: str) -> tuple[int, str]:
+    result = subprocess.run([sys.executable, str(CHECKER), base, tip, "--neura", str(NEURA), "--root",
+                             str(repository), "--jobs", "2", "--paths", "tests/", "--library-modules",
+                             "Std.Collections.BitSet", *extra], capture_output=True, text=True, timeout=TIMEOUT)
+    return result.returncode, result.stdout + result.stderr
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="migration-listings-", dir=Path.cwd()) as scratch:
+        repository = Path(scratch) / "repository"
+        repository.mkdir()
+        git(repository, "init", "-q")
+        library = subprocess.run(["git", "archive", "--format=tar", "HEAD", "stdlib"], cwd=ROOT,
+                                 capture_output=True, check=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(library)) as tar:
+            tar.extractall(repository, filter="data")
+        stdlib = commit(repository, None, {}, "library")
+
+        # Uncalled code: the same images, different listings.
+        # The chain `c == 0 or 1` lowers with a local of its own, so the edit
+        # also removes a symbol, and numbers after it shift.
+        changed = UNCALLED.replace("(c == 0 or 1)", "(c == 7)").replace("=> c == 0 or 1", "=> c == 9")
+        generic, uncalled = line_of(changed, "c == 7"), line_of(changed, "c == 9")
+        base = commit(repository, stdlib, {"tests/program.nra": UNCALLED}, "uncalled")
+        tip = commit(repository, base, {"tests/program.nra": changed}, "uncalled, changed")
+        status, output = run(repository, base, tip)
+        check("uncalled code: the run fails", status == 1, output)
+        check("uncalled code: the images are the same",
+              "Images differ without a source map: 0; with a source map (positions aside): 0." in output, output)
+        check("uncalled code: the listings differ", "Listings differ (positions aside): 1, 0 of them" in output,
+              output)
+        for line in (generic, uncalled):
+            check(f"uncalled code: line {line} is reported", f"  tests/program.nra:{line}: " in output, output)
+            check(f"uncalled code: line {line} is in no image",
+                  f"site in no image (the listing comparison covers it): tests/program.nra:{line}\n" in output,
+                  output)
+        expected = Path(scratch) / "expected.txt"
+        expected.write_text(f"# both sites\ntests/program.nra:{generic}\ntests/program.nra:{uncalled}\n",
+                            encoding="utf-8")
+        status, output = run(repository, base, tip, "--expected", str(expected))
+        check("uncalled code: both sites expected", status == 0 and "1 of them only at expected sites" in output,
+              output)
+        expected.write_text(f"tests/program.nra:{generic}\n", encoding="utf-8")
+        status, output = run(repository, base, tip, "--expected", str(expected))
+        check("uncalled code: one site expected", status == 1 and f"  tests/program.nra:{uncalled}: " in output
+              and f"  tests/program.nra:{generic}: " not in output, output)
+
+        # A respelling that moves columns.
+        respelled = RESPELLED.replace("not flag", "!flag").replace("not false", "!false")
+        called, template = line_of(respelled, "(!false)"), line_of(respelled, "if (!flag)")
+        base = commit(repository, stdlib, {"tests/program.nra": RESPELLED}, "respelling")
+        tip = commit(repository, base, {"tests/program.nra": respelled}, "respelling, done")
+        status, output = run(repository, base, tip)
+        check("respelling: the run passes", status == 0, output)
+        check("respelling: the listings are the same", "Listings differ (positions aside): 0," in output, output)
+        check("respelling: the called site is in an image",
+              "Sites: 2; in an image 1; in a listing only 1; in no listing 0." in output
+              and f"tests/program.nra:{called}\n" not in output, output)
+        check("respelling: the generic site is in the listing only",
+              f"site in no image (the listing comparison covers it): tests/program.nra:{template}\n" in output,
+              output)
+
+        # Tags respelled from `#` to `.`.
+        dotted = TAGGED.replace("#Pure", ".Pure").replace("#Final", ".Final")
+        called, uncalled_tag = line_of(dotted, "let total") - 1, line_of(dotted, "let unused") - 1
+        class_tag = line_of(dotted, ".Final")
+        base = commit(repository, stdlib, {"tests/program.nra": TAGGED}, "tags")
+        tip = commit(repository, base, {"tests/program.nra": dotted}, "tags, respelled")
+        status, output = run(repository, base, tip)
+        check("tags: the run passes", status == 0, output)
+        check("tags: the listings are the same", "Listings differ (positions aside): 0," in output, output)
+        check("tags: the called function's tag is in an image",
+              "Sites: 3; in an image 1; in a listing only 2; in no listing 0." in output
+              and f"tests/program.nra:{called}\n" not in output, output)
+        for line in (uncalled_tag, class_tag):
+            check(f"tags: the tag on line {line} is in the listing only",
+                  f"site in no image (the listing comparison covers it): tests/program.nra:{line}\n" in output, output)
+
+        # The library: a module the program does not import, and a file nothing loads.
+        path, old, new = LIBRARY_EDIT
+        text = (repository / path).read_text(encoding="utf-8")
+        check("library: the edited text exists", old in text, f"{old!r} is not in {path}")
+        edited = text.replace(old, new, 1)
+        unloaded = (repository / UNLOADED).read_text(encoding="utf-8")
+        base = commit(repository, stdlib, {"tests/program.nra": UNCALLED}, "library")
+        tip = commit(repository, base, {path: edited, UNLOADED: "// A comment.\n" + unloaded}, "library, changed")
+        status, output = run(repository, base, tip)
+        line = line_of(edited, new)
+        check("library: the run fails", status == 1, output)
+        check("library: the whole-library program reaches the module",
+              f"migration-library-program.nra: listings differ" in output and f"  {path}:{line}: " in output, output)
+        check("library: the file nothing loads is in no listing",
+              f"site in no listing (no check here covers it): {UNLOADED}:1\n" in output, output)
+    print(f"{failures} failures")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
