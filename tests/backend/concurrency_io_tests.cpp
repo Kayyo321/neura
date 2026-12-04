@@ -77,6 +77,9 @@ struct State {
     std::size_t read_begins = 0;
     std::size_t exit_begins = 0;
     bool reads_cancellable = true;
+    // A started read that finishes later answers with a number where its
+    // bytes belong (a provider answering in the wrong representation).
+    bool reads_answer_a_number = false;
 };
 
 class FakeConnect final : public nvm::HostService {
@@ -128,6 +131,7 @@ public:
         operation.attempt = [this, socket, request](bool cancelled) -> std::optional<HostCompletion> {
             if (state_.released.contains(socket)) {
                 state_.completed.push_back(socket);
+                if (state_.reads_answer_a_number) return HostCompletion::ok(scalar(5));
                 return invoke(request);
             }
             if (cancelled) {
@@ -699,6 +703,45 @@ NEURA_TEST(concurrency, a_perturbed_trace_reports_the_first_difference) {
              "a missing request");
     diverges([&](nvm::Trace& trace) { trace.events.insert(trace.events.begin() + 1, trace.events.front()); },
              "names a request that is not pending", "a delivery of a request twice");
+}
+
+// A started request answered at a deliver event uses its type's
+// representation too (machine.cpp, host_to_value). Live, a read that the
+// provider finishes later with a number where its bytes belong ends the run
+// with the invalid completion trap at that delivery; replayed, the same edit
+// of a recorded delivered read ends the replay with that trap. At every tier.
+NEURA_TEST(concurrency, a_delivered_answer_must_use_its_types_representation) {
+    const auto& image = scenarios(environment);
+    const std::string detail = "host completion for uint8[list] holds a number";
+    const std::vector<std::string> arguments{"mixed"};
+    at_every_tier(image, {}, [&](const nvm::RunLimits& limits, const std::string& tier) {
+        World world;
+        world.state.reads_answer_a_number = true;
+        const auto live = nvm::record(image, world.bind(image), arguments, limits, &world.clock);
+        check(!live.outcome.completed && live.outcome.trap == nvm::TrapKind::InvalidCompletion &&
+                  live.trap.detail.starts_with(detail + " (task ") && nvm::exit_status(live.trap) == 132,
+              tier + ": a delivered read holding a number ends the run, got '" + live.trap.detail + "'");
+        check(!world.state.completed.empty(), tier + ": the read finished after it started");
+
+        const auto recorded = record_image(image, arguments, limits);
+        check(recorded.trace.outcome.completed && recorded.trace.outcome.status == 0, tier + ": the honest run completes");
+        auto edited = nvm::read_trace(recorded.text);
+        bool changed = false;
+        for (const auto& event : edited.events) {
+            if (event.kind != nvm::TraceEvent::Kind::Delivery || event.cancelled) continue;
+            auto& entry = edited.entries.at(event.request);
+            if (entry.import != "neura.net.read" || !entry.completion.success) continue;
+            entry.completion.value = scalar(5);
+            changed = true;
+            break;
+        }
+        check(changed, tier + ": the trace has a delivered read");
+        const auto replayed = replay_scenario(environment, edited, "mixed", limits);
+        const auto& difference = replayed.replay.difference;
+        check(difference.starts_with("the run ended with ill-typed host completion: " + detail + " (task ") &&
+                  difference.ends_with(" instead of completion with status 0"),
+              tier + ": the replay of a delivered read holding a number: " + difference);
+    });
 }
 
 NEURA_TEST(concurrency, a_task_image_with_one_task_records_and_replays) {
