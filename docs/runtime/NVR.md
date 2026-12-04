@@ -173,7 +173,7 @@ A deadline and a timer's time are readings of the monotonic clock in nanoseconds
 - `timer-open` and `timer-wait` work the same way for a one-shot timer: `timer-wait` returns outcome 0 once the timer has fired and parks until then.
 - `guard-open` stores a value under exclusive access. `guard-enter` gives the value to one task at a time and parks later tasks first come, first served, and `guard-exit` passes it to the next. That wait is not cancellable.
 - `select` commits exactly one arm (below).
-- `parallel-start` and `parallel-finish` run an item to completion in its own state, with its own heap and no scheduler, under the given limits, and `parallel-finish` returns the results in the order of the list, publishing the lowest-index trap if an item trapped.
+- `parallel-start` and `parallel-finish` run an item to completion in its own state, with its own heap and no scheduler, under the given limits (the step and heap limits are each clamped to what the run has left when the item starts, and an item that uses up a clamped budget ends the run with the run's own step-limit or heap-limit trap at the join; an image that never exceeds the run's limits behaves as before, so the format version does not change), and `parallel-finish` returns the results in the order of the list, publishing the lowest-index trap if an item trapped.
 
 **Outcome codes.** An operation that can park or find nothing to do returns a `uint32`:
 

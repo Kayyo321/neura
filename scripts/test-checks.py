@@ -768,6 +768,88 @@ def migration_images() -> None:
     same("migration images: counts", str(counts), "{'both': 1, 'neither': 1, 'one': 1, 'plain': 0, 'mapped': 0}")
     same("migration images: a program built at one revision only", problems[0],
          "c.nra: builds only at BASE: error: E0272")
+    same("migration images: source map records", str(module.source_map_records(smap)),
+         "[(0, 0, 'a.nra', 3, 9), (1, 2, 'a.nra', 4, 1)]")
+
+    # Listings: positions aside, a moved column is the same and a changed
+    # operation is not.
+    tree = "/s/tree/"
+    listing = ['neura.ir\n', 'symbols {\n',
+               '  %0 file "/s/tree/tests/a.nra" : void at "/s/tree/tests/a.nra":1:1\n',
+               '  %1 function "f" : bool owner=%0 parameters=[%2] defined @tag([13u, "Pure", [], '
+               'span("/s/tree/tests/a.nra":3:1+5)]) at "/s/tree/tests/a.nra":4:1\n',
+               '  %2 parameter "x" : bool owner=%1 at "/s/tree/tests/a.nra":4:18\n', '}\n',
+               'body %1 {\n', '  return : void at "/s/tree/tests/a.nra":4:31\n', '    operands {\n',
+               '      not : bool at "/s/tree/tests/a.nra":4:31\n', '        operands {\n',
+               '          load %2 : bool at "/s/tree/tests/a.nra":4:35\n', '        }\n', '    }\n', '}\n']
+    moved = [line.replace(":4:35", ":4:32").replace(":3:1+5", ":2:1+5") for line in listing]
+    changed = [line.replace("not : bool", "negate : bool") for line in listing]
+    digest = lambda lines: module.listing_digest(lines, tree)
+    same("migration listings: a moved column", str(digest(listing) == digest(moved)), "True")
+    same("migration listings: a changed operation", str(digest(listing) == digest(changed)), "False")
+    same("migration listings: an anonymous class's position",
+         module.without_positions('  %4 class "class(x)@a.nra:3:9" : class(x)@a.nra:3:9#4 @class.anonymous([false, '
+                                  '"class(x)@a.nra:3:9", span("/s/tree/a.nra":3:9+1)]) at "/s/tree/a.nra":3:9', tree),
+         '  %4 class "class(x)@a.nra" : class(x)@a.nra#4 @class.anonymous([false, "class(x)@a.nra", span()])')
+    # A string literal is program text, even where it reads like a position.
+    literal = lambda text: f'      string "made at @a.nra:{text} and at \\"a.nra\\":{text}" : string at "/s/tree/a.nra":4:24'
+    same("migration listings: a position in a string literal",
+         str(digest([literal("1:2")]) == digest([literal("3:4")])), "False")
+    same("migration listings: a string literal kept", module.without_positions(literal("1:2"), tree),
+         '      string "made at @a.nra:1:2 and at \\"a.nra\\":1:2" : string')
+    # Symbols are named after their owners, so a renumbering is no difference.
+    renumbered = [line.replace("%2", "%3") for line in listing]
+    same("migration listings: a renumbered symbol", str(module.explain(
+        module.Listing(listing, tree), module.Listing(renumbered, tree), {}, set())), "([], 0)")
+    problems, _ = module.explain(module.Listing(listing, tree), module.Listing(changed, tree), {}, set())
+    same("migration listings: a difference by source line", "\n".join(problems),
+         "tests/a.nra:4: body file 'tests/a.nra' / function 'f': BASE not : bool\n"
+         "tests/a.nra:4: body file 'tests/a.nra' / function 'f': TIP negate : bool")
+    same("migration listings: an expected site", str(module.explain(
+        module.Listing(listing, tree), module.Listing(changed, tree), {}, {("tests/a.nra", 4)})), "([], 2)")
+    # The order of the symbols and the tables after the bodies count too.
+    swapped = listing[:3] + [listing[4], listing[3]] + listing[5:]
+    problems, _ = module.explain(module.Listing(listing, tree), module.Listing(swapped, tree), {}, set())
+    same("migration listings: symbols in another order", str([line.split(": ")[1] for line in problems]),
+         "['order of symbols', 'order of symbols']")
+    tables = lambda state: listing + ["nil_results {\n", f'  result %1 {state} at "/s/tree/tests/a.nra":4:31\n',
+                                      "}\n"]
+    problems, _ = module.explain(module.Listing(tables("unknown"), tree), module.Listing(tables("maybe_nil"), tree),
+                                 {}, set())
+    same("migration listings: a changed table", str([line.split(": ")[:2] for line in problems]),
+         "[['tests/a.nra:4', 'table nil_results'], ['tests/a.nra:4', 'table nil_results']]")
+    # BASE lines move to TIP by the diff: a line inserted above line 4.
+    hunks = module.diff_hunks("diff --git a/tests/a.nra b/tests/a.nra\n--- a/tests/a.nra\n+++ b/tests/a.nra\n"
+                              "@@ -2,0 +3 @@\n+// added\n@@ -9 +10,2 @@\n-x\n+y\n+z\n")
+    same("migration listings: diff hunks", str(hunks), "{'tests/a.nra': [(2, 0, 3, 1), (9, 1, 10, 2)]}")
+    same("migration listings: changed lines", str(module.sites_of(hunks)),
+         "[('tests/a.nra', 3), ('tests/a.nra', 10), ('tests/a.nra', 11)]")
+    line_map = module.LineMap(hunks["tests/a.nra"])
+    same("migration listings: lines moved to TIP",
+         str([list(line_map.lines(line)) for line in (1, 4, 9, 12)]), "[[1], [5], [10, 11], [14]]")
+    # Sites: a body extent runs from its tags to its last operation, and the
+    # source map's block starts make it live.
+    spans, declared = module.extents(listing, tree, {"tests/a.nra"})
+    same("migration listings: a body's extent", str(spans), "[('tests/a.nra', 3, 4)]")
+    live = module.live_extents(spans, [(0, 0, "a.nra", 4, 31)])
+    same("migration listings: sites", str(module.site_report(
+        [("tests/a.nra", 3), ("tests/a.nra", 1), ("tests/a.nra", 9)], set(spans), declared, live)),
+        "([('tests/a.nra', 3)], [], [('tests/a.nra', 1), ('tests/a.nra', 9)])")
+    # A module's body holds its members' initializers: each of its lines is
+    # an extent, so a line between them is in no body.
+    module_listing = ['symbols {\n', '  %5 module "M" : M#5 at "/s/tree/tests/a.nra":10:1\n', '}\n', 'body %5 {\n',
+                      '  store %6 : void at "/s/tree/tests/a.nra":11:5\n',
+                      '  store %7 : void at "/s/tree/tests/a.nra":13:5\n', '}\n']
+    module_spans, module_declared = module.extents(module_listing, tree, {"tests/a.nra"})
+    same("migration listings: a module's body", str(module.site_report(
+        [("tests/a.nra", 11), ("tests/a.nra", 12)], set(module_spans), module_declared,
+        module.live_extents(module_spans, [(0, 0, "a.nra", 11, 5)]))),
+        "([('tests/a.nra', 11)], [], [('tests/a.nra', 12)])")
+    same("migration listings: a body no image holds", str(module.site_report(
+        [("tests/a.nra", 3)], set(spans), declared, set())), "([], [('tests/a.nra', 3)], [])")
+    same("migration listings: library modules", str((module.pascal("utf8-reader"),
+                                                     module.module_path("Std.Io.Utf8Reader"))),
+         "('Utf8Reader', 'std/io/utf8-reader.nra')")
 
 
 def migrate_reading() -> None:
