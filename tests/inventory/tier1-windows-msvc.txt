@@ -72,6 +72,11 @@ desktop-app
 desktop-native-child
 desktop-package
 desktop-shell
+diagnostics-fix-choose
+diagnostics-fix-library
+diagnostics-fix-options
+diagnostics-fix-report
+diagnostics-fix-retired
 diagnostics-unit-edits
 diagnostics-unit-render
 diagnostics-unit-sink
