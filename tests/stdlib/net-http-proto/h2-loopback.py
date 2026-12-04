@@ -54,18 +54,17 @@ def serve(listener, context, case, release):
         if case in {"handshake-timeout", "cancel-connect"}:
             assert release.wait(10), "harness did not release silent peer"
             return
-        # In wrong-alpn the client finishes its handshake, sees that h2 was not selected, sends close_notify and
-        # closes without reading the rest (TLS 1.3 session tickets the server writes after the client's Finished).
-        # Closing a socket with unread data resets the connection, so the server's ticket write or its read can
-        # fail with a reset (Windows reports it as WinError 10053, ConnectionAbortedError): that only means the
-        # client left. The case's checks are the client's result (h2.alpn) and that no preface arrived; a clean
-        # end must be a close_notify (ragged EOFs are not suppressed for this case).
-        left = (ConnectionAbortedError, ConnectionResetError) if case == "wrong-alpn" else ()
         try:
-            connection = context.wrap_socket(accepted, server_side=True,
-                                              suppress_ragged_eofs=case != "wrong-alpn")
-        except left:
-            return
+            connection = context.wrap_socket(accepted, server_side=True)
+        except (ConnectionError, ssl.SSLEOFError):
+            # In these cases the client ends the connection itself, as soon as it has seen the certificate or the
+            # protocol the server chose. Its handshake can be complete while this end is still finishing its own
+            # (sending session tickets), and it closes without a TLS shutdown; on Windows the close then reaches
+            # this end as an aborted connection or as an end of stream under the handshake. No preface was read
+            # then either; what the client reported is checked by the caller.
+            if case in {"wrong-hostname", "untrusted", "default-trust", "wrong-alpn"}:
+                return
+            raise
         except ssl.SSLError:
             if case in {"wrong-hostname", "untrusted", "default-trust"}:
                 return
@@ -75,9 +74,12 @@ def serve(listener, context, case, release):
                 raise AssertionError("unverified connection completed")
             if case == "wrong-alpn":
                 try:
-                    assert connection.recv(1) == b"", "preface sent without h2 ALPN"
-                except left:
-                    pass
+                    received = connection.recv(1)
+                except (ConnectionError, ssl.SSLEOFError):
+                    # The client's close reached this end as a reset, or as an end of stream without a TLS
+                    # shutdown, with nothing read before it.
+                    received = b""
+                assert received == b"", "preface sent without h2 ALPN"
                 return
             assert connection.selected_alpn_protocol() == "h2"
             assert receive_exact(connection, 24) == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
