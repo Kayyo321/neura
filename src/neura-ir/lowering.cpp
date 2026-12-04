@@ -50,10 +50,28 @@
 #include <set>
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace neura {
 namespace {
+
+// Called with each expression that lowering lowers; set only by tests
+// (set_lowering_probe_for_testing), to report retired forms without a
+// language rule. In every product run it is null, and the cost of the hook
+// is the test at the start of Lowering::expression: one load of this plain
+// pointer and one branch, with no virtual call and no allocation. It is in
+// lowering only; nothing in the optimizer, the converter, the JIT or the
+// runtime reads it.
+void (*lowering_probe)(const Expr& expr) = nullptr;
+
+// Retired forms in source order: lowering visits some bodies late (generic
+// instances), so the order it reported them in is not the reader's.
+void sort_by_source(std::vector<Diagnostic>& diagnostics) {
+    std::ranges::stable_sort(diagnostics, [](const Diagnostic& a, const Diagnostic& b) {
+        return std::tie(a.span.file, a.span.offset) < std::tie(b.span.file, b.span.offset);
+    });
+}
 
 using Names = std::map<std::string, SymbolId, std::less<>>;
 using Substitution = std::map<SymbolId, IrType>;
@@ -3547,8 +3565,13 @@ IrNode Lowering::binary(const Expr& expr, Context& context, const IrType* expect
             right = value(rhs, context, &left.type);
         }
     }
-    if (!comparison)
-        return arithmetic(op, expr.span, std::move(left), std::move(right));
+    if (!comparison) {
+        // Checked as a binary operation, then a string `+` joins as one
+        // string join tree.
+        auto result = arithmetic(op, expr.span, std::move(left), std::move(right));
+        if (result.type.kind == TypeKind::String) return concatenate_text(std::move(result.operands), expr.span);
+        return result;
+    }
     if (!comparable(program_, receiver_type(left.type), op))
         throw Diagnostic(expr.span, "operator '" + op + "' is not defined for " + describe(left.type))
             .with_code("E0413");
@@ -3889,18 +3912,27 @@ bool Lowering::lowers_to_text(const Expr& syntax, Context& context) {
     }
 }
 
-// The text of `operands` in order. Adjacent string constants fold at
+// The text of `operands` in order. A string join tree, any nesting of
+// string `+` and string `..` with or without parentheses, is one join
+// (docs/lang/CoreLanguage.md, String chains): an operand that is itself a
+// join gives its operands in place, so every leaf is evaluated, left to
+// right, before the one allocation. Adjacent string constants fold at
 // compile time; two or more operands left after folding are one
-// `concat text` (NeuraIR 1.15), which allocates once.
+// `concat text` (NeuraIR 1.15).
 IrNode Lowering::concatenate_text(std::vector<IrNode> operands, const Span& span) {
     std::vector<IrNode> folded;
-    for (auto& operand : operands) {
+    const auto append = [&](const auto& self, IrNode operand) -> void {
+        if (operand.op == IrOp::ConcatText) {
+            for (auto& inner : operand.operands) self(self, std::move(inner));
+            return;
+        }
         if (operand.op == IrOp::String && !folded.empty() && folded.back().op == IrOp::String) {
             folded.back().text += operand.text;
-            continue;
+            return;
         }
         folded.push_back(std::move(operand));
-    }
+    };
+    for (auto& operand : operands) append(append, std::move(operand));
     if (folded.size() == 1) return std::move(folded.front());
     auto result = node(IrOp::ConcatText, span, string_type);
     result.operands = std::move(folded);
@@ -3939,6 +3971,7 @@ IrNode Lowering::concatenation_assignment(const Statement& stmt, Context& contex
 
 IrNode Lowering::expression(const Expr& expr, Context& context, const IrType* expected, bool call_argument,
                             ValueUse use) {
+    if (lowering_probe) lowering_probe(expr);
     if (expr.kind == ExprKind::Binary && expr.text == "!==") {
         // docs/design/Expressions030.md, Value inequality: `a !== b` is
         // `!(a === b)`, lowered as that form so it builds the same image.
@@ -4986,6 +5019,10 @@ IrNode Lowering::statement(const Statement& stmt, Context& context) {
             const auto op = stmt.assignment_operator.substr(0, stmt.assignment_operator.size() - 1);
             auto right = value(stmt.expressions[1], context, is_shift(op) ? nullptr : &destination.type);
             auto source = arithmetic(op, stmt.span, read_place(destination, context), std::move(right));
+            // `place += text` appends as `place ..= text` does: the old
+            // value, then the right operands, then one join.
+            if (source.type.kind == TypeKind::String)
+                source = concatenate_text(std::move(source.operands), stmt.span);
             result.body.push_back(store_place(std::move(destination), std::move(source), stmt.span));
             return result;
         }
@@ -6131,9 +6168,15 @@ IrProgram Lowering::run(const std::vector<ParsedFile>& files, LinkedImports link
         }
     }
     analyze_nil_references(program_, linked_bodies);
+    // Warnings that #Deny made errors, and the retired forms reported on the
+    // way (report_retired_form), end lowering here: a program with either is
+    // never returned.
     if (auto* sink = DiagnosticSink::current()) {
         sink->deduplicate(warning_mark);
         auto errors = sink->take_errors(warning_mark);
+        auto deferred = sink->take_deferred(warning_mark);
+        sort_by_source(deferred);
+        errors.insert(errors.end(), std::make_move_iterator(deferred.begin()), std::make_move_iterator(deferred.end()));
         if (!errors.empty()) {
             auto error = std::move(errors.front());
             for (std::size_t index = 1; index < errors.size(); ++index) error.also(std::move(errors[index]));
@@ -6607,9 +6650,32 @@ IrProgram lower(const std::vector<ParsedFile>& files) {
 }
 
 IrProgram lower(const std::vector<ParsedFile>& files, LinkedImports linked, std::size_t proof_fuel) {
-    auto program = Lowering{}.run(files, std::move(linked), proof_fuel);
-    insert_polls(program);
-    return program;
+    auto* sink = DiagnosticSink::current();
+    const auto mark = sink ? sink->size() : 0;
+    try {
+        auto program = Lowering{}.run(files, std::move(linked), proof_fuel);
+        insert_polls(program);
+        return program;
+    } catch (const MissingPrimitiveWrapper&) {
+        // The source loader adds the wrapper and lowers again, which reports
+        // the retired forms again.
+        throw;
+    } catch (Diagnostic& error) {
+        // An error that stops lowering carries the retired forms reported
+        // before it, each once and in source order after it, so that they
+        // are not lost and not printed again from the sink.
+        if (sink) {
+            sink->deduplicate(mark);
+            auto deferred = sink->take_deferred(mark);
+            sort_by_source(deferred);
+            for (auto& retired : deferred) error.also(std::move(retired));
+        }
+        throw;
+    }
+}
+
+void set_lowering_probe_for_testing(void (*probe)(const Expr& expr)) {
+    lowering_probe = probe;
 }
 
 IrProgram builtin_class_ir() {

@@ -47,6 +47,14 @@ struct DiagnosticSuggestion {
     Applicability applicability = Applicability::Unspecified;
 };
 
+inline bool same_suggestion(const DiagnosticSuggestion& a, const DiagnosticSuggestion& b) {
+    return a.applicability == b.applicability && a.message == b.message &&
+           std::ranges::equal(a.edits, b.edits, [](const DiagnosticEdit& x, const DiagnosticEdit& y) {
+               return x.span.file == y.span.file && x.span.offset == y.span.offset &&
+                      x.span.length == y.span.length && x.replacement == y.replacement;
+           });
+}
+
 // Everything a diagnostic carries beyond its primary span and message. A
 // diagnostic thrown as Diagnostic(span, message) has none of it, so that
 // construction stays as cheap as before for the speculative catches in the
@@ -71,6 +79,9 @@ struct DiagnosticData {
     // first error, so a caller that reads only what() and span sees the
     // same first error as before recovery existed.
     std::vector<Diagnostic> more;
+    // An error that a stage reported without stopping (report_retired_form):
+    // the stage goes on and throws it at its end.
+    bool deferred = false;
 };
 
 class Diagnostic : public std::runtime_error {
@@ -139,6 +150,8 @@ public:
     const DiagnosticData* data() const { return data_.get(); }
     std::string_view code() const { return data_ ? std::string_view(data_->code) : std::string_view{}; }
     Severity severity() const { return data_ ? data_->severity : Severity::Error; }
+    // Whether the error was reported by a stage that went on (report_retired_form).
+    bool deferred() const { return data_ && data_->deferred; }
     std::string_view name() const { return data_ ? std::string_view(data_->name) : std::string_view{}; }
     // A structured argument, or null.
     const std::string* argument(std::string_view key) const {
@@ -195,30 +208,42 @@ public:
     }
     void clear() { entries_.clear(); }
     // Removes and returns the entries at or after `from` whose severity is
-    // Error (warnings that a #Deny tag made errors), in order.
+    // Error (warnings that a #Deny tag made errors), in order. Deferred
+    // errors stay: only the end of the stage that reported them takes them.
     std::vector<Diagnostic> take_errors(std::size_t from) {
-        std::vector<Diagnostic> errors;
-        std::vector<Diagnostic> kept;
-        for (std::size_t i = from; i < entries_.size(); ++i)
-            (entries_[i].severity() == Severity::Error ? errors : kept).push_back(std::move(entries_[i]));
-        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(std::min(from, entries_.size())), entries_.end());
-        for (auto& entry : kept) entries_.push_back(std::move(entry));
-        return errors;
+        return take(from, [](const Diagnostic& entry) {
+            return entry.severity() == Severity::Error && !entry.deferred();
+        });
+    }
+    // Removes and returns the deferred errors at or after `from`, in order.
+    std::vector<Diagnostic> take_deferred(std::size_t from) {
+        return take(from, [](const Diagnostic& entry) { return entry.deferred(); });
     }
     // Removes the entries at or after `from` that repeat an earlier entry at
     // or after `from`: the same severity, code, location, and message. A
-    // construct that a stage lowers twice reports its warnings once.
+    // construct that a stage lowers twice reports its warnings once. The
+    // entry kept gains the fixes of a repeat that differ from its own.
     void deduplicate(std::size_t from) {
         std::vector<Diagnostic> kept;
         for (std::size_t i = from; i < entries_.size(); ++i) {
             const auto& entry = entries_[i];
             bool repeated = false;
-            for (const auto& earlier : kept) {
+            for (auto& earlier : kept) {
                 repeated = earlier.severity() == entry.severity() && earlier.code() == entry.code() &&
                            earlier.span.file == entry.span.file && earlier.span.offset == entry.span.offset &&
                            earlier.span.length == entry.span.length &&
                            std::string_view(earlier.what()) == entry.what();
-                if (repeated) break;
+                if (!repeated) continue;
+                // A site reported again with a different fix, such as a
+                // generic body lowered for two instances, keeps both fixes,
+                // so that check --fix sees that they differ.
+                if (entry.data())
+                    for (const auto& suggestion : entry.data()->suggestions)
+                        if (!earlier.data() || std::ranges::none_of(earlier.data()->suggestions, [&](const auto& other) {
+                                return same_suggestion(other, suggestion);
+                            }))
+                            earlier.edit().suggestions.push_back(suggestion);
+                break;
             }
             if (!repeated) kept.push_back(entry);
         }
@@ -233,12 +258,47 @@ public:
     }
 
 private:
+    template <class Predicate>
+    std::vector<Diagnostic> take(std::size_t from, Predicate taken) {
+        std::vector<Diagnostic> result;
+        std::vector<Diagnostic> kept;
+        for (std::size_t i = from; i < entries_.size(); ++i)
+            (taken(entries_[i]) ? result : kept).push_back(std::move(entries_[i]));
+        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(std::min(from, entries_.size())), entries_.end());
+        for (auto& entry : kept) entries_.push_back(std::move(entry));
+        return result;
+    }
+
     std::vector<Diagnostic> entries_;
 };
 
 // Reports a warning to the installed sink, if any.
 inline void report_warning(Diagnostic diagnostic) {
     if (auto* sink = DiagnosticSink::current()) sink->report(std::move(diagnostic));
+}
+
+// Reports the use of a retired form: an error that does not stop the stage,
+// so that one run reports every site (and `check --fix` fixes them in one
+// round). The caller goes on and lowers the form with its old meaning; it
+// never substitutes a placeholder. The stage that installed the sink throws
+// every deferred error at its end, so a program with one is never
+// returned: lowering throws instead of producing a program, and no later
+// stage sees it. With no sink installed, the error is thrown at once, as
+// any other error.
+//
+// A path that lowering abandons discards what it reported only when it
+// runs under SpeculativeDiagnostics; every place in lowering that catches
+// an error and goes on does (the others rethrow, which ends lowering). So
+// a form that is retired whatever its types are may be reported wherever
+// lowering meets it, but a typed report (one whose diagnosis or fix
+// depends on a type that lowering computes) may be made only where the
+// types are final for the path that is kept.
+inline void report_retired_form(Diagnostic diagnostic) {
+    diagnostic.edit().severity = Severity::Error;
+    diagnostic.edit().deferred = true;
+    auto* sink = DiagnosticSink::current();
+    if (!sink) throw diagnostic;
+    sink->report(std::move(diagnostic));
 }
 
 // Installs `sink` for this thread for the guard's lifetime.

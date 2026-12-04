@@ -295,6 +295,7 @@ const char* usage_text() {
            "       neura capabilities --json\n"
            "       neura rename [-I source-root] <file.nra> <line>:<column> <new-name>\n"
            "       neura check [-I source-root] [--task-safety | --fix | --show-derived[=Name]] <file.nra>...\n"
+           "       neura check --fix --syntax-only [--dry-run] [--fix-only=CODE,...] --stdin-filepath <name>\n"
            "       neura prove [-I source-root] [--proof-fuel N] <file.nra>... | <file.nir>\n"
            "       neura docs <file.nra>... [-o <file.json>]\n"
            "       neura docs --doxygen <file.nra>\n"
@@ -423,7 +424,10 @@ const char* usage_text() {
            "  -W<name>, -Wno-<name>    enable or disable the warning <name>\n"
            "  -Werror                  report every warning as an error\n"
            "  --warn-library           also report warnings in the standard library\n"
-           "  --fix                    (check) apply machine-applicable suggestions to the source files\n";
+           "  --fix                    (check) apply machine-applicable suggestions to the source files\n"
+           "  --fix-only=CODE,...      (check --fix) apply only the suggestions of these codes\n"
+           "  --dry-run                (check --fix) print the edits instead of writing them\n"
+           "  --fix-library            (check --fix) also edit this source tree's own stdlib/\n";
 }
 
 } // namespace neura::tool
