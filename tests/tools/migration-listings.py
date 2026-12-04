@@ -27,6 +27,7 @@ Usage: migration-listings.py <neura>
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import os
 import subprocess
@@ -166,7 +167,26 @@ def run(repository: Path, base: str, tip: str, *extra: str,
     return result.returncode, result.stdout + result.stderr
 
 
+def checker_module():
+    """The checker as a module, for the functions a host cannot exercise."""
+    specification = importlib.util.spec_from_file_location("check_migration_images", CHECKER)
+    module = importlib.util.module_from_spec(specification)
+    sys.modules[specification.name] = module
+    specification.loader.exec_module(module)
+    return module
+
+
 def main() -> int:
+    # A listing writes '/' in its paths on every host; the tree's own path has
+    # the host's separator. Both hosts' forms are checked on every host.
+    relative = checker_module().relative
+    check("paths: a tree written with the host's separator on Windows",
+          relative("C:/work/tree/tests/program.nra", "C:\\work\\tree\\") == "tests/program.nra")
+    check("paths: a tree written with '/'",
+          relative("/work/tree/tests/program.nra", "/work/tree/") == "tests/program.nra")
+    check("paths: a file outside the tree keeps its path",
+          relative("C:/other/program.nra", "C:\\work\\tree\\") == "C:/other/program.nra")
+
     with tempfile.TemporaryDirectory(prefix="migration-listings-", dir=Path.cwd()) as scratch:
         repository = Path(scratch) / "repository"
         repository.mkdir()

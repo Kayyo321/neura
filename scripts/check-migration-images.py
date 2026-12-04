@@ -263,10 +263,16 @@ def without_positions(line: str, tree: str) -> str:
 
 
 def relative(path: str, tree: str) -> str:
-    """A path of a listing relative to the tree, with '/' between its parts."""
-    if tree and path.startswith(tree):
+    """A path of a listing relative to the tree, with '/' between its parts.
+
+    A listing writes '/' in its paths on every host, and the tree's own path
+    has the host's separator, so the two are compared with '/' in both. On
+    Windows the comparison ignores case, as the file system does."""
+    path = path.replace("\\", "/")
+    tree = tree.replace("\\", "/")
+    if tree and (path.startswith(tree) or (os.name == "nt" and path.lower().startswith(tree.lower()))):
         path = path[len(tree):]
-    return path.replace("\\", "/")
+    return path
 
 
 def span_of(line: str, tree: str) -> tuple[str, int] | None:
