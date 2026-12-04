@@ -74,6 +74,11 @@ decompiler-behavior-scalar-equivalence
 decompiler-behavior-trace-replay
 decompiler-lift
 decompiler-lossless
+diagnostics-fix-choose
+diagnostics-fix-library
+diagnostics-fix-options
+diagnostics-fix-report
+diagnostics-fix-retired
 diagnostics-unit-edits
 diagnostics-unit-render
 diagnostics-unit-sink

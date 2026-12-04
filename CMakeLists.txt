@@ -904,6 +904,7 @@ if(NEURA_SDK)
 # diagnostics.
 add_library(neura_cli_sdk STATIC
     src/cli/commands_compile.cpp
+    src/cli/fix.cpp
     src/cli/commands_test.cpp
     src/cli/driver_sdk.cpp
 )
@@ -2092,6 +2093,14 @@ if(BUILD_TESTING AND NEURA_SDK)
     neura_target_defaults(neura_diagnostic_tests)
     foreach(suite IN ITEMS sink source-map render width edits)
         add_test(NAME diagnostics-unit-${suite} COMMAND neura_diagnostic_tests ${suite})
+    endforeach()
+    # The fix-it machinery through the compiler's own commands: lowering goes
+    # on after a retired form, and check --fix applies what it reports.
+    add_executable(neura_fix_tests tests/diagnostics/fix_tests.cpp)
+    target_link_libraries(neura_fix_tests PRIVATE neura_cli_sdk)
+    neura_target_defaults(neura_fix_tests)
+    foreach(suite IN ITEMS retired choose library report options)
+        add_test(NAME diagnostics-fix-${suite} COMMAND neura_fix_tests ${suite})
     endforeach()
     file(GLOB neura_ui_areas CONFIGURE_DEPENDS LIST_DIRECTORIES true "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/*")
     foreach(area_dir IN LISTS neura_ui_areas)
