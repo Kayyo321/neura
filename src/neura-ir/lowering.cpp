@@ -331,6 +331,9 @@ private:
         bool native_boundary = false;
     };
     std::optional<ExpectedOrigin> expected_origin_;
+    // The result type's origin for the arms of a returned conditional,
+    // which conditional() passes on to each arm.
+    std::optional<ExpectedOrigin> returned_origin_;
     // The origin that value() received for a `new` expression it lowers.
     std::optional<std::pair<const Expr*, ExpectedOrigin>> new_origin_;
     // The list literals and ranges that a `new` initializes (Storage030.md,
@@ -3585,21 +3588,33 @@ IrNode Lowering::binary(const Expr& expr, Context& context, const IrType* expect
 
 IrNode Lowering::conditional(const Expr& expr, Context& context, const IrType* expected, bool call_argument,
                              ValueUse use) {
+    // Taken before the condition, which may hold a conditional of its own.
+    const auto origin = std::exchange(returned_origin_, std::nullopt);
     auto condition = condition_value(expr.operands[0], context);
     const auto& yes = expr.operands[1];
     const auto& no = expr.operands[2];
     auto result = node(IrOp::SelectValue, expr.span);
     result.operands.push_back(std::move(condition));
     const auto* required = use == ValueUse::Ordinary ? expected : nullptr;
+    // Each arm of a returned conditional is checked against the result type
+    // with that type's label, as a returned value is; a nested conditional
+    // passes it on to its own arms.
+    const auto label_arm = [&](const Expr& arm) {
+        if (!origin || !required) return;
+        expected_origin_ = origin;
+        if (arm.kind == ExprKind::Conditional) returned_origin_ = origin;
+    };
     if (!required && ((contextual_number(yes) && !contextual_number(no)) || yes.kind == ExprKind::Nil)) {
         auto when_false = value(no, context, expected, false, use);
         result.type = when_false.type;
         result.body.push_back(value(yes, context, &result.type));
         result.alternative.push_back(std::move(when_false));
     } else {
+        label_arm(yes);
         auto when_true = value(yes, context, expected, call_argument, use);
         result.type = required ? *required : when_true.type;
         result.body.push_back(std::move(when_true));
+        label_arm(no);
         result.alternative.push_back(value(no, context, &result.type, call_argument && expected));
     }
     return result;
@@ -5100,10 +5115,13 @@ IrNode Lowering::statement(const Statement& stmt, Context& context) {
                 const auto* function = entries_[context.function].declaration;
                 expected_origin_ = ExpectedOrigin{result_span->second, "expected because of this result type",
                                                   function && function->type ? &*function->type : nullptr};
+                if (stmt.expressions.front().kind == ExprKind::Conditional) returned_origin_ = expected_origin_;
             }
             result.operands.push_back(value(stmt.expressions.front(), context, &expected));
+            // A returned conditional is reported at the whole statement.
+            const bool conditional = stmt.expressions.front().kind == ExprKind::Conditional;
             if (scope_bound(result.operands.back().type))
-                throw Diagnostic(result.operands.back().span,
+                throw Diagnostic(conditional ? stmt.span : result.operands.back().span,
                                  "a value of type " + describe(result.operands.back().type) +
                                  " cannot leave its scope: it cannot be returned from a function").with_code("E0605");
         }
