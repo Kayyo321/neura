@@ -2674,11 +2674,12 @@ NEURA_TEST(nir, a_library_copy_without_its_metadata_is_refused_at_any_format_ver
         "std/collections/sorting.nra",        // binding.last, kernel.binding, overload group, Pure, ThreadSafe, Since
         "std/digest/crc32.nra",               // Final, NoDiscard
         "std/text/scalars.nra",               // Inline
-        "std/ui/internal/host.nra",           // Internal
-        "std/reflect/core/memory-layout.nra", // class.record, generated, parameter.default, Immutable
+        "std/ui/internal/host.nra",           // host binding, Internal
         "std/crypto/internal/aes.nra",        // binding.last, whose removal the verifier refuses
         "std/net/internal/sockets.nra",       // nothing to remove: written at 1.3 as it is
-        // The kinds that no file written below 1.6 holds.
+        // The kinds that no file written below 1.6 holds. A record is one of
+        // them: its generated text member joins strings, which is format 1.15.
+        "std/reflect/core/memory-layout.nra", // class.record, generated, parameter.default, Immutable
         "std/concurrent/timer.nra",           // host binding, Hidden
         "std/crypto/asymmetric/x25519.nra",   // static.implements
         "std/net/tcp-listener.nra",           // accessor.get, accessor.set, accessor.of
@@ -2689,7 +2690,7 @@ NEURA_TEST(nir, a_library_copy_without_its_metadata_is_refused_at_any_format_ver
         "std/ui/controls.nra",                // ui.factory
         "std/crypto/token/jws.nra",           // Sealed
     };
-    const std::set<std::string> below_1_6(relative.begin(), relative.begin() + 6);
+    const std::set<std::string> below_1_6(relative.begin(), relative.begin() + 5);
     const char* variable = std::getenv("NEURA_NIR_STRIP_LIBRARY");
     const bool whole = variable && std::string(variable) == "1";
     if (whole) {
@@ -2744,6 +2745,7 @@ NEURA_TEST(nir, a_library_copy_without_its_metadata_is_refused_at_any_format_ver
         }
         ++cases;
         const auto minor = written_minor(all);
+        if (whole) std::cout << "nir strip: " << name << ": written at 1." << minor << " without its metadata\n";
         if (!whole && below_1_6.contains(name))
             check(minor < 6, name + " without any metadata is written at 1." + std::to_string(minor));
         judge(name + " without any metadata (format 1." + std::to_string(minor) + ")", message, removed);
