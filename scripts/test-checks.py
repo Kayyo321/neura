@@ -20,6 +20,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import re
 import struct
 import subprocess
@@ -625,6 +626,102 @@ def windows_binaries() -> None:
         same("Windows core closure: identifies the unexpected object", str(unexpected in output.getvalue()), "True")
 
 
+def emsdk() -> None:
+    """check-emsdk.py reads the compiler from standard output only (a first run of emcc writes an INFO line to
+    standard error first)."""
+    if sys.platform == "win32":
+        print("SKIP check-emsdk cases: they use sh stand-ins for emcc")
+        return
+    check = load_script("check-emsdk")
+    revision = "777e6e5db7b4990bcaeb1b9998ed642cc84e6629"
+    version_line = f"emcc (Emscripten gcc/clang-like replacement + linker emulating GNU ld) 7.0.0 ({revision})"
+    with tempfile.TemporaryDirectory() as directory:
+        emsdk_dir = Path(directory)
+        emcc = emsdk_dir / "upstream/emscripten/emcc"
+        emcc.parent.mkdir(parents=True)
+
+        def stand_in(body: str) -> None:
+            emcc.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+            emcc.chmod(0o755)
+
+        def identity() -> str:
+            try:
+                return ", ".join(check.compiler_identity(emcc))
+            except ValueError as error:
+                return f"refused: {error}"
+
+        stand_in(f"echo 'shared:INFO: (Emscripten: Running sanity checks)' >&2\necho '{version_line}'\n")
+        same("emcc: an INFO line on stderr before the version on stdout", identity(), f"7.0.0, {revision}")
+        stand_in(f"echo '{version_line}'\n")
+        same("emcc: the version alone", identity(), f"7.0.0, {revision}")
+        stand_in("echo 'shared:INFO: (Emscripten: Running sanity checks)' >&2\n")
+        refused = identity()
+        same("emcc: no version on stdout is refused", str(refused.startswith("refused: could not read the compiler")), "True")
+        same("emcc: the refusal carries the standard error",
+             str("shared:INFO: (Emscripten: Running sanity checks)" in refused), "True")
+        stand_in(f"echo '{version_line}'\necho 'shared:ERROR: broken' >&2\nexit 3\n")
+        failed = identity()
+        same("emcc: a version line from an emcc that exits nonzero is refused",
+             str(failed.startswith("refused:") and "exit 3" in failed and "shared:ERROR: broken" in failed), "True")
+        stand_in("echo 'emcc something 7.0.0 (not-a-revision)'\n")
+        same("emcc: a malformed revision is refused", str(identity().startswith("refused:")), "True")
+        # The whole script: the stand-in's compiler passes, so the first mismatch is the SDK revision of the
+        # temporary checkout, not an unreadable compiler.
+        stand_in(f"echo 'shared:INFO: (Emscripten: Running sanity checks)' >&2\necho '{version_line}'\n")
+        for command in (["git", "init", "-q"], ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                                "commit", "-q", "--allow-empty", "-m", "x"]):
+            subprocess.run(command, cwd=emsdk_dir, check=True, capture_output=True)
+        expect("check-emsdk: reads the compiler after an INFO line, then compares", [sys.executable,
+               str(SCRIPTS / "check-emsdk.py"), str(emsdk_dir)], "Emscripten sdk_revision: expected")
+        stand_in("echo 'shared:INFO: (Emscripten: Running sanity checks)' >&2\n")
+        # parser.error ends the script with status 2.
+        result = subprocess.run([sys.executable, str(SCRIPTS / "check-emsdk.py"), str(emsdk_dir)],
+                                capture_output=True, text=True, check=False)
+        same("check-emsdk: an emcc that names no version is refused with its stderr",
+             str(result.returncode == 2 and "could not verify" in result.stderr
+                 and "Running sanity checks" in result.stderr), "True")
+
+
+def web_media_types() -> None:
+    """The web checks' file hosts serve their modules with fixed media types, whatever the machine's tables say."""
+    import mimetypes
+
+    spec = importlib.util.spec_from_file_location("check_host", SCRIPTS.parent / "tests/wasm/check-host.py")
+    host = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host)
+    saved = dict(mimetypes.types_map)
+    try:
+        for extension in (".js", ".mjs", ".wasm", ".css", ".json", ".html"):
+            mimetypes.add_type("text/plain", extension)  # what a registry entry can do on Windows
+        same("web media types: a machine table that says text/plain",
+             ", ".join(host.Handler.guess_type(None, f"x{extension}") for extension in
+                       (".js", ".MJS", ".wasm", ".css", ".json", ".html")),
+             "text/javascript, text/javascript, application/wasm, text/css, application/json, text/html")
+    finally:
+        mimetypes.types_map.clear()
+        mimetypes.types_map.update(saved)
+
+
+def web_output_encoding() -> None:
+    """The web checks print a character a cp1252 console cannot encode without dying after the check passed."""
+    host_path = SCRIPTS.parent / "tests/wasm/check-host.py"
+    program = ("import importlib.util, sys\n"
+               f"spec = importlib.util.spec_from_file_location('check_host', {str(host_path)!r})\n"
+               "host = importlib.util.module_from_spec(spec); spec.loader.exec_module(host)\n"
+               "if sys.argv[1] == 'fixed': host.utf8_output()\n"
+               "print('Chromium: the front end called the server: status \\u2713')\n"
+               "print('page said \\u2713', file=sys.stderr)\n")
+    environment = dict(os.environ, PYTHONIOENCODING="cp1252")
+    results = {}
+    for mode in ("plain", "fixed"):
+        run = subprocess.run([sys.executable, "-c", program, mode], capture_output=True, env=environment)
+        results[mode] = (run.returncode, run.stdout.decode("utf-8", "replace").strip(), run.stderr.decode("utf-8", "replace"))
+    same("web output encoding: a cp1252 console without the fix (the control)", str(results["plain"][0] != 0), "True")
+    same("web output encoding: a cp1252 console with the fix",
+         f"{results['fixed'][0]} {results['fixed'][1]} | {'page said' in results['fixed'][2]}",
+         "0 Chromium: the front end called the server: status \u2713 | True")
+
+
 RULESET = {"name": "main", "target": "branch", "enforcement": "active", "bypass_actors": [],
            "rules": [{"type": "deletion"}, {"type": "pull_request", "parameters": {"required_approving_review_count": 0}}]}
 
@@ -1169,6 +1266,9 @@ def main() -> int:
     inventory("a shard that ran another shard's entry", "ran", "b: ran but was not selected", cases=passed, extra=shard)
     inventory_shards()
     windows_binaries()
+    emsdk()
+    web_media_types()
+    web_output_encoding()
 
     site("a site that follows the rules", {}, None)
     home("a missing file", 'src="assets/logo.png"', 'src="assets/none.png"', "site/assets/none.png does not exist")
