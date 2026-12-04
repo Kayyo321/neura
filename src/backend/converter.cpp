@@ -312,6 +312,11 @@ private:
     // empty text (a text word always names a live entry).
     Operand zero_word(std::uint32_t type, const Span& span);
     Values select_values(const IrNode& node);
+    // A select_value stored into a frame slot assigns the slot in each arm.
+    bool assigns_in_arms(const IrNode& select, const IrType& destination) const;
+    void assign_arms(std::uint32_t slot, const IrNode& select);
+    void assign_arm_tree(std::uint32_t slot, const IrNode& select, std::vector<const IrType*> fits,
+                         std::uint32_t join);
     Operand to_index(const Operand& index, const IrType& type, const Span& span);
     Operand receiver_value(const IrNode& node);
     SymbolId module_of(const IrNode& receiver) const;
@@ -2535,6 +2540,10 @@ void FunctionCompiler::statement(const IrNode& node) {
             return;
         }
         const auto slot = it->second;
+        if (assigns_in_arms(node.operands.front(), c_.symbol(node.symbol).type)) {
+            assign_arms(slot, node.operands.front());
+            return;
+        }
         auto value = fit_reference(values(node.operands.front()), c_.symbol(node.symbol).type);
         for (std::size_t i = 0; i < value.size(); ++i) assign(slot + static_cast<std::uint32_t>(i), value[i]);
         return;
@@ -2699,6 +2708,10 @@ void FunctionCompiler::store(const IrNode& node) {
         const auto kind = c_.symbol(destination.symbol).kind;
         if (kind == SymbolKind::Local || kind == SymbolKind::Parameter) {
             const auto slot = slots_.at(destination.symbol);
+            if (assigns_in_arms(source, destination.type)) {
+                assign_arms(slot, source);
+                return;
+            }
             auto value = values(source);
             for (std::size_t i = 0; i < value.size(); ++i) assign(slot + static_cast<std::uint32_t>(i), value[i]);
             return;
@@ -4497,6 +4510,53 @@ Values FunctionCompiler::select_values(const IrNode& node) {
     emit_arm(when_false, node.alternative.front());
     begin(join, node.span);
     return slot_values(result, types.size());
+}
+
+// A select_value that initializes or is stored into a local's (or a
+// parameter's) frame slots assigns those slots in each arm, as the same
+// body written as an `if` with an assignment in each arm does: the
+// condition, then the chosen arm, then the assignment, and one join after
+// the whole select, nested selects included. There is no result slot and no
+// copy. An arm reads the slot before the assignment, as before. Taken only
+// when each select's type is the destination's, so that no fit beyond each
+// arm's to its select is needed; every other store keeps select_values.
+bool FunctionCompiler::assigns_in_arms(const IrNode& select, const IrType& destination) const {
+    if (select.op != IrOp::SelectValue) return false;
+    if (select.type != destination) return false;
+    for (const auto* arms : {&select.body, &select.alternative}) {
+        if (arms->size() != 1) return false;
+        const auto& arm = arms->front();
+        if (arm.op == IrOp::SelectValue && !assigns_in_arms(arm, destination)) return false;
+    }
+    return true;
+}
+
+void FunctionCompiler::assign_arms(std::uint32_t slot, const IrNode& select) {
+    const auto join = new_block();
+    assign_arm_tree(slot, select, {}, join);
+    begin(join, select.span);
+}
+
+void FunctionCompiler::assign_arm_tree(std::uint32_t slot, const IrNode& select, std::vector<const IrType*> fits,
+                                       std::uint32_t join) {
+    auto condition = expression(select.operands.front());
+    const auto when_true = new_block();
+    const auto when_false = new_block();
+    branch(condition, when_true, when_false);
+    // Innermost first, as each select_value would have fitted its arm.
+    fits.insert(fits.begin(), &select.type);
+    for (const auto& [block, arm] : {std::pair{when_true, &select.body.front()}, {when_false, &select.alternative.front()}}) {
+        begin(block, arm->span);
+        if (arm->op == IrOp::SelectValue) {
+            assign_arm_tree(slot, *arm, fits, join);
+            continue;
+        }
+        auto value = values(*arm);
+        for (const auto* type : fits) value = fit_reference(std::move(value), *type);
+        for (std::size_t i = 0; i < value.size(); ++i) assign(slot + static_cast<std::uint32_t>(i), value[i]);
+        // An arm that left (a `?` that returned) has closed its block.
+        if (open()) jump(join);
+    }
 }
 
 // An enum value is its words: the variant's tag, then the words of each
