@@ -104,6 +104,7 @@ expressions-nil-table
 expressions-nil-warnings
 expressions-range-loop-stack
 expressions-string-joins
+expressions-returned-conditionals
 frontend
 hook-operations
 hook-references
@@ -374,6 +375,7 @@ stdlib-net-mesh
 stdlib-net-quic
 stdlib-net-resilience
 stdlib-net-rpc
+stdlib-net-rpc-deadline
 stdlib-net-socket
 stdlib-net-socket-ebpf
 stdlib-net-socket-mptcp

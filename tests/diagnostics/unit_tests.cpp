@@ -77,6 +77,29 @@ int sink_suite() {
             outer.commit();
         }
         CHECK(sink.size() == 3);
+        // A pinned report survives every enclosing region that discards; a
+        // region that discards all of its reports drops it too.
+        {
+            SpeculativeDiagnostics outer;
+            {
+                SpeculativeDiagnostics inner;
+                const auto from = sink.size();
+                report_warning(Diagnostic::warning(at("a.nra", 6, 1, 16, 1), "unused", "pinned"));
+                sink.pin(from);
+                report_warning(Diagnostic::warning(at("a.nra", 7, 1, 18, 1), "unused", "unpinned"));
+                CHECK(sink.size() == 5);
+            }
+            CHECK(sink.size() == 4);
+        }
+        CHECK(sink.size() == 4);
+        CHECK(std::string(sink.entries().at(3).what()) == "pinned");
+        {
+            SpeculativeDiagnostics retry(SpeculativeDiagnostics::Discard::All);
+            const auto from = sink.size();
+            report_warning(Diagnostic::warning(at("a.nra", 8, 1, 20, 1), "unused", "retried"));
+            sink.pin(from);
+        }
+        CHECK(sink.size() == 4);
     }
     CHECK(DiagnosticSink::current() == nullptr);
     CHECK(std::string(sink.entries().at(0).what()) == "kept");
