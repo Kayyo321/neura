@@ -411,6 +411,25 @@ neura(bare run --task-dump child-trap.bare.nvr)
 if(NOT bare_stderr MATCHES "\n    task 2  spawned at function [0-9]+ block [0-9]+  running\n        function [0-9]+ block [0-9]+\n")
     message(FATAL_ERROR "child-trap: the dump of a bare image names no function and block\n${bare_stderr}")
 endif()
+# A frame of a generated value member has no source line of its own: the
+# trap, the text dump and the JSON dump name the line of the nearest frame
+# that has one, as the caller's. Without a source map they name none.
+must("value-member-trap" build "${SOURCE_DIR}/tests/concurrency/value-member-trap.nra" -o value-member-trap.nvr)
+neura(member run --max-frames 64 --task-dump value-member-trap.nvr)
+if(NOT member_status STREQUAL "139" OR
+   NOT member_stderr MATCHES "\n  task 1  spawned at value-member-trap.nra:21:25  running\n      aggregate to_string called from value-member-trap.nra:14:24\n" OR
+   NOT member_stderr MATCHES "value-member-trap.nvr: trap: frame depth limit exceeded: [^\n]* block [0-9]+ called from value-member-trap.nra:14:24\n$")
+    message(FATAL_ERROR "value-member-trap: unexpected task dump or trap\n${member_stderr}")
+endif()
+neura(member_json run --max-frames 64 --task-dump=json value-member-trap.nvr)
+if(NOT member_json_stderr MATCHES "\"spawned_at\":\"value-member-trap.nra:21:25\",\"state\":\"running\",\"stack\":\\[\"aggregate to_string called from value-member-trap.nra:14:24\"")
+    message(FATAL_ERROR "value-member-trap: unexpected JSON task dump\n${member_json_stderr}")
+endif()
+must("value-member-trap bare" build --no-source-map "${SOURCE_DIR}/tests/concurrency/value-member-trap.nra" -o value-member-trap.bare.nvr)
+neura(member_bare run --max-frames 64 value-member-trap.bare.nvr)
+if(NOT member_bare_status STREQUAL "139" OR NOT member_bare_stderr MATCHES "trap: frame depth limit exceeded: [^\n]* block [0-9]+\n$")
+    message(FATAL_ERROR "value-member-trap without a source map\n${member_bare_stderr}")
+endif()
 # A trap inside a tier 2 region (an inline state operation that faults, after
 # which tier 1 runs the block again) writes one dump, at the trap's block,
 # exactly as tier 0 does: the dump is written when the fault becomes the

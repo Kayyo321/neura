@@ -8,6 +8,8 @@
 #include "integer.hpp"
 #include "law_program.hpp"
 #include "verifier.hpp"
+#include "util/diagnostic.hpp"
+#include "util/language_limits.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -27,8 +29,10 @@ constexpr std::string_view nil_summaries_tag = "NILS";
 constexpr std::string_view non_nil_uses_tag = "NNIL";
 constexpr std::uint32_t absent = 0xffffffffU;
 // Bounds the reader's recursion and that of the passes that later walk the
-// program, with room to spare under sanitizers.
-constexpr std::size_t max_depth = 1024;
+// program, with room to spare under sanitizers. The writer counts the same
+// levels (Writer::enter) and refuses what the reader would.
+constexpr std::size_t max_depth = limits::nir_nesting;
+static_assert(max_depth == 1024, "E0811's message names the limit");
 // The last operation tag of each minor version.
 constexpr std::uint8_t max_op_1_0 = static_cast<std::uint8_t>(IrOp::Discard);
 constexpr std::uint8_t max_op_1_1 = static_cast<std::uint8_t>(IrOp::Fail);
@@ -232,9 +236,28 @@ enum LinkFlag : std::uint8_t {
     HasAttributes = 32
 };
 
-// A program may load a standard library with named variants even when no
-// user declaration exposes them and no value member can observe their names.
-// Keep such programs at their earlier format minor.
+// Whether a standard library file of the program declares named payloads.
+// Linking compares a library file's payload names with the installed file's
+// in both directions, so a .nir that holds such a file carries them even when
+// nothing in the program could observe them.
+bool library_payload_names(const IrProgram& program) {
+    const auto& symbols = program.symbols;
+    for (const auto& item : symbols) {
+        if (item.payload_names.empty()) continue;
+        auto scope = item.owner;
+        for (std::size_t steps = 0; scope < symbols.size() && symbols[scope].kind != SymbolKind::File &&
+                                    steps < symbols.size();
+             ++steps)
+            scope = symbols[scope].owner;
+        if (scope < symbols.size() && !symbols[scope].library_path.empty()) return true;
+    }
+    return false;
+}
+
+// Whether a reader of the program could observe payload names: a user
+// declaration exposes a named variant, or a value member prints one. A
+// program whose named variants are in no library file and that nothing
+// observes keeps its earlier format minor.
 bool needs_payload_names(const IrProgram& program) {
     const auto& symbols = program.symbols;
     std::vector<std::vector<SymbolId>> children(symbols.size());
@@ -383,10 +406,6 @@ public:
                        (item.bound && mentions_any(*item.bound));
             }))
             version = std::max(version, nir_any_minor);
-        if (named_variants != 0 && version < nir_records_minor) {
-            if (needs_payload_names(program)) version = nir_records_minor;
-            else named_variants = 0;
-        }
         if (std::ranges::any_of(program.bodies, [](const IrBody& body) { return needs_lifetime_minor(body.instructions); }) ||
             std::ranges::any_of(program.symbols, [](const IrSymbol& item) {
                 return std::ranges::any_of(item.attributes, [](const IrAttribute& attribute) {
@@ -397,6 +416,14 @@ public:
         if (!program.laws.empty()) version = std::max(version, nir_laws_minor);
         if (!program.non_nil_uses.empty() || !program.nil_bindings.empty() || !program.nil_results.empty())
             version = std::max(version, nir_narrowing_minor);
+        // Payload names are written whenever the version can carry them. Below
+        // 1.13 they raise the version when a reader could observe them, and
+        // when a standard library file declares them, so that linking compares
+        // them with the installed file's.
+        if (named_variants != 0 && version < nir_records_minor) {
+            if (needs_payload_names(program) || library_payload_names(program)) version = nir_records_minor;
+            else named_variants = 0;
+        }
         polls_ = version >= 9;
         u16(version);
         count(files_.size());
@@ -408,15 +435,19 @@ public:
             symbol(item, version);
         }
         count(program.bodies.size());
+        // A node without a span (generated code) is reported at its owner,
+        // never at the last symbol written.
         for (const auto& body : program.bodies) {
             reference(body.owner);
-            nodes(body.instructions);
+            near_ = owner_span(program, body.owner);
+            nodes(body.instructions, 0);
         }
         if (version >= 6) {
             count(program.static_constants.size());
             for (const auto& constant : program.static_constants) {
                 reference(constant.field);
-                node(constant.value);
+                near_ = owner_span(program, constant.field);
+                node(constant.value, 0);
             }
         }
         if (version >= 8) {
@@ -455,16 +486,17 @@ public:
                 reference(law.owner);
                 u8(static_cast<std::uint8_t>(law.status));
                 u32(law.introductions);
-                term(law.statement);
+                near_ = program.symbols[law.law_symbol].span;
+                term(law.statement, 0);
                 references(law.footprint);
                 count(law.abbreviations.size());
                 for (const auto& abbreviation : law.abbreviations) {
                     text(abbreviation.name);
                     u32(abbreviation.binders);
-                    term(abbreviation.value);
+                    term(abbreviation.value, 0);
                 }
                 u8(law.certificate.has_value());
-                if (law.certificate) proof(*law.certificate);
+                if (law.certificate) proof(*law.certificate, 0);
             }
         }
         if (!program.nil_bindings.empty() || !program.nil_results.empty()) {
@@ -520,22 +552,50 @@ private:
             for (const auto& child : tree.proofs) law_paths(child);
     }
 
-    void term(const LawTerm& value) {
+    // The span of the symbol that owns a body or a static constant, or an
+    // empty span when it has none. A diagnostic at an empty span has no
+    // location line in the human format and ":1:1" in the short one.
+    static Span owner_span(const IrProgram& program, SymbolId owner) {
+        return owner < program.symbols.size() ? program.symbols[owner].span : Span{};
+    }
+
+    // Each recursive writer below takes the depth at which the reader meets
+    // what it writes and calls enter where the reader does, so a program
+    // the reader would refuse is refused here (E0811) and no such file is
+    // written. `near_` is the closest enclosing span, for the message.
+    void enter(std::size_t depth) const {
+        if (depth <= max_depth) return;
+        auto error = Diagnostic(near_, "NeuraIR nests more than 1,024 levels deep here, more than a .nir file holds")
+            .with_code("E0811").label("its NeuraIR reaches level 1,025 of the file");
+        error.note("a .nir file counts one level for each list of nodes and each type, law term, proof and attribute "
+                   "value inside another");
+        error.help("build an image from the source instead, or move part of the nested code into a function");
+        throw error;
+    }
+
+    void term(const LawTerm& value, std::size_t depth) {
+        enter(depth);
+        const auto outer = near_;
+        if (!value.span.file.empty()) near_ = value.span;
         u8(static_cast<std::uint8_t>(value.kind));
         span(value.span);
-        type(value.type);
+        type(value.type, depth + 1);
         reference(value.symbol);
         reference(value.receiver);
         u32(value.index);
-        terms(value.terms);
+        terms(value.terms, depth + 1);
+        near_ = outer;
     }
 
-    void terms(const std::vector<LawTerm>& values) {
+    void terms(const std::vector<LawTerm>& values, std::size_t depth) {
         count(values.size());
-        for (const auto& value : values) term(value);
+        for (const auto& value : values) term(value, depth);
     }
 
-    void proof(const LawProof& value) {
+    void proof(const LawProof& value, std::size_t depth) {
+        enter(depth);
+        const auto outer = near_;
+        if (!value.span.file.empty()) near_ = value.span;
         u8(static_cast<std::uint8_t>(value.kind));
         span(value.span);
         reference(value.symbol);
@@ -543,9 +603,10 @@ private:
         u32(value.index);
         count(value.bindings.size());
         for (const auto binding : value.bindings) u32(binding);
-        terms(value.terms);
+        terms(value.terms, depth + 1);
         count(value.proofs.size());
-        for (const auto& child : value.proofs) proof(child);
+        for (const auto& child : value.proofs) proof(child, depth + 1);
+        near_ = outer;
     }
 
     void u8(std::uint8_t value) { bytes_.push_back(value); }
@@ -590,17 +651,18 @@ private:
         u64(value.length);
     }
 
-    void type(const IrType& value) {
+    void type(const IrType& value, std::size_t depth) {
+        enter(depth);
         u8(static_cast<std::uint8_t>(value.kind));
         text(value.name);
         reference(value.symbol);
-        types(value.arguments);
+        types(value.arguments, depth + 1);
     }
 
-    void types(const std::vector<IrType>& values) {
+    void types(const std::vector<IrType>& values, std::size_t depth) {
         count(values.size());
         for (const auto& value : values) {
-            type(value);
+            type(value, depth);
         }
     }
 
@@ -618,12 +680,13 @@ private:
         reference(value.owner);
         reference(value.base);
         reference(value.overrides);
-        type(value.type);
+        near_ = value.span;
+        type(value.type, 0);
         references(value.parameters);
         references(value.generics);
         u8(value.bound ? 1 : 0);
         if (value.bound) {
-            type(*value.bound);
+            type(*value.bound, 0);
         }
         const bool extra_types = !value.interfaces.empty() || !value.additional_bounds.empty();
         u8(static_cast<std::uint8_t>((value.exported ? Exported : 0) | (value.constant ? Constant : 0) |
@@ -632,16 +695,16 @@ private:
                                      (value.host_binding ? HostBound : 0) |
                                      (value.library_path.empty() ? 0 : LibraryFile) |
                                      (extra_types ? HasInterfacesOrBounds : 0)));
-        if (!value.payload_types.empty()) types(value.payload_types);
+        if (!value.payload_types.empty()) types(value.payload_types, 0);
         if (value.host_binding) {
             text(value.host_binding->name);
             u32(value.host_binding->version | (value.host_binding->started ? started_binding_bit : 0U));
-            if (value.host_binding->started) type(value.host_binding->success);
+            if (value.host_binding->started) type(value.host_binding->success, 0);
         }
         if (!value.library_path.empty()) text(value.library_path);
         if (extra_types) {
-            types(value.interfaces);
-            types(value.additional_bounds);
+            types(value.interfaces, 0);
+            types(value.additional_bounds, 0);
         }
         if (version >= 6) {
             u8(static_cast<std::uint8_t>(static_cast<std::uint8_t>(value.variadic) |
@@ -655,13 +718,14 @@ private:
                 count(value.attributes.size());
                 for (const auto& item : value.attributes) {
                     u16(static_cast<std::uint16_t>(item.id));
-                    attribute_value(item.value);
+                    attribute_value(item.value, 0);
                 }
             }
         }
     }
 
-    void attribute_value(const IrAttributeValue& value) {
+    void attribute_value(const IrAttributeValue& value, std::size_t depth) {
+        enter(depth);
         u8(static_cast<std::uint8_t>(value.kind));
         switch (value.kind) {
         case AttributeValueKind::Bool: u8(value.integer != 0 ? 1 : 0); break;
@@ -669,23 +733,24 @@ private:
         case AttributeValueKind::Unsigned: u64(value.integer); break;
         case AttributeValueKind::Text: text(value.text); break;
         case AttributeValueKind::Symbol: reference(value.symbol); break;
-        case AttributeValueKind::Type: type(value.type); break;
+        case AttributeValueKind::Type: type(value.type, depth + 1); break;
         case AttributeValueKind::Span: span(value.span); break;
         case AttributeValueKind::List:
             count(value.items.size());
-            for (const auto& item : value.items) attribute_value(item);
+            for (const auto& item : value.items) attribute_value(item, depth + 1);
             break;
         }
     }
 
-    void nodes(const std::vector<IrNode>& values) {
+    void nodes(const std::vector<IrNode>& values, std::size_t depth) {
+        enter(depth);
         count(values.size());
         for (const auto& value : values) {
-            node(value);
+            node(value, depth);
         }
     }
 
-    void node(const IrNode& value) {
+    void node(const IrNode& value, std::size_t depth) {
         // Events are derived on the linked program and never stored.
         if (value.op == IrOp::HookRead || value.op == IrOp::HookAdmit)
             throw NirError("class hook events exist only in an elaborated program and are not written to .nir");
@@ -696,20 +761,24 @@ private:
         if (linked_argument_annotation(value)) throw NirError("argument transport is derived after linking");
         // Only bodies carry polls, and a body with one makes the file 1.9.
         u8(static_cast<std::uint8_t>(value.op) | (polls_ && value.poll ? poll_bit : 0));
-        type(value.type);
+        const auto outer = near_;
+        if (!value.span.file.empty()) near_ = value.span;
+        type(value.type, depth + 1);
         span(value.span);
         reference(value.symbol);
         text(value.text);
-        nodes(value.operands);
-        nodes(value.body);
-        nodes(value.alternative);
-        types(value.type_arguments);
+        nodes(value.operands, depth + 1);
+        nodes(value.body, depth + 1);
+        nodes(value.alternative, depth + 1);
+        types(value.type_arguments, depth + 1);
+        near_ = outer;
     }
 
     std::vector<std::string> files_;
     std::map<std::string, std::uint32_t> indices_;
     std::vector<std::uint8_t> bytes_;
     bool polls_ = false;
+    Span near_;
 };
 
 class Reader {

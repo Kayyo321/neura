@@ -373,6 +373,7 @@ The networking contracts, TCP streams and listeners, and the packages added in 0
 | [`Std.Net.Rpc.GrpcServer`](Stdlib-Net-Rpc-GrpcServer) | [Contracts](Stdlib-Net-Rpc-GrpcServer#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-GrpcServer#exported-declarations) |
 | [`Std.Net.Rpc.GrpcWeb`](Stdlib-Net-Rpc-GrpcWeb) | [Contracts](Stdlib-Net-Rpc-GrpcWeb#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-GrpcWeb#exported-declarations) |
 | [`Std.Net.Rpc.Health`](Stdlib-Net-Rpc-Health) | [Contracts](Stdlib-Net-Rpc-Health#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Health#exported-declarations) |
+| [`Std.Net.Rpc.HealthServer`](Stdlib-Net-Rpc-HealthServer) | [Contracts](Stdlib-Net-Rpc-HealthServer#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-HealthServer#exported-declarations) |
 | [`Std.Net.Rpc.Metadata`](Stdlib-Net-Rpc-Metadata) | [Contracts](Stdlib-Net-Rpc-Metadata#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Metadata#exported-declarations) |
 | [`Std.Net.Rpc.ProtoWire`](Stdlib-Net-Rpc-ProtoWire) | [Contracts](Stdlib-Net-Rpc-ProtoWire#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-ProtoWire#exported-declarations) |
 | [`Std.Net.Rpc.Reflection`](Stdlib-Net-Rpc-Reflection) | [Contracts](Stdlib-Net-Rpc-Reflection#detailed-contracts) | [Declarations](Stdlib-Net-Rpc-Reflection#exported-declarations) |

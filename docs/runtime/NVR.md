@@ -182,7 +182,7 @@ A deadline and a timer's time are readings of the monotonic clock in nanoseconds
 - `timer-open` and `timer-wait` work the same way for a one-shot timer: `timer-wait` returns outcome 0 once the timer has fired and parks until then.
 - `guard-open` stores a value under exclusive access. `guard-enter` gives the value to one task at a time and parks later tasks first come, first served, and `guard-exit` passes it to the next. That wait is not cancellable.
 - `select` commits exactly one arm (below).
-- `parallel-start` and `parallel-finish` run an item to completion in its own state, with its own heap and no scheduler, under the given limits, and `parallel-finish` returns the results in the order of the list, publishing the lowest-index trap if an item trapped.
+- `parallel-start` and `parallel-finish` run an item to completion in its own state, with its own heap and no scheduler, under the given limits (the step and heap limits are each clamped to what the run has left when the item starts, and an item that uses up a clamped budget ends the run with the run's own step-limit or heap-limit trap at the join; an image that never exceeds the run's limits behaves as before, so the format version does not change), and `parallel-finish` returns the results in the order of the list, publishing the lowest-index trap if an item trapped.
 - `request-start`, `request-wait`, `request-take`, `request-cancel` and `request-drop` start a host request without parking the task, wait for it, take its answer, ask to cancel it, and give it up ([Started host requests](#started-host-requests-114)).
 
 **Outcome codes.** An operation that can park or find nothing to do returns a `uint32`:
@@ -454,7 +454,7 @@ A callback record contains `name:text, interface_version:u32, function:u32`. A c
 
 The `NATV` section contains `triple:text, object:bytes, symbols:vector<text>`: the target triple the shared object was linked for, the object's bytes, and the symbols the image's C imports use, unique and in ascending byte order. A runner loads the object only when the program first asks for the embedded library, and only on a matching target; on any other target that request fails and the rest of the image runs. The object is native code: the decompiler shows it as an opaque region with its triple, size, and symbols ([Foreign interop](../lang/ForeignInterop.md)).
 
-A source map record contains `function:u32, block:u32, path:text, line:u32, column:u32`. Lines and columns start at one. Entries are sorted by function and block and are unique for each block. Paths are display labels. NVM does not open them. Source maps can be omitted without affecting execution.
+A source map record contains `function:u32, block:u32, path:text, line:u32, column:u32`. Lines and columns start at one. Entries are sorted by function and block and are unique for each block. Paths are display labels. NVM does not open them. Source maps can be omitted without affecting execution. `neura build` gives no entry to a block without a source line of its own, such as the blocks of a value type's generated `===`, `hash_code` and `to_string`.
 
 ### Names
 

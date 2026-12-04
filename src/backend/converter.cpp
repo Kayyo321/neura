@@ -216,6 +216,8 @@ private:
     void release_region(const ExitWork& entry, const Span& span);
     bool has_cleanup(std::size_t depth = 0) const;
     void return_statement(const IrNode& node);
+    void return_arms(const IrNode& node, const IrNode& select, std::vector<const IrType*> fits);
+    void return_value(Values value, const IrNode& source, const IrNode& node);
     Values pending_values(const IrNode& node);
     // Generators: the resume chain at the start of a `$resume` method, and
     // a Yield, which stores its index and returns true.
@@ -310,6 +312,11 @@ private:
     // empty text (a text word always names a live entry).
     Operand zero_word(std::uint32_t type, const Span& span);
     Values select_values(const IrNode& node);
+    // A select_value stored into a frame slot assigns the slot in each arm.
+    bool assigns_in_arms(const IrNode& select, const IrType& destination) const;
+    void assign_arms(std::uint32_t slot, const IrNode& select);
+    void assign_arm_tree(std::uint32_t slot, const IrNode& select, std::vector<const IrType*> fits,
+                         std::uint32_t join);
     Operand to_index(const Operand& index, const IrType& type, const Span& span);
     Operand receiver_value(const IrNode& node);
     SymbolId module_of(const IrNode& receiver) const;
@@ -525,6 +532,7 @@ private:
     void remove_unreachable_blocks();
     void lift_hint_section();
     void source_map();
+    static bool value_member(Role role);
     void names();
     std::string label(const std::string& file) const;
 
@@ -1930,6 +1938,10 @@ void Converter::names() {
     image_.other_sections.push_back(nvr::encode_names(names));
 }
 
+bool Converter::value_member(Role role) {
+    return role == Role::ValueEquals || role == Role::ValueHash || role == Role::ValueText;
+}
+
 void Converter::source_map() {
     std::vector<nvr::SourceLocation> entries;
     std::map<std::string, std::string> labels;
@@ -1937,6 +1949,12 @@ void Converter::source_map() {
         return static_cast<std::uint32_t>(std::min<std::size_t>(value, std::numeric_limits<std::uint32_t>::max()));
     };
     for (std::uint32_t f = 0; f < spans_.size(); ++f) {
+        // A generated value member (aggregate ===, hash_code, to_string) has
+        // no source line of its own: its blocks carry the span of the type's
+        // first use, which can be another line than the call. Mapping them
+        // would make a debugger see a new visit of that line each time the
+        // member runs, so its blocks get no entry.
+        if (f < origins_.size() && value_member(origins_[f].role)) continue;
         for (std::uint32_t b = 0; b < spans_[f].size(); ++b) {
             const auto& span = spans_[f][b];
             if (!span || span->file.empty()) {
@@ -2539,6 +2557,10 @@ void FunctionCompiler::statement(const IrNode& node) {
             return;
         }
         const auto slot = it->second;
+        if (assigns_in_arms(node.operands.front(), c_.symbol(node.symbol).type)) {
+            assign_arms(slot, node.operands.front());
+            return;
+        }
         auto value = fit_reference(values(node.operands.front()), c_.symbol(node.symbol).type);
         for (std::size_t i = 0; i < value.size(); ++i) assign(slot + static_cast<std::uint32_t>(i), value[i]);
         return;
@@ -2703,6 +2725,10 @@ void FunctionCompiler::store(const IrNode& node) {
         const auto kind = c_.symbol(destination.symbol).kind;
         if (kind == SymbolKind::Local || kind == SymbolKind::Parameter) {
             const auto slot = slots_.at(destination.symbol);
+            if (assigns_in_arms(source, destination.type)) {
+                assign_arms(slot, source);
+                return;
+            }
             auto value = values(source);
             for (std::size_t i = 0; i < value.size(); ++i) assign(slot + static_cast<std::uint32_t>(i), value[i]);
             return;
@@ -4509,6 +4535,53 @@ Values FunctionCompiler::select_values(const IrNode& node) {
     return slot_values(result, types.size());
 }
 
+// A select_value that initializes or is stored into a local's (or a
+// parameter's) frame slots assigns those slots in each arm, as the same
+// body written as an `if` with an assignment in each arm does: the
+// condition, then the chosen arm, then the assignment, and one join after
+// the whole select, nested selects included. There is no result slot and no
+// copy. An arm reads the slot before the assignment, as before. Taken only
+// when each select's type is the destination's, so that no fit beyond each
+// arm's to its select is needed; every other store keeps select_values.
+bool FunctionCompiler::assigns_in_arms(const IrNode& select, const IrType& destination) const {
+    if (select.op != IrOp::SelectValue) return false;
+    if (select.type != destination) return false;
+    for (const auto* arms : {&select.body, &select.alternative}) {
+        if (arms->size() != 1) return false;
+        const auto& arm = arms->front();
+        if (arm.op == IrOp::SelectValue && !assigns_in_arms(arm, destination)) return false;
+    }
+    return true;
+}
+
+void FunctionCompiler::assign_arms(std::uint32_t slot, const IrNode& select) {
+    const auto join = new_block();
+    assign_arm_tree(slot, select, {}, join);
+    begin(join, select.span);
+}
+
+void FunctionCompiler::assign_arm_tree(std::uint32_t slot, const IrNode& select, std::vector<const IrType*> fits,
+                                       std::uint32_t join) {
+    auto condition = expression(select.operands.front());
+    const auto when_true = new_block();
+    const auto when_false = new_block();
+    branch(condition, when_true, when_false);
+    // Innermost first, as each select_value would have fitted its arm.
+    fits.insert(fits.begin(), &select.type);
+    for (const auto& [block, arm] : {std::pair{when_true, &select.body.front()}, {when_false, &select.alternative.front()}}) {
+        begin(block, arm->span);
+        if (arm->op == IrOp::SelectValue) {
+            assign_arm_tree(slot, *arm, fits, join);
+            continue;
+        }
+        auto value = values(*arm);
+        for (const auto* type : fits) value = fit_reference(std::move(value), *type);
+        for (std::size_t i = 0; i < value.size(); ++i) assign(slot + static_cast<std::uint32_t>(i), value[i]);
+        // An arm that left (a `?` that returned) has closed its block.
+        if (open()) jump(join);
+    }
+}
+
 // An enum value is its words: the variant's tag, then the words of each
 // payload at their pooled positions. `fields` holds the words of each payload
 // in the order the operands were written; `order` names each one's position
@@ -4910,6 +4983,41 @@ void FunctionCompiler::compile_value_member(IrOp op) {
     };
     if (enumeration) {
         const auto layout = c_.value_layout(type, span);
+        const bool printing = !equality && !hashing;
+        // The spine of a recursive enum: a variant's last payload, boxed and
+        // of the enum's own type, as the tail of a list. The member walks it
+        // with a loop instead of calling itself once for each node, so its
+        // depth costs no frames; any other payload of the enum's type is
+        // still a call. The result is the recursive one: equality compares
+        // node by node; hash_code, whose node is h * 31 + hash(tail), adds
+        // each node's h * 31 to an accumulator and the last node's hash; and
+        // to_string writes each node's prefix and pushes its closing
+        // bracket, written in reverse after the last node.
+        std::vector<std::optional<std::size_t>> spine(layout.variants.size());
+        for (std::size_t i = 0; i < layout.variants.size(); ++i) {
+            const auto& variant = c_.symbol(layout.variants[i]);
+            if (variant.payload_types.empty()) continue;
+            const auto field = variant.payload_types.size() - 1;
+            if (variant.payload_types[field] == type && c_.boxed(layout.variants[i], field)) spine[i] = field;
+        }
+        const bool walks = std::ranges::any_of(spine, [](const auto& field) { return field.has_value(); });
+        const auto times_31 = [&](const Operand& value) {
+            auto word = lanes(value);
+            Word times_32(5, Signal::of(0));
+            times_32.insert(times_32.end(), word.begin(), word.end() - 5);
+            return subtract(current().synth.circuit(), times_32, word, false).value;
+        };
+        const auto bytes = c_.type_index({nvr::TypeKind::List, 0, byte});
+        const auto accumulated = walks && hashing ? new_slot(hash_type) : absent;
+        Operand closers;
+        auto head_of_walk = absent;
+        if (walks) {
+            if (hashing) assign(accumulated, immediate(hash_type, 0));
+            if (printing) closers = state(nvr::StateOp::AllocateCollection, bytes, {}, bytes, span);
+            head_of_walk = new_block();
+            jump(head_of_walk);
+            begin(head_of_walk, span);
+        }
         const auto tag = slot_operand(left);
         const auto same_tag = [&](const Operand& other) {
             auto same = bits(boolean, {equal(current().synth.circuit(), lanes(tag), lanes(other))});
@@ -4928,7 +5036,6 @@ void FunctionCompiler::compile_value_member(IrOp op) {
             }
             const auto& variant = c_.symbol(layout.variants[i]);
             const bool named = !variant.payload_names.empty();
-            const bool printing = !equality && !hashing;
             if (hashing) assign(hash, immediate(hash_type, i + 1));
             if (printing) {
                 for (const char ch : variant.name) append(ch);
@@ -4943,14 +5050,65 @@ void FunctionCompiler::compile_value_member(IrOp op) {
                         append(' ');
                     }
                 }
+                if (spine[i] == field) break;
                 component(variant.payload_types[field], layout.payloads[i][field],
                           c_.boxed(layout.variants[i], field));
+            }
+            if (spine[i]) {
+                // Down the spine: the tail's words replace the node's, of
+                // each operand, and the loop runs again.
+                const auto words = every_word(c_.value_layout(type, span).size());
+                const auto& positions = layout.payloads[i][*spine[i]];
+                const auto tail = unbox_payload(type, slots_at(left, positions).front(), words, span);
+                const auto other = equality ? unbox_payload(type, slots_at(right, positions).front(), words, span) : Values{};
+                if (hashing) {
+                    auto sum = add(current().synth.circuit(), lanes(slot_operand(accumulated)),
+                                   times_31(slot_operand(hash)), false).value;
+                    assign(accumulated, bits(hash_type, std::move(sum)));
+                }
+                if (printing) state(nvr::StateOp::AppendElement, 0, {closers, immediate(byte, named ? '}' : ')')}, none, span);
+                for (std::size_t word = 0; word < tail.size(); ++word) {
+                    assign(left + static_cast<std::uint32_t>(word), tail[word]);
+                    if (equality) assign(right + static_cast<std::uint32_t>(word), other[word]);
+                }
+                jump(head_of_walk);
+                if (!last) begin(next, span);
+                continue;
             }
             if (printing && !variant.payload_types.empty()) append(named ? '}' : ')');
             jump(done);
             if (!last) begin(next, span);
         }
         begin(done, span);
+        if (walks && hashing) {
+            auto sum = add(current().synth.circuit(), lanes(slot_operand(accumulated)), lanes(slot_operand(hash)), false).value;
+            assign(hash, bits(hash_type, std::move(sum)));
+        }
+        if (walks && printing) {
+            // The closing brackets, last pushed first.
+            const auto remaining = new_slot(count);
+            assign(remaining, state(nvr::StateOp::ReadLength, 0, {closers}, count, span));
+            const auto check = new_block();
+            const auto write = new_block();
+            const auto written = new_block();
+            jump(check);
+            begin(check, span);
+            const auto left_over = current().synth.circuit().any(lanes(slot_operand(remaining)));
+            branch(described(bits(boolean, {left_over}),
+                             binary_form("!=", boolean, slot_operand(remaining), immediate(count, 0))),
+                   write, written);
+            begin(write, span);
+            const auto lowered = [&] {
+                auto lower = subtract(current().synth.circuit(), lanes(slot_operand(remaining)), constant_word(1, 64), false);
+                return described(bits(count, lower.value),
+                                 binary_form("-~", count, slot_operand(remaining), immediate(count, 1)));
+            };
+            const auto bracket = state(nvr::StateOp::ReadElement, 0, {closers, lowered()}, byte, span);
+            state(nvr::StateOp::AppendElement, 0, {buffer, bracket}, none, span);
+            assign(remaining, lowered());
+            jump(check);
+            begin(written, span);
+        }
     } else if (inline_value) {
         const auto layout = c_.value_layout(type, span);
         for (std::size_t i = 0; i < layout.parts.size(); ++i) {

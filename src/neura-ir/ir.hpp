@@ -14,6 +14,7 @@
 namespace neura {
 
 struct ParsedFile;
+struct Expr;
 struct LinkedImports;
 
 using SymbolId = std::size_t;
@@ -468,6 +469,10 @@ void insert_polls(IrProgram& program);
 IrProgram lower(const std::vector<ParsedFile>& files);
 IrProgram lower(const std::vector<ParsedFile>& files, LinkedImports linked,
                 std::size_t proof_fuel = default_proof_fuel);
+// For tests only: `probe` is called with each expression lowering lowers,
+// before it is lowered (null, the default, for none). A test uses it to
+// report a retired form (report_retired_form) at a chosen expression.
+void set_lowering_probe_for_testing(void (*probe)(const Expr& expr));
 IrProgram builtin_class_ir();
 IrProgram builtin_reference_ir(const std::string& name, const Span& span);
 void print_ir(std::ostream& output, const IrProgram& program);

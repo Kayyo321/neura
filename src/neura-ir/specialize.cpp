@@ -985,6 +985,20 @@ private:
             // types (docs/design/Reflect030.md, E1300 and E1301), at the call
             // that instantiated the library function when there is one.
             const auto at = context.origin.span.file.empty() ? node.span : context.origin.span;
+            // `pack` and `ordinal` put their operand in an any, which never
+            // holds a function value: E0492, as `let a: any = f` is, at the
+            // program's call that reached them through a type parameter.
+            if ((node.text == "pack" || node.text == "ordinal") && !result.operands.empty()) {
+                const auto& held = result.operands.front().type;
+                if (held.kind == TypeKind::Callable || function_layout(held)) {
+                    auto error = Diagnostic(at, "a value of type " + bounded(type_text(held)) +
+                                                    " cannot be held in any")
+                        .with_code("E0492").label("a function value reaches Std.Reflect's any through this call");
+                    error.note("Std.Reflect would hold a function value in an any, which does not hold one");
+                    error.help("hold the function in a class and reflect the reference");
+                    throw error;
+                }
+            }
             if (node.text == "pack" || node.text == "unpack") {
                 std::vector<IrType> held;
                 for (const auto& operand : result.operands) held.push_back(operand.type);

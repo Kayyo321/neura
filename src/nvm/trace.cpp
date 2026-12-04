@@ -36,6 +36,18 @@ std::string describe(const TraceOutcome& outcome) {
     return text;
 }
 
+// A recorded answer that does not use its type's representation ends the run
+// with the invalid completion trap where it is applied (NVM.md, Host
+// services). That trap, with its detail, is the difference a replay reports,
+// before the requests the run did not get to make.
+std::optional<std::string> ill_typed_answer(const Trace& run, const TraceOutcome& expected) {
+    if (run.outcome.completed || run.outcome.trap != TrapKind::InvalidCompletion || run.outcome == expected)
+        return std::nullopt;
+    auto text = "the run ended with " + describe(run.outcome);
+    if (!run.trap.detail.empty()) text += ": " + run.trap.detail;
+    return text + " instead of " + describe(expected);
+}
+
 } // namespace
 
 namespace {
@@ -153,6 +165,16 @@ public:
                 difference = nested_where + "made " + std::to_string(nested_position) + " of " +
                              std::to_string(callback.entries.size()) + " recorded requests";
                 return std::nullopt;
+            }
+            if (!result && callback.result) {
+                // The run ended during the callback. When a recorded argument
+                // of the wrong representation ended it, the replay goes on to
+                // its end, which reports that trap (ill_typed_answer).
+                if (const auto ended = execution_.advance();
+                    ended.kind == Event::Kind::Trapped && ended.trap.kind == TrapKind::InvalidCompletion) {
+                    if (announce && answered_) answered_(entry);
+                    return entry.completion;
+                }
             }
             if (result != callback.result) {
                 difference = nested_where + "returned " + (result ? format_trace_value(*result) : "nothing") +
@@ -452,6 +474,7 @@ Replay replay_tasks(const nvr::Image& image, const Trace& expected, std::span<co
         result.trace.peak_stack_cells = execution.peak_stack_cells();
         break;
     }
+    if (auto difference = ill_typed_answer(result.trace, expected.outcome)) return fail(std::move(*difference));
     if (result.trace.entries.size() != expected.entries.size()) {
         // Say how the run ended, which is what an edited answer or limit
         // changed, and name a held-answer limit the trace set.
@@ -580,6 +603,10 @@ Replay replay(const nvr::Image& image, const Trace& expected, std::span<const st
             return result;
         }
         execution.complete(*completion);
+    }
+    if (auto difference = ill_typed_answer(result.trace, expected.outcome)) {
+        result.difference = std::move(*difference);
+        return result;
     }
     if (result.trace.entries.size() != expected.entries.size()) {
         // Say how the run ended, which is what an edited answer changed.
