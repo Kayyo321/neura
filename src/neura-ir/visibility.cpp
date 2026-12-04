@@ -3,6 +3,7 @@
 #include "aggregate.hpp"
 #include "attributes.hpp"
 #include "host_binding.hpp"
+#include "scheduler_ops.hpp"
 #include "tags.hpp"
 
 #include <algorithm>
@@ -33,6 +34,24 @@ bool internal_library_path(std::string_view path) {
         if (path.substr(start, end - start) == "internal") return true;
         start = end + 1;
     }
+}
+
+ConstructorChains::ConstructorChains(const IrProgram& program) : program_(program) {
+    for (const auto& item : program.symbols) {
+        if (item.kind != SymbolKind::Function || item.name != "init" || !item.has_body ||
+            item.owner >= program.symbols.size() || program.symbols[item.owner].kind != SymbolKind::Class)
+            continue;
+        declared_[item.owner] |= item.parameters.empty();
+    }
+}
+
+SymbolId ConstructorChains::blocking(SymbolId cls) const {
+    std::size_t steps = 0;
+    for (auto scope = cls; scope < program_.symbols.size() && steps < 4096; scope = program_.symbols[scope].base, ++steps) {
+        if (program_.symbols[scope].kind != SymbolKind::Class) return no_symbol;
+        if (const auto found = declared_.find(scope); found != declared_.end()) return found->second ? no_symbol : scope;
+    }
+    return no_symbol;
 }
 
 bool library_declaration(const IrProgram& program, SymbolId id) {
@@ -442,6 +461,15 @@ private:
             break;
         }
         if (node.op == IrOp::Allocate) check_allocation(node);
+        // A scheduler result whose type the call states (a join, a take, a
+        // guard's state, a value passed through, the results of parallel
+        // items) comes only from the library's own bindings (source cannot
+        // declare one, E0710); a program body that makes one is E0899 here.
+        if (node.op == IrOp::SchedulerCall)
+            if (const auto operation = scheduler_operation(node.text);
+                operation && (operation->result == 'v' || operation->result == 'a'))
+                issues_.push_back({node.span, "a program body makes a scheduler result of the type it states ('" +
+                                                  node.text + "') outside the standard library"});
         if (node.op == IrOp::Store && !node.operands.empty()) check_store(node.operands.front());
         // A type argument a program could not write, unless an argument of
         // the same operation holds a value of a type that mentions it, from
@@ -511,40 +539,11 @@ private:
     }
 
     // A program class may extend a library class only as source can: not a
-    // #Final or #Sealed one (E0912, E0913), and each of its constructors runs
-    // one of the base's when the base has any.
+    // #Final or #Sealed one (E0912, E0913). Its constructors run the base's
+    // as verify_ir requires of every derived class.
     void check_library_base(SymbolId cls, SymbolId base) {
-        const auto& parent = symbol(base);
-        if (has_tag(parent, TagId::Final) || has_tag(parent, TagId::Sealed)) {
+        if (has_tag(symbol(base), TagId::Final) || has_tag(symbol(base), TagId::Sealed))
             report_library(symbol(cls).span, base, "a program class extends the library's final or sealed");
-            return;
-        }
-        std::vector<SymbolId> inits;
-        bool base_constructed = false;
-        for (SymbolId id = 0; id < program_.symbols.size(); ++id) {
-            const auto& item = program_.symbols[id];
-            if (item.kind != SymbolKind::Function || item.name != "init") continue;
-            if (item.owner == base) base_constructed = true;
-            if (item.owner == cls) inits.push_back(id);
-        }
-        if (!base_constructed) return;
-        if (inits.empty())
-            report_library(symbol(cls).span, base, "a program class never runs a constructor of the library's");
-        // As E0506 requires in source: the base constructor runs as the
-        // first statement of each constructor, nested in nothing.
-        for (const auto init : inits) {
-            bool first = false;
-            for (const auto& body : program_.bodies) {
-                if (body.owner != init || body.instructions.empty()) continue;
-                auto statement = &body.instructions.front();
-                if (statement->op == IrOp::Discard && statement->operands.size() == 1)
-                    statement = &statement->operands.front();
-                first = statement->op == IrOp::BaseInitialize && valid(statement->symbol) &&
-                        symbol(statement->symbol).owner == base;
-            }
-            if (!first) report_library(symbol(init).span, base,
-                                       "a program constructor does not first run a constructor of the library's");
-        }
     }
 
     // Every type-bearing field of a program declaration (IrSymbol), and what

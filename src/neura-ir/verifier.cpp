@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstddef>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -135,7 +136,14 @@ bool prepared_constant(const IrNode& node) {
 class Verifier {
 public:
     explicit Verifier(const IrProgram& program)
-        : program_(program), initialized_(program.symbols.size(), false) {}
+        : program_(program), initialized_(program.symbols.size(), false), chains_(program),
+          function_values_(program.symbols.size(), false) {
+        for (SymbolId id = 0; id < program.symbols.size(); ++id)
+            if (program.symbols[id].kind == SymbolKind::Function && program.symbols[id].name == "$invoke")
+                invokes_.emplace(program.symbols[id].owner, id);
+        for (const auto& item : program.instances)
+            if (item.generic == no_symbol && item.instance < function_values_.size()) function_values_[item.instance] = true;
+    }
 
     std::vector<VerificationIssue> run() {
         check_symbols();
@@ -193,10 +201,20 @@ private:
         return std::nullopt;
     }
 
+    // The BaseInitialize the body being checked starts with, if it is a
+    // constructor of a derived class.
+    const IrNode* base_start_ = nullptr;
+    // Each class's `$invoke`.
+    std::map<SymbolId, SymbolId> invokes_;
+
     const IrProgram& program_;
     std::vector<VerificationIssue> issues_;
     std::vector<std::vector<SymbolId>> scopes_;
     std::vector<bool> initialized_;
+    ConstructorChains chains_;
+    // The classes of function values' types, by symbol id: those that
+    // specialization records in IrProgram::instances with no generic.
+    std::vector<bool> function_values_;
 
     bool valid(SymbolId id) const { return id < program_.symbols.size(); }
     const IrSymbol& symbol(SymbolId id) const { return program_.symbols[id]; }
@@ -264,9 +282,40 @@ private:
         }
     }
 
+    // Whether `cls` is the class of a function value's type, which
+    // specialization makes and records (IrProgram::instances, no generic).
+    bool function_value_class(SymbolId cls) const { return valid(cls) && function_values_[cls]; }
+
+    // A closure environment (Lowering::closure_layout) has no base until
+    // specialization makes it its function type's class, and only a closure
+    // construction makes one: the converter turns an allocation of a class
+    // with this name into a closure, which with nothing captured runs no
+    // constructor.
+    static bool closure_environment(const IrSymbol& item) {
+        return item.kind == SymbolKind::Class && item.name.starts_with("$closure");
+    }
+
     void check_symbols() {
+        // The root class: the base of every class that names no other. The
+        // verifier, the visibility rule and the converter know it by its
+        // name, which is therefore the name of at most one symbol: a class
+        // with no owner and no base, as lowering makes it (root_class).
+        bool root = false;
         for (SymbolId id = 0; id < program_.symbols.size(); ++id) {
             const auto& entry = symbol(id);
+            if (entry.name != "$class") continue;
+            if (root || entry.kind != SymbolKind::Class || entry.owner != no_symbol || entry.base != no_symbol)
+                report(entry.span, "the symbol " + name(id) +
+                                       " is named as the root class but is not the one class with no owner and no base");
+            root = true;
+        }
+        for (SymbolId id = 0; id < program_.symbols.size(); ++id) {
+            const auto& entry = symbol(id);
+            if (entry.kind == SymbolKind::Class && valid(entry.base) && closure_environment(symbol(entry.base)))
+                report(entry.span, "the class " + name(id) + " extends the closure environment " + name(entry.base));
+            if (closure_environment(entry) && entry.base != no_symbol && !function_value_class(entry.base))
+                report(entry.span, "the closure environment " + name(id) + " extends " + name(entry.base) +
+                                       ", not the class of its function type");
             if (is_static_scope(entry) &&
                 (!valid(entry.owner) || !class_or_interface(symbol(entry.owner).kind) ||
                  entry.type.kind != TypeKind::Module || entry.type.symbol != id || !entry.generics.empty())) {
@@ -682,6 +731,7 @@ private:
                 continue;
             }
             yields_.clear();
+            base_start_ = constructor_start(body);
             check_region(body.instructions, context);
             check_yield_indexes(span);
             if (context.function != no_symbol && owner.type.kind != TypeKind::Void &&
@@ -689,6 +739,75 @@ private:
                 report(span, "function " + name(body.owner) + " can finish without returning " +
                              describe(owner.type));
             }
+        }
+        base_start_ = nullptr;
+        check_constructor_starts();
+    }
+
+    // A class whose base is not the root has a base the converter
+    // initializes first: in a declared constructor it runs the statement
+    // after the parameters' reference preparations as the base's
+    // constructor, then the class's field initializers, then the rest
+    // (converter.cpp, compile_constructor). That statement is what source
+    // requires there (E0506): `super.init(...)`, a BaseInitialize.
+    static bool derived(const IrProgram& program, SymbolId cls) {
+        const auto& item = program.symbols[cls];
+        return item.kind == SymbolKind::Class && item.base < program.symbols.size() &&
+               program.symbols[item.base].name != "$class";
+    }
+
+    // The BaseInitialize a constructor starts with, after its parameters'
+    // reference preparations, or nullptr.
+    const IrNode* constructor_start(const IrBody& body) const {
+        if (!valid(body.owner)) return nullptr;
+        const auto& function = symbol(body.owner);
+        if (function.kind != SymbolKind::Function || function.name != "init" || !valid(function.owner) ||
+            symbol(function.owner).kind != SymbolKind::Class)
+            return nullptr;
+        std::size_t start = 0;
+        while (start < body.instructions.size() &&
+               reference_preparation(body.instructions[start]) == ReferencePreparation::Parameter)
+            ++start;
+        if (start == body.instructions.size()) return nullptr;
+        const auto* statement = &body.instructions[start];
+        if (statement->op == IrOp::Discard && statement->operands.size() == 1) statement = &statement->operands.front();
+        // Arguments given by name are evaluated in written order into
+        // locals first: the call is the result of a scoped value whose
+        // other statements initialize those locals (finish_call).
+        if (statement->op == IrOp::ScopedValue && !statement->body.empty()) {
+            if (!std::all_of(statement->body.begin(), statement->body.end() - 1,
+                             [](const IrNode& item) { return item.op == IrOp::Initialize; }))
+                return nullptr;
+            statement = &statement->body.back();
+        }
+        return statement->op == IrOp::BaseInitialize ? statement : nullptr;
+    }
+
+    // Every constructor of a derived class starts with its base's
+    // constructor; one that names none runs the base's implicit
+    // constructor, valid as an allocation without a constructor is.
+    void check_constructor_starts() {
+        std::map<SymbolId, const IrBody*> bodies;
+        for (const auto& body : program_.bodies) bodies.emplace(body.owner, &body);
+        for (SymbolId id = 0; id < program_.symbols.size(); ++id) {
+            const auto& function = program_.symbols[id];
+            if (function.kind != SymbolKind::Function || function.name != "init" || !function.has_body ||
+                function.external || !valid(function.owner) || !derived(program_, function.owner))
+                continue;
+            const auto found = bodies.find(id);
+            // Specialization leaves a generic class's constructors without a
+            // body; their copies in its instances are checked.
+            if (found == bodies.end() && !symbol(function.owner).generics.empty()) continue;
+            const auto* start = found == bodies.end() ? nullptr : constructor_start(*found->second);
+            if (!start) {
+                report(function.span, "the constructor " + name(id) + " does not first run a constructor of " +
+                                                    name(symbol(function.owner).base));
+                continue;
+            }
+            if (start->symbol == no_symbol)
+                if (const auto needs = chains_.blocking(symbol(function.owner).base); needs != no_symbol)
+                    report(start->span, "the constructor " + name(id) + " runs no constructor of " +
+                                                      name(needs) + ", whose constructors all take arguments");
         }
     }
 
@@ -1131,6 +1250,7 @@ private:
             report(node.span, "expression has a region it does not use");
         }
         for (const auto& operand : node.operands) {
+            if (node.op == IrOp::BaseInitialize && &operand == &node.operands.front()) base_receiver_ = &operand;
             check_value(operand, context);
         }
         switch (node.op) {
@@ -1194,6 +1314,15 @@ private:
                 report(node.span, "any unpack must produce a value that an any can hold");
                 break;
             }
+            // A reference unpacks as the root class; the class test or cast
+            // that follows names the class.
+            if (node.type.kind == TypeKind::Object &&
+                (symbol(node.type.symbol).name != "$class" || symbol(node.type.symbol).kind != SymbolKind::Class ||
+                 !node.type.arguments.empty())) {
+                report(node.span, "any unpack of a reference has type " + describe(node.type) +
+                                      ", expected the root class");
+                break;
+            }
             const auto& source = node.operands.front();
             const bool local = source.op == IrOp::Load && source.operands.empty() && valid(source.symbol) &&
                                symbol(source.symbol).kind == SymbolKind::Local && symbol(source.symbol).constant &&
@@ -1232,6 +1361,8 @@ private:
             if (node.operands.size() > 1) {
                 report(node.span, "field access has more than one receiver");
             }
+            if (node.operands.empty()) report(node.span, "field access has no receiver");
+            else if (node.operands.size() == 1) check_member_receiver(node, node.operands.front(), "field");
             break;
         case IrOp::Index:
             if (expect_operands(node, 2, "index")) {
@@ -1254,7 +1385,8 @@ private:
             break;
         case IrOp::Receiver:
             expect_operands(node, 0, "receiver");
-            check_symbol_kind(node, {SymbolKind::Class, SymbolKind::Interface, SymbolKind::Module}, "receiver");
+            if (check_symbol_kind(node, {SymbolKind::Class, SymbolKind::Interface, SymbolKind::Module}, "receiver"))
+                check_receiver(node, context);
             break;
         case IrOp::Collection:
             if (!is_collection(node.type)) {
@@ -1408,6 +1540,7 @@ private:
             }
             check_arity(node, 1);
             check_type_arguments(node);
+            if (!node.operands.empty()) check_member_receiver(node, node.operands.front(), "virtual call");
             break;
         case IrOp::ConformanceCall:
             check_conformance_call(node);
@@ -1421,6 +1554,8 @@ private:
             break;
         case IrOp::BaseInitialize:
             expect_type(node, TypeKind::Void, "base initialization");
+            if (&node != base_start_)
+                report(node.span, "a base initialization is not the first statement of a derived constructor");
             if (node.operands.empty() || node.operands.front().op != IrOp::Receiver) {
                 report(node.span, "base initialization needs a receiver operand");
             }
@@ -1438,6 +1573,20 @@ private:
             break;
         case IrOp::Allocate:
             expect_type(node, TypeKind::Object, "allocation");
+            if (const auto allocated = valid(node.symbol) ? symbol(node.symbol).owner : node.type.symbol;
+                valid(allocated) && closure_environment(symbol(allocated)) &&
+                !function_value_class(symbol(allocated).base))
+                report(node.span, "an allocation makes the closure environment " + name(allocated) +
+                                      ", which only a closure construction makes");
+            if (node.symbol == no_symbol && valid(node.type.symbol) &&
+                symbol(node.type.symbol).kind == SymbolKind::Class) {
+                // What `new D()` gives for a D that declares no constructor;
+                // the converter runs the first constructor without
+                // parameters up the chain (ConstructorChains).
+                if (const auto needs = chains_.blocking(node.type.symbol); needs != no_symbol)
+                    report(node.span, "an allocation without a constructor reaches " + name(needs) +
+                                          ", whose constructors all take arguments");
+            }
             if (check_constructor(node, "allocation")) {
                 check_arity(node, 0);
                 if (valid(node.symbol)) {
@@ -1518,6 +1667,139 @@ private:
         default:
             break;
         }
+        check_stated_type(node);
+    }
+
+    // The receiver of the base initialization being checked: it is typed as
+    // the base it initializes and is not a value.
+    const IrNode* base_receiver_ = nullptr;
+
+    // A member is reached through a receiver that has the member's owner
+    // among its nominal views: the converter reads and writes a field, and
+    // dispatches a method, by its index in the owner, whatever object the
+    // receiver holds.
+    void check_member_receiver(const IrNode& node, const IrNode& receiver, std::string_view what) {
+        if (!valid(node.symbol)) return;
+        const auto owner = symbol(node.symbol).owner;
+        if (!valid(owner)) return;
+        const auto kind = symbol(owner).kind;
+        if (kind != SymbolKind::Class && kind != SymbolKind::Interface) return;
+        if (!view_arguments(owner, receiver.type))
+            report(node.span, std::string(what) + " of " + name(node.symbol) + " has a receiver of type " +
+                                  describe(receiver.type) + ", which is not a " + name(owner));
+    }
+
+    // The receiver of a body is the object or module whose member the body
+    // is: it names the body's owner or one of the owner's views, and its type
+    // is one the owner is assignable to (a base, an interface, or the
+    // function type of a closure environment).
+    void check_receiver(const IrNode& node, const Context& context) {
+        auto self = valid(context.function) ? symbol(context.function).owner : context.owner;
+        while (valid(self) && is_static_scope(symbol(self))) self = symbol(self).owner;
+        if (!valid(self)) {
+            report(node.span, "a receiver appears outside a member body");
+            return;
+        }
+        const auto views = nominal_views(program_, symbol(self).type);
+        if (self != node.symbol && std::ranges::find(views, node.symbol, &IrType::symbol) == views.end())
+            report(node.span, "the receiver of " + name(self) + "'s body names " + name(node.symbol));
+        // The environment of a function value states its receiver as the
+        // function type of its `$invoke`, which every MakeClosure of it
+        // states too (check_make_closure); after specialization that type
+        // is the class's base (IrProgram::instances) and `assignable` decides.
+        const bool closure_value = is_function_value(node.type) && invoked_as(self, node.type);
+        if (!closure_value && !assignable(symbol(self).type, node.type))
+            report(node.span, "the receiver of " + name(self) + "'s body has type " + describe(node.type));
+    }
+
+    // Whether `cls` is the environment of a function value of type `type`:
+    // it has an `$invoke` with that signature, which every MakeClosure of
+    // it states (check_make_closure) and which specialization makes the
+    // class's base (`$signature`, IrProgram::instances).
+    bool invoked_as(SymbolId cls, const IrType& type) const {
+        const auto found = invokes_.find(cls);
+        if (found == invokes_.end() || !is_function_value(type)) return false;
+        const auto& method = symbol(found->second);
+        if (method.parameters.size() + 1 != type.arguments.size() || method.type != type.arguments.back()) return false;
+        for (std::size_t i = 0; i < method.parameters.size(); ++i)
+            if (!valid(method.parameters[i]) || symbol(method.parameters[i]).type != type.arguments[i]) return false;
+        return true;
+    }
+
+    // The type arguments of `owner`'s generics in a value of type `type`,
+    // when one of its views is `owner`.
+    std::optional<std::vector<IrType>> view_arguments(SymbolId owner, const IrType& type) const {
+        for (const auto& view : nominal_views(program_, type))
+            if (view.symbol == owner) return view.arguments;
+        return std::nullopt;
+    }
+
+    // A node whose value comes from a declaration states the type that
+    // declaration gives, through its receiver's view and its type arguments:
+    // a field, a call of each kind, a global, a receiver. Append and
+    // remove_at give nothing.
+    void check_stated_type(const IrNode& node) {
+        const IrType void_type{TypeKind::Void, "void", no_symbol, {}};
+        const auto through_owner = [&](IrType type, SymbolId owner, const IrNode* receiver) {
+            if (!valid(owner) || symbol(owner).generics.empty() || !receiver) return type;
+            if (const auto arguments = view_arguments(owner, receiver->type))
+                return substitute_type(std::move(type), symbol(owner).generics, *arguments);
+            return type;
+        };
+        const IrNode* receiver = node.operands.empty() ? nullptr : &node.operands.front();
+        std::optional<IrType> given;
+        std::string_view role;
+        std::string_view source = "its declaration";
+        switch (node.op) {
+        case IrOp::Field:
+            if (!valid(node.symbol) || symbol(node.symbol).kind != SymbolKind::Field) return;
+            given = through_owner(symbol(node.symbol).type, symbol(node.symbol).owner, receiver);
+            role = "field";
+            break;
+        case IrOp::Call:
+        case IrOp::VirtualCall:
+        case IrOp::ExternalCall: {
+            if (!valid(node.symbol) || symbol(node.symbol).kind != SymbolKind::Function) return;
+            const auto& function = symbol(node.symbol);
+            given = substitute_type(function.type, function.generics, node.type_arguments);
+            if (node.op == IrOp::VirtualCall) given = through_owner(std::move(*given), function.owner, receiver);
+            role = node.op == IrOp::Call ? "call" : node.op == IrOp::VirtualCall ? "virtual call" : "external call";
+            break;
+        }
+        case IrOp::ConformanceCall: {
+            if (!valid(node.symbol) || node.type_arguments.size() != 1 || !valid(symbol(node.symbol).owner)) return;
+            const auto interface = symbol(symbol(node.symbol).owner).owner;
+            if (!valid(interface)) return;
+            given = symbol(node.symbol).type;
+            if (const auto arguments = view_arguments(interface, node.type_arguments.front()))
+                given = substitute_type(std::move(*given), symbol(interface).generics, *arguments);
+            role = "conformance call";
+            break;
+        }
+        case IrOp::Load:
+            if (!valid(node.symbol) || symbol(node.symbol).kind != SymbolKind::Global) return;
+            given = through_owner(symbol(node.symbol).type,
+                                  valid(symbol(node.symbol).owner) ? symbol(symbol(node.symbol).owner).owner : no_symbol,
+                                  receiver);
+            role = "global";
+            break;
+        case IrOp::Receiver:
+            if (&node == base_receiver_ || !valid(node.symbol)) return;
+            given = symbol(node.symbol).type;
+            role = "receiver";
+            break;
+        case IrOp::Append:
+        case IrOp::RemoveAt:
+            given = void_type;
+            role = node.op == IrOp::Append ? "append" : "remove_at";
+            source = "the operation";
+            break;
+        default:
+            return;
+        }
+        if (node.type != *given)
+            report(node.span, std::string(role) + " has type " + describe(node.type) + ", but " + std::string(source) +
+                                  " gives " + describe(*given));
     }
 
     bool check_symbol_kind(const IrNode& node, std::initializer_list<SymbolKind> kinds,

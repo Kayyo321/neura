@@ -1527,6 +1527,76 @@ NEURA_TEST(nir, any_round_trips_as_version_1_12_and_its_unpack_needs_a_tag_test)
     expect_issue(packed, "any pack requires a value that an any can hold");
 }
 
+// A node whose value comes from a declaration states the type that the
+// declaration gives (docs/NirFormat.md): each such node of the records
+// fixture and the library it uses, retyped alone.
+NEURA_TEST(nir, nodes_state_the_type_their_declaration_gives) {
+    const auto program = lower_files({backend_dir(environment) / "nir-versions" / "records.nra"});
+    check(verify_ir(program).empty(), "the records fixture verifies");
+    const IrType boolean{TypeKind::Bool, "bool", no_symbol, {}};
+    const IrType integer{TypeKind::Integer, "int64", no_symbol, {}};
+    const auto declared = [&](const IrNode& node, IrOp op) {
+        if (node.op != op) return false;
+        const auto kind = [&](SymbolKind expected) {
+            return node.symbol < program.symbols.size() && program.symbols[node.symbol].kind == expected;
+        };
+        switch (op) {
+        case IrOp::Field: return kind(SymbolKind::Field);
+        case IrOp::Call: case IrOp::VirtualCall: case IrOp::ExternalCall: return kind(SymbolKind::Function);
+        case IrOp::Load: return kind(SymbolKind::Global);
+        default: return true;
+        }
+    };
+    for (const auto op : {IrOp::Field, IrOp::Call, IrOp::VirtualCall, IrOp::ExternalCall, IrOp::ConformanceCall,
+                          IrOp::Load, IrOp::Receiver, IrOp::Append, IrOp::RemoveAt}) {
+        auto forged = program;
+        IrNode* found = nullptr;
+        // A base initialization's receiver is typed as the base, not a value.
+        std::function<void(std::vector<IrNode>&)> search = [&](std::vector<IrNode>& region) {
+            for (auto& node : region) {
+                if (found) return;
+                if (declared(node, op)) {
+                    found = &node;
+                    return;
+                }
+                if (node.op != IrOp::BaseInitialize) search(node.operands);
+                search(node.body);
+                search(node.alternative);
+            }
+        };
+        for (auto& body : forged.bodies) search(body.instructions);
+        const auto name = "operation " + std::to_string(static_cast<int>(op));
+        check(found != nullptr, "the fixture has a node of " + name);
+        if (!found) continue;
+        found->type = found->type == boolean ? integer : boolean;
+        expect_issue(forged, " gives ");
+    }
+}
+
+// A reference unpacks from an `any` as the root class; the class test or
+// cast that follows names the class (docs/NirFormat.md).
+NEURA_TEST(nir, a_reference_unpacks_from_any_as_the_root_class) {
+    auto program = lower_files({backend_dir(environment) / "nir-versions" / "any.nra"});
+    check(verify_ir(program).empty(), "the any fixture verifies");
+    SymbolId shape = no_symbol;
+    for (SymbolId id = 0; id < program.symbols.size(); ++id)
+        if (program.symbols[id].name == "Shape" && program.symbols[id].kind == SymbolKind::Class) shape = id;
+    check(shape != no_symbol, "the fixture declares Shape");
+    std::function<IrNode*(std::vector<IrNode>&)> reference_unpack = [&](std::vector<IrNode>& region) -> IrNode* {
+        for (auto& node : region) {
+            if (node.op == IrOp::AnyUnpack && node.type.kind == TypeKind::Object) return &node;
+            for (auto* nested : {&node.operands, &node.body, &node.alternative})
+                if (auto* found = reference_unpack(*nested)) return found;
+        }
+        return nullptr;
+    };
+    auto* unpack = reference_unpack(body_of(program, "Values.describe"));
+    check(unpack != nullptr, "describe unpacks a reference");
+    if (!unpack || shape == no_symbol) return;
+    unpack->type = program.symbols[shape].type;
+    expect_issue(program, "expected the root class");
+}
+
 // ---- Class hooks (docs/design/Hooks030.md) --------------------------------
 //
 // A module that declares a class hook clause is written with the hooks minor
@@ -1973,7 +2043,14 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
                honest.symbols[node.symbol].name == "mix";
     });
     check(mix.has_value(), "random.nra calls its mix");
-    if (mix) refused(fixture.with_statement(with_literals(*mix)), "private call", "Random.mix");
+    if (mix) {
+        // In main, the call names the Random module, as a call through the
+        // module from outside it is written; main's own receiver is Main.
+        auto call = with_literals(*mix);
+        for (auto& operand : call.operands)
+            if (operand.op == IrOp::Receiver) operand.op = IrOp::Reference;
+        refused(fixture.with_statement(std::move(call)), "private call", "Random.mix");
+    }
 
     // 3. A value of the seal made from nothing: an integer, a nil or a
     // conversion typed as the enum (the verifier refuses each shape), or a
@@ -2217,7 +2294,9 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
         }
         const auto random_class = fixture.symbol_named(random_file, "Random", "Random");
         auto bare = literal(IrOp::Allocate, honest.symbols[random_class].type, "", span);
-        refused(fixture.with_statement(bare), "Random without a constructor", "Random");
+        // The verifier refuses it first: Random's only constructor takes
+        // arguments.
+        refused(fixture.with_statement(bare), "Random without a constructor", "Random", false);
         const auto string_map = fixture.symbol_named("std/collections/string-map.nra", "StringMap", "StringMap");
         for (const auto base : {random_class, string_map}) {
             if (base == no_symbol) continue;
@@ -2229,8 +2308,15 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
             derived.exported = true;
             const auto id = fixture.add_declaration(program, std::move(derived));
             program.symbols[id].type = IrType{TypeKind::Object, "Derived", id, {}};
+            // Allocated, it would run no constructor of the base's: the
+            // verifier refuses the allocation, as source refuses `new`.
+            IrNode allocation = literal(IrOp::Allocate, program.symbols[id].type, "", span);
+            IrNode discard = literal(IrOp::Discard, IrType{TypeKind::Void, "void", no_symbol, {}}, "", span);
+            discard.operands.push_back(std::move(allocation));
+            for (auto& body : program.bodies)
+                if (body.owner == fixture.main) body.instructions.insert(body.instructions.begin(), discard);
             refused(program, "class extending " + honest.symbols[base].name + " without its constructor",
-                    honest.symbols[base].name);
+                    honest.symbols[base].name, false);
         }
         SymbolId fixed = no_symbol;
         for (SymbolId id = 0; id < honest.symbols.size() && fixed == no_symbol; ++id) {
@@ -2468,7 +2554,9 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
     }
     {
         // Timed's constructor runs super.init first; forged, it returns
-        // before it, or runs it only under a branch, or not first.
+        // before it, or runs it only under a branch, or not first. The
+        // verifier requires the base constructor first of every derived
+        // class's constructor.
         SymbolId init = no_symbol;
         for (SymbolId id = 0; id < honest.symbols.size(); ++id)
             if (honest.symbols[id].name == "init" && in_range(honest, honest.symbols[id].owner) &&
@@ -2485,7 +2573,7 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
         refused(edited([&](std::vector<IrNode>& code) {
                     code.insert(code.begin(), literal(IrOp::Return, void_type, "", span));
                 }),
-                "base constructor after a return", "Stopwatch");
+                "base constructor after a return", "Stopwatch", false);
         refused(edited([&](std::vector<IrNode>& code) {
                     IrNode branch = literal(IrOp::Branch, void_type, "", span);
                     branch.operands.push_back(literal(IrOp::Boolean, IrType{TypeKind::Bool, "bool", no_symbol, {}},
@@ -2493,19 +2581,19 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
                     branch.body.push_back(std::move(code.front()));
                     code.front() = std::move(branch);
                 }),
-                "base constructor under an untaken branch", "Stopwatch");
+                "base constructor under an untaken branch", "Stopwatch", false);
         refused(edited([&](std::vector<IrNode>& code) {
                     IrNode block = literal(IrOp::Block, void_type, "", span);
                     block.body.push_back(std::move(code.front()));
                     code.front() = std::move(block);
                 }),
-                "base constructor nested in a block", "Stopwatch");
+                "base constructor nested in a block", "Stopwatch", false);
         {
             // The base constructor moved into the body of a closure that
             // is never called: another body, which never counts as the
             // constructor's first statement. The verifier refuses a base
-            // initialization outside the class's own constructor, and the
-            // rule refuses the constructor that does not run one first.
+            // initialization outside the class's own constructor, and a
+            // constructor that does not run one first.
             auto program = honest;
             IrSymbol closure{};
             closure.kind = SymbolKind::Class;
@@ -2534,10 +2622,8 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
                     return issue.message.find("requires a constructor of the direct base") != std::string::npos;
                 }))
                 problems.push_back("base constructor in a closure body: the verifier accepts it there");
-            const auto visibility = verify_library_visibility(program);
-            if (std::ranges::none_of(visibility, [](const VerificationIssue& issue) {
-                    return issue.message.find("does not first run a constructor of the library's 'Stopwatch") !=
-                           std::string::npos;
+            if (std::ranges::none_of(structural, [](const VerificationIssue& issue) {
+                    return issue.message.find("does not first run a constructor of") != std::string::npos;
                 }))
                 problems.push_back("base constructor in a closure body: the constructor without it was not refused");
         }
@@ -2580,6 +2666,19 @@ NEURA_TEST(nir, program_bodies_reach_the_library_only_as_source_can) {
         } catch (const Diagnostic& error) {
             check_equal(std::string(error.code()), std::string("E0707"), error.what());
         }
+    }
+    // 15. A scheduler take in a program body, of a value of the type the
+    // body states: the library's own binding, as lowering gives it. A type
+    // a program can name, so that only this row refuses it.
+    if (const auto take = fixture.find("std/concurrent/task.nra", [](const IrNode& node) {
+            return node.op == IrOp::SchedulerCall && node.text == "take";
+        })) {
+        auto taken = *take;
+        taken.type = IrType{TypeKind::Integer, "uint32", no_symbol, {}};
+        taken.span = span;
+        refused(fixture.with_statement(taken), "scheduler take", "scheduler result");
+    } else {
+        problems.push_back("task.nra has no scheduler take");
     }
     std::string listed;
     for (const auto& problem : problems) listed += "\n  " + problem;
@@ -2649,6 +2748,97 @@ export let Main = module : program.Entry (
     return true;
 }
 
+// An Allocate that names no constructor, of the program's class `Timed`,
+// whose only constructor takes a clock and runs Stopwatch's.
+IrProgram constructorless_timed(const VisibilityFixture& fixture) {
+    SymbolId timed = no_symbol;
+    for (SymbolId id = 0; id < fixture.honest.symbols.size(); ++id)
+        if (fixture.honest.symbols[id].kind == SymbolKind::Class && fixture.honest.symbols[id].name == "Timed" &&
+            !library_declaration(fixture.honest, id))
+            timed = id;
+    check(timed != no_symbol, "the program declares Timed");
+    if (timed == no_symbol) return fixture.honest;
+    return fixture.with_statement(
+        literal(IrOp::Allocate, fixture.honest.symbols[timed].type, "", fixture.honest.symbols[fixture.main].span));
+}
+
+// Functions that reach a member of the program's own class Box through
+// `box`; a forge gives each of them the library object it takes first as the
+// receiver instead.
+constexpr const char* member_receiver_library = R"nra(let random = import:Std.Random.Random;
+let ui = import:Std.Ui;
+let secret = import:Std.Crypto.Core.SecretBytes;
+
+export let Lib = module (
+    export let Box = class (
+        export let text: string = "";
+        export let word: uint64 = 1;
+        export let bytes: uint8[list] = new;
+
+        export let peek = func -> string => "box " .. word.to_string();
+    );
+
+    export let write_url = func(url: ui.Url, box: Box) {
+        box.text = "javascript:alert(1)";
+    };
+
+    export let write_random = func(generator: random.Random, box: Box) {
+        box.word = 0;
+    };
+
+    export let read_secret = func(key: secret.SecretBytes, box: Box) -> int => box.bytes.length;
+
+    export let call_peek = func(generator: random.Random, box: Box) -> string => box.peek();
+);
+)nra";
+
+constexpr const char* member_receiver_main = R"nra(let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let random = import:Std.Random.Random;
+let ui = import:Std.Ui;
+let secret = import:Std.Crypto.Core.SecretBytes;
+let lib = import:LIB;
+
+export let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        last box = new lib.Box();
+        lib.write_url(ui.url("https://example.org/"), box);
+        lib.write_random(random.seeded(1), box);
+        console.print_line(lib.read_secret(new secret.SecretBytes(new([1 as uint8, 2, 3])), box).to_string());
+        console.print_line(lib.call_peek(random.seeded(1), box));
+        console.print_line(box.text .. " " .. box.word.to_string());
+        return program.ExitCode.Ok;
+    };
+);
+)nra";
+
+// In the body of `function`, the receiver `box` of each field access and
+// virtual call becomes the function's first parameter. Returns the number of
+// receivers replaced.
+std::size_t swap_member_receivers(IrProgram& program, std::string_view function) {
+    std::size_t replaced = 0;
+    for (auto& body : program.bodies) {
+        if (body.owner >= program.symbols.size() || program.symbols[body.owner].name != function ||
+            library_declaration(program, body.owner) || program.symbols[body.owner].parameters.empty())
+            continue;
+        const auto first = program.symbols[body.owner].parameters.front();
+        std::function<void(IrNode&)> walk = [&](IrNode& node) {
+            if ((node.op == IrOp::Field || node.op == IrOp::VirtualCall) && !node.operands.empty() &&
+                node.operands.front().op == IrOp::Load && in_range(program, node.operands.front().symbol) &&
+                program.symbols[node.operands.front().symbol].name == "box") {
+                auto& receiver = node.operands.front();
+                receiver.symbol = first;
+                receiver.type = program.symbols[first].type;
+                ++replaced;
+            }
+            for (auto* region : {&node.operands, &node.body, &node.alternative})
+                for (auto& child : *region) walk(child);
+        };
+        for (auto& node : body.instructions) walk(node);
+    }
+    return replaced;
+}
+
 void write_bytes(const fs::path& path, const std::vector<std::uint8_t>& bytes) {
     std::ofstream output(path, std::ios::binary);
     output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -2670,6 +2860,666 @@ NEURA_TEST(nir, an_imported_artifact_body_reaches_the_library_only_as_source_can
     } catch (const Diagnostic& error) {
         check_equal(std::string(error.code()), std::string("E0899"), error.what());
         check(std::string(error.what()).find("Random.Seal") != std::string::npos, error.what());
+    }
+    fs::remove_all(directory);
+}
+
+// An Allocate that names no constructor is what `new D()` gives for a D that
+// declares no `init`, and the converter then runs the first constructor
+// without parameters up D's chain. It is valid only when the first class up
+// the chain that declares an `init` declares one without parameters, for
+// program and library classes alike, in a program and in a .nir.
+NEURA_TEST(nir, an_allocation_without_a_constructor_needs_a_chain_without_arguments) {
+    VisibilityFixture fixture(environment);
+    if (fixture.main == no_symbol) return;
+    const auto expect_refused = [&](const IrProgram& program, std::string_view label, std::string_view named) {
+        const std::string name(label);
+        const auto issues = verify_ir(program);
+        check(!issues.empty(), name + ": the verifier accepts it");
+        if (issues.empty()) return;
+        check(issues.front().message.find("an allocation without a constructor reaches") != std::string::npos &&
+                  issues.front().message.find(named) != std::string::npos,
+              name + ": " + issues.front().message);
+        const auto bytes = write_nir(program);
+        try {
+            backend::build(read_nir(bytes, "forged.nir"));
+            fail(name + ": the .nir was built");
+        } catch (const Diagnostic& error) {
+            check_equal(std::string(error.code()), std::string("E0899"), error.what());
+            check(std::string(error.what()).find("an allocation without a constructor reaches") != std::string::npos,
+                  error.what());
+        }
+    };
+    // The program's class Timed, whose constructor needs a clock: the
+    // allocation would run neither Timed.init nor Stopwatch.init.
+    expect_refused(constructorless_timed(fixture), "Timed without its constructor", "Timed");
+    // The library's Random, whose constructor needs the seal and a state.
+    const auto random_class = fixture.symbol_named("std/random/random.nra", "Random", "Random");
+    check(random_class != no_symbol, "random.nra declares Random");
+    if (random_class != no_symbol)
+        expect_refused(fixture.with_statement(literal(IrOp::Allocate, fixture.honest.symbols[random_class].type, "",
+                                                      fixture.honest.symbols[fixture.main].span)),
+                       "Random without its constructor", "Random");
+    // A program class with no constructor of its own under Timed: the first
+    // class up its chain that declares one is Timed.
+    {
+        auto program = fixture.honest;
+        SymbolId timed = no_symbol;
+        for (SymbolId id = 0; id < program.symbols.size(); ++id)
+            if (program.symbols[id].kind == SymbolKind::Class && program.symbols[id].name == "Timed" &&
+                !library_declaration(program, id))
+                timed = id;
+        IrSymbol derived{};
+        derived.kind = SymbolKind::Class;
+        derived.name = "Lap";
+        derived.base = timed;
+        derived.exported = true;
+        const auto id = fixture.add_declaration(program, std::move(derived));
+        program.symbols[id].type = IrType{TypeKind::Object, "Lap", id, {}};
+        IrNode allocation = literal(IrOp::Allocate, program.symbols[id].type, "", program.symbols[fixture.main].span);
+        IrNode discard = literal(IrOp::Discard, IrType{TypeKind::Void, "void", no_symbol, {}}, "", allocation.span);
+        discard.operands.push_back(std::move(allocation));
+        for (auto& body : program.bodies)
+            if (body.owner == fixture.main) body.instructions.insert(body.instructions.begin(), std::move(discard));
+        expect_refused(program, "a class under Timed without a constructor", "Timed");
+    }
+}
+
+// A member is reached only through a receiver that has the member's owner
+// among its nominal views. The converter reads and writes a field, and
+// dispatches a method, by its index in the owner, so a program's own field
+// read through a library object reads that object's private or `last` field.
+// Each forge is refused in a .nir built directly and in an artifact a
+// program imports.
+NEURA_TEST(nir, a_member_is_reached_only_through_a_receiver_of_its_owner) {
+    const auto directory = fs::temp_directory_path() / "neura-nir-member-receiver";
+    fs::remove_all(directory);
+    fs::create_directories(directory);
+    const auto library = fs::canonical(environment.source_dir / "stdlib");
+    std::ofstream(directory / "lib.nra") << member_receiver_library;
+    const auto with_import = [](std::string_view path) {
+        std::string text = member_receiver_main;
+        for (auto at = text.find("LIB"); at != std::string::npos; at = text.find("LIB", at + path.size()))
+            text.replace(at, 3, path);
+        return text;
+    };
+    std::ofstream(directory / "main.nra") << with_import("Lib");
+    std::ofstream(directory / "imports.nra") << with_import("\"lib.nir\".Lib");
+    const auto main_source = fs::canonical(directory / "main.nra");
+    const auto honest = lower_sources({main_source}, {directory}, library);
+    check(verify_ir(honest).empty(), "the honest program is valid NeuraIR");
+    const auto honest_artifact = lower_sources({fs::canonical(directory / "lib.nra")}, {directory}, library);
+    check(verify_ir(honest_artifact).empty(), "the honest artifact is valid NeuraIR");
+
+    const std::vector<std::pair<std::string, std::string>> forges{
+        {"write_url", "field of %"}, {"write_random", "field of %"}, {"read_secret", "field of %"},
+        {"call_peek", "virtual call of %"}};
+    for (const auto& [function, what] : forges) {
+        const auto expect_issue = [&](const std::string& message, const std::string& label) {
+            check(message.find(what) != std::string::npos && message.find("has a receiver of type") != std::string::npos &&
+                      message.find("which is not a %") != std::string::npos && message.find("'Box'") != std::string::npos,
+                  label + ": " + message);
+        };
+        // A .nir given to the build.
+        {
+            auto program = honest;
+            check(swap_member_receivers(program, function) == 1, function + ": one receiver replaced in the program");
+            const auto issues = verify_ir(program);
+            check(!issues.empty(), function + ": the verifier accepts the program");
+            if (!issues.empty()) expect_issue(issues.front().message, function + " (program)");
+            try {
+                backend::build(read_nir(write_nir(program), "forged.nir"));
+                fail(function + ": the forged .nir was built");
+            } catch (const Diagnostic& error) {
+                check_equal(std::string(error.code()), std::string("E0899"), error.what());
+                expect_issue(error.what(), function + " (program build)");
+            }
+        }
+        // An artifact the program imports.
+        {
+            auto artifact = honest_artifact;
+            check(swap_member_receivers(artifact, function) == 1, function + ": one receiver replaced in the artifact");
+            write_bytes(directory / "lib.nir", write_nir(artifact));
+            try {
+                backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+                fail(function + ": a program importing the forged artifact was built");
+            } catch (const Diagnostic& error) {
+                expect_issue(error.what(), function + " (imported artifact, " + std::string(error.code()) + ")");
+            }
+        }
+    }
+    // The receiver of a body names the body's owner: in a function of Lib, a
+    // Receiver of Box, which the converter would take as Lib's own object.
+    {
+        auto program = honest;
+        std::size_t replaced = 0;
+        for (auto& body : program.bodies) {
+            if (body.owner >= program.symbols.size() || program.symbols[body.owner].name != "write_random") continue;
+            std::function<void(IrNode&)> walk = [&](IrNode& node) {
+                if (node.op == IrOp::Field && node.operands.size() == 1 && node.operands.front().op == IrOp::Load) {
+                    auto& receiver = node.operands.front();
+                    receiver.op = IrOp::Receiver;
+                    receiver.symbol = receiver.type.symbol;
+                    ++replaced;
+                }
+                for (auto* region : {&node.operands, &node.body, &node.alternative})
+                    for (auto& child : *region) walk(child);
+            };
+            for (auto& node : body.instructions) walk(node);
+        }
+        check(replaced == 1, "one receiver replaced by a Receiver of Box");
+        const auto issues = verify_ir(program);
+        check(!issues.empty() && issues.front().message.find("'s body names %") != std::string::npos,
+              issues.empty() ? std::string("a Receiver of Box in Lib's function is accepted") : issues.front().message);
+    }
+    // The honest artifact is accepted by the same route.
+    write_bytes(directory / "lib.nir", write_nir(honest_artifact));
+    try {
+        backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+    } catch (const Diagnostic& error) {
+        fail(std::string("the honest artifact was refused: ") + error.what());
+    }
+    fs::remove_all(directory);
+}
+
+// Every declared constructor of a class whose base is not the root runs its
+// base's constructor first, as source requires (E0506): the converter runs
+// that first statement as the base's constructor. Down a chain of program
+// classes to a library class, a .nir constructor that runs none would leave
+// the library object unconstructed. Refused by a .nir built directly and by
+// an imported artifact.
+NEURA_TEST(nir, a_derived_constructor_runs_its_base_constructor_first) {
+    const auto directory = fs::temp_directory_path() / "neura-nir-base-first";
+    fs::remove_all(directory);
+    fs::create_directories(directory);
+    const auto library = fs::canonical(environment.source_dir / "stdlib");
+    std::ofstream(directory / "lib.nra") << R"nra(let sw = import:Std.Time.Stopwatch;
+let clocks = import:Std.Time.SystemClock;
+
+export let Lib = module (
+    export let M = class : sw.Stopwatch (
+        export let init = func(n: int, k: int) {
+            super.init(clocks.create());
+        };
+    );
+
+    export let D = class : M (
+        export let tag: int = 5;
+
+        export let init = func(n: int) {
+            super.init(k: 0, n: n);
+            tag = n;
+        };
+    );
+
+    export let make = func(n: int) -> D => new D(n);
+);
+)nra";
+    const std::string main_text = R"nra(let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let lib = import:LIB;
+
+export let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        last d = lib.make(9);
+        console.print_line("tag " .. d.tag.to_string());
+        d.start();
+        console.print_line("running " .. d.is_running.to_string());
+        return program.ExitCode.Ok;
+    };
+);
+)nra";
+    const auto with_import = [&](const std::string& path) {
+        auto text = main_text;
+        text.replace(text.find("LIB"), 3, path);
+        return text;
+    };
+    std::ofstream(directory / "main.nra") << with_import("Lib");
+    std::ofstream(directory / "imports.nra") << with_import("\"lib.nir\".Lib");
+    const auto init_of = [](IrProgram& program, std::string_view cls) -> IrBody* {
+        for (auto& body : program.bodies) {
+            if (body.owner >= program.symbols.size() || program.symbols[body.owner].name != "init" ||
+                library_declaration(program, body.owner))
+                continue;
+            const auto owner = program.symbols[body.owner].owner;
+            if (owner < program.symbols.size() && program.symbols[owner].name == cls && !body.instructions.empty())
+                return &body;
+        }
+        return nullptr;
+    };
+    // D's constructor without its first statement, super.init(k: 0, n: n).
+    const auto drop_base = [&](IrProgram& program) {
+        auto* body = init_of(program, "D");
+        if (!body) return false;
+        body->instructions.erase(body->instructions.begin());
+        return true;
+    };
+    struct Forge {
+        std::string name;
+        std::function<bool(IrProgram&)> apply;
+        std::string expected;
+    };
+    const std::vector<Forge> forges{
+        {"D's constructor runs no base constructor", drop_base, "does not first run a constructor of"},
+        // M named as the root class: D would then have no base to construct,
+        // and the converter would construct neither M nor the Stopwatch.
+        {"M named $class",
+         [&](IrProgram& program) {
+             const auto found = std::ranges::find_if(program.symbols, [&](const IrSymbol& item) {
+                 return item.kind == SymbolKind::Class && item.name == "M" &&
+                        !library_declaration(program, static_cast<SymbolId>(&item - program.symbols.data()));
+             });
+             if (found == program.symbols.end() || !drop_base(program)) return false;
+             found->name = "$class";
+             return true;
+         },
+         "is named as the root class"},
+        // A statement other than an argument's initialization before the base
+        // constructor, inside the scoped value of the named arguments.
+        {"a store before the base constructor",
+         [&](IrProgram& program) {
+             auto* body = init_of(program, "D");
+             if (!body || body->instructions.size() < 2) return false;
+             auto* first = &body->instructions.front();
+             if (first->op == IrOp::Discard && first->operands.size() == 1) first = &first->operands.front();
+             if (first->op != IrOp::ScopedValue || first->body.empty()) return false;
+             first->body.insert(first->body.end() - 1, body->instructions[1]);
+             return true;
+         },
+         "a base initialization is not the first statement"},
+    };
+    const auto honest = lower_sources({fs::canonical(directory / "main.nra")}, {directory}, library);
+    check(verify_ir(honest).empty(), "the honest program is valid NeuraIR");
+    const auto honest_artifact = lower_sources({fs::canonical(directory / "lib.nra")}, {directory}, library);
+    write_bytes(directory / "lib.nir", write_nir(honest_artifact));
+    try {
+        backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+    } catch (const Diagnostic& error) {
+        fail(std::string("the honest artifact was refused: ") + error.what());
+    }
+    for (const auto& forge : forges) {
+        {
+            auto program = honest;
+            check(forge.apply(program), forge.name + ": forged in the program");
+            const auto issues = verify_ir(program);
+            check(!issues.empty() && issues.front().message.find(forge.expected) != std::string::npos,
+                  forge.name + ": " + (issues.empty() ? std::string("accepted") : issues.front().message));
+            try {
+                backend::build(read_nir(write_nir(program), "forged.nir"));
+                fail(forge.name + ": the forged .nir was built");
+            } catch (const Diagnostic& error) {
+                check_equal(std::string(error.code()), std::string("E0899"), error.what());
+                check(std::string(error.what()).find(forge.expected) != std::string::npos, error.what());
+            }
+        }
+        {
+            auto artifact = honest_artifact;
+            check(forge.apply(artifact), forge.name + ": forged in the artifact");
+            write_bytes(directory / "lib.nir", write_nir(artifact));
+            try {
+                backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+                fail(forge.name + ": a program importing the forged artifact was built");
+            } catch (const Diagnostic& error) {
+                check(std::string(error.what()).find(forge.expected) != std::string::npos, error.what());
+            }
+        }
+    }
+    fs::remove_all(directory);
+}
+
+// A .nir holds its own copy of the root class and of each primitive
+// reference layout. The loader compares them with the compiler's own for a
+// .nir given to a command and for an imported artifact alike, including one
+// that names no library file, and with no installed library.
+NEURA_TEST(nir, the_root_class_and_reference_layouts_of_a_nir_are_the_compilers_own) {
+    const auto directory = fs::temp_directory_path() / "neura-nir-root-and-references";
+    fs::remove_all(directory);
+    fs::create_directories(directory);
+    const auto library = fs::canonical(environment.source_dir / "stdlib");
+    std::ofstream(directory / "lib.nra") << R"nra(export let Lib = module (
+    export let Box = class (
+        export let tag: int32 = 3;
+    );
+
+    export let same = func(box: Box) -> bool => box.equals(box);
+
+    export let bump = func(value: &int32) {
+        value += 1;
+    };
+);
+)nra";
+    std::ofstream(directory / "imports.nra") << R"nra(let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let lib = import:"lib.nir".Lib;
+
+export let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let count: int32 = 1;
+        lib.bump(count);
+        console.print_line(lib.same(new lib.Box()).to_string() + " " + count.to_string());
+        return program.ExitCode.Ok;
+    };
+);
+)nra";
+    const auto honest = lower_sources({fs::canonical(directory / "lib.nra")}, {directory}, library);
+    check(std::ranges::none_of(honest.symbols, [](const IrSymbol& item) {
+              return item.kind == SymbolKind::File && !item.library_path.empty();
+          }), "the module names no library file");
+    const auto root = [](const IrProgram& program) {
+        return static_cast<SymbolId>(std::ranges::find_if(program.symbols, [](const IrSymbol& item) {
+                   return item.kind == SymbolKind::Class && item.owner == no_symbol && item.name == "$class";
+               }) - program.symbols.begin());
+    };
+    const auto reference = [](const IrProgram& program) {
+        return static_cast<SymbolId>(std::ranges::find_if(program.symbols, [](const IrSymbol& item) {
+                   return item.kind == SymbolKind::Class && item.type.name == "&int32";
+               }) - program.symbols.begin());
+    };
+    check(root(honest) < honest.symbols.size() && reference(honest) < honest.symbols.size(),
+          "the module holds a root class and an &int32 layout");
+    const std::vector<std::pair<std::string, std::function<void(IrProgram&)>>> forges{
+        {"the root's equals inverted",
+         [&](IrProgram& program) {
+             const auto cls = root(program);
+             for (auto& body : program.bodies) {
+                 if (body.owner >= program.symbols.size() || program.symbols[body.owner].owner != cls ||
+                     program.symbols[body.owner].name != "equals")
+                     continue;
+                 std::function<void(IrNode&)> walk = [&](IrNode& node) {
+                     if (node.op == IrOp::Binary && node.text == "==") node.text = "!=";
+                     for (auto* region : {&node.operands, &node.body, &node.alternative})
+                         for (auto& child : *region) walk(child);
+                 };
+                 for (auto& node : body.instructions) walk(node);
+             }
+         }},
+        {"the reference layout's $value renamed",
+         [&](IrProgram& program) {
+             for (auto& item : program.symbols)
+                 if (item.owner == reference(program) && item.name == "$value") item.name = "$renamed";
+         }},
+        {"a $owner added to the reference layout",
+         [&](IrProgram& program) {
+             IrSymbol field{};
+             field.kind = SymbolKind::Field;
+             field.name = "$owner";
+             field.owner = reference(program);
+             field.span = program.symbols[field.owner].span;
+             field.type = IrType{TypeKind::Integer, "int64", no_symbol, {}};
+             program.symbols.push_back(field);
+         }},
+    };
+    const auto file = directory / "lib.nir";
+    const auto accepted = [&](const IrProgram& program, const fs::path& with, const std::string& label) {
+        try {
+            check_artifact_library(file, write_nir(program), with);
+        } catch (const Diagnostic& error) {
+            fail(label + ": refused: " + error.what());
+        }
+    };
+    accepted(honest, library, "the honest module");
+    accepted(honest, {}, "the honest module with no installed library");
+    write_bytes(file, write_nir(honest));
+    try {
+        backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+    } catch (const Diagnostic& error) {
+        fail(std::string("the honest artifact was refused: ") + error.what());
+    }
+    for (const auto& [label, forge] : forges) {
+        auto program = honest;
+        forge(program);
+        for (const auto& with : {library, fs::path{}}) {
+            try {
+                check_artifact_library(file, write_nir(program), with);
+                fail(label + ": the .nir was accepted" + (with.empty() ? " with no installed library" : ""));
+            } catch (const Diagnostic& error) {
+                check_equal(std::string(error.code()), std::string("E0707"), label + ": " + error.what());
+            }
+        }
+        write_bytes(file, write_nir(program));
+        try {
+            backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+            fail(label + ": a program importing it was built");
+        } catch (const Diagnostic& error) {
+            check_equal(std::string(error.code()), std::string("E0707"), label + " (imported): " + error.what());
+        }
+    }
+    fs::remove_all(directory);
+}
+
+// The converter makes a closure of an allocation of a class named as a
+// closure environment, and with nothing captured runs no constructor. Only a
+// closure construction makes one, and it has no base but its function type's
+// class. The forges rename a program class over a fieldless library class
+// whose constructor has an effect, and one with no base, by both routes. No
+// installed library class has that shape, so the test adds one to a copy of
+// the library.
+NEURA_TEST(nir, only_a_closure_construction_makes_a_closure_environment) {
+    const auto directory = fs::temp_directory_path() / "neura-nir-closure-environment";
+    fs::remove_all(directory);
+    fs::create_directories(directory);
+    const auto copied = directory / "library";
+    fs::copy(environment.source_dir / "stdlib", copied, fs::copy_options::recursive);
+    fs::create_directories(copied / "std" / "zz");
+    std::ofstream(copied / "std" / "zz" / "guarded.nra") << R"nra(let console = import:Std.Io.Console;
+
+export let Guarded = module (
+    export let Guard = class (
+        export let init = func() {
+            console.print_line("guard");
+        };
+    );
+);
+)nra";
+    const auto library = fs::canonical(copied);
+    std::ofstream(directory / "lib.nra") << R"nra(let guarded = import:Std.Zz.Guarded;
+let console = import:Std.Io.Console;
+
+export let Lib = module (
+    export let Mark = class : guarded.Guard (
+        export let init = func() {
+            super.init();
+        };
+
+        export let show = func() -> string => "mark";
+    );
+
+    export let Plain = class (
+        export let init = func() {
+            console.print_line("plain");
+        };
+
+        export let show = func() -> string => "plain shown";
+    );
+
+    export let Base = class (
+        export let show = func() -> string => "base shown";
+    );
+
+    export let Sub = class : Base (
+    );
+
+    export let mark = func() -> Mark => new Mark();
+    export let plain = func() -> Plain => new Plain();
+    export let sub = func() -> Base => new Sub();
+);
+)nra";
+    const std::string main_text = R"nra(let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let lib = import:LIB;
+
+export let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        console.print_line(lib.mark().show());
+        console.print_line(lib.plain().show());
+        console.print_line(lib.sub().show());
+        return program.ExitCode.Ok;
+    };
+);
+)nra";
+    const auto with_import = [&](const std::string& path) {
+        auto text = main_text;
+        text.replace(text.find("LIB"), 3, path);
+        return text;
+    };
+    std::ofstream(directory / "main.nra") << with_import("Lib");
+    std::ofstream(directory / "imports.nra") << with_import("\"lib.nir\".Lib");
+    // Plain and Base also lose their base, the root, as a closure environment
+    // has none before specialization: what is left to refuse is Plain's
+    // allocation, and Sub, which extends Base.
+    const auto rename = [](IrProgram& program, std::string_view from) {
+        for (SymbolId id = 0; id < program.symbols.size(); ++id) {
+            auto& item = program.symbols[id];
+            if (item.kind == SymbolKind::Class && item.name == from && !library_declaration(program, id)) {
+                item.name = "$closure" + std::string(from);
+                if (from != "Mark") item.base = no_symbol;
+                return true;
+            }
+        }
+        return false;
+    };
+    const std::vector<std::pair<std::string, std::string>> forges{
+        {"Mark", "the closure environment %"}, {"Plain", "which only a closure construction makes"},
+        {"Base", "extends the closure environment %"}};
+    const auto honest = lower_sources({fs::canonical(directory / "main.nra")}, {directory}, library);
+    check(verify_ir(honest).empty(), "the honest program is valid NeuraIR");
+    const auto honest_artifact = lower_sources({fs::canonical(directory / "lib.nra")}, {directory}, library);
+    write_bytes(directory / "lib.nir", write_nir(honest_artifact));
+    try {
+        backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+    } catch (const Diagnostic& error) {
+        fail(std::string("the honest artifact was refused: ") + error.what());
+    }
+    for (const auto& [renamed, expected] : forges) {
+        {
+            auto program = honest;
+            check(rename(program, renamed), renamed + ": renamed in the program");
+            const auto issues = verify_ir(program);
+            check(!issues.empty() && issues.front().message.find(expected) != std::string::npos,
+                  renamed + ": " + (issues.empty() ? std::string("accepted") : issues.front().message));
+            try {
+                backend::build(read_nir(write_nir(program), "forged.nir"));
+                fail(renamed + ": the forged .nir was built");
+            } catch (const Diagnostic& error) {
+                check_equal(std::string(error.code()), std::string("E0899"), error.what());
+            }
+        }
+        {
+            auto artifact = honest_artifact;
+            check(rename(artifact, renamed), renamed + ": renamed in the artifact");
+            write_bytes(directory / "lib.nir", write_nir(artifact));
+            try {
+                backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+                fail(renamed + ": a program importing the forged artifact was built");
+            } catch (const Diagnostic& error) {
+                check(std::string(error.what()).find(expected) != std::string::npos, error.what());
+            }
+        }
+    }
+    fs::remove_all(directory);
+}
+
+// A function-value class's receiver states the function type of the class's
+// `$invoke`, which every MakeClosure of the class states too: a body cannot
+// state its receiver as a function type of its choice. And a generic class
+// whose constructors take arguments is not allocated without one, before or
+// after specialization.
+NEURA_TEST(nir, closure_receivers_and_generic_allocations_state_what_the_class_records) {
+    const auto directory = fs::temp_directory_path() / "neura-nir-closure-generic";
+    fs::remove_all(directory);
+    fs::create_directories(directory);
+    const auto library = fs::canonical(environment.source_dir / "stdlib");
+    std::ofstream(directory / "main.nra") << R"nra(let console = import:Std.Io.Console;
+let program = import:Std.Program;
+
+let G = class<T> (
+    export let value: T;
+
+    export let init = func(x: T) {
+        value = x;
+    };
+);
+
+export let Main = module : program.Entry (
+    let apply = func(f: func(int32) -> string, x: int32) -> string => f(x);
+
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let prefix = "n=";
+        console.print_line(apply(func(x: int32) -> string { return prefix .. x.to_string(); }, 4));
+        last g = new G<int32>(5);
+        console.print_line(g.value.to_string());
+        return program.ExitCode.Ok;
+    };
+);
+)nra";
+    const auto honest = lower_sources({fs::canonical(directory / "main.nra")}, {directory}, library);
+    check(verify_ir(honest).empty(), "the honest program is valid NeuraIR");
+    {
+        // The closure's receiver stated as func(int32) -> int32.
+        auto program = honest;
+        std::size_t edits = 0;
+        for (auto& body : program.bodies) {
+            if (body.owner >= program.symbols.size() || library_declaration(program, body.owner)) continue;
+            const auto owner = program.symbols[body.owner].owner;
+            if (owner >= program.symbols.size() || !program.symbols[owner].name.starts_with("$closure")) continue;
+            std::function<void(IrNode&)> walk = [&](IrNode& node) {
+                if (node.op == IrOp::Receiver && is_function_value(node.type) && node.type.arguments.size() == 2) {
+                    node.type.arguments.back() = node.type.arguments.front();
+                    ++edits;
+                }
+                for (auto* region : {&node.operands, &node.body, &node.alternative})
+                    for (auto& child : *region) walk(child);
+            };
+            for (auto& node : body.instructions) walk(node);
+        }
+        check(edits > 0, "the closure has a receiver of function type");
+        const auto issues = verify_ir(program);
+        check(!issues.empty() && issues.front().message.find("'s body has type func(int32) -> int32") != std::string::npos,
+              issues.empty() ? std::string("a closure receiver of another function type is accepted")
+                             : issues.front().message);
+    }
+    const auto generic = std::ranges::find_if(honest.symbols, [&](const IrSymbol& item) {
+        return item.kind == SymbolKind::Class && item.name == "G" && !library_declaration(honest, &item - honest.symbols.data());
+    });
+    check(generic != honest.symbols.end(), "the program declares G");
+    if (generic != honest.symbols.end()) {
+        const auto g = static_cast<SymbolId>(generic - honest.symbols.begin());
+        const auto allocate_in_main = [](IrProgram& program, IrType type) {
+            for (auto& body : program.bodies) {
+                if (body.owner >= program.symbols.size() || program.symbols[body.owner].name != "main" ||
+                    library_declaration(program, body.owner))
+                    continue;
+                IrNode allocation = literal(IrOp::Allocate, std::move(type), "", program.symbols[body.owner].span);
+                IrNode discard =
+                    literal(IrOp::Discard, IrType{TypeKind::Void, "void", no_symbol, {}}, "", allocation.span);
+                discard.operands.push_back(std::move(allocation));
+                body.instructions.insert(body.instructions.begin(), std::move(discard));
+                return;
+            }
+        };
+        const auto refused_allocation = [](const IrProgram& program, std::string_view label) {
+            const auto issues = verify_ir(program);
+            check(!issues.empty() && issues.front().message.find("an allocation without a constructor reaches") !=
+                                         std::string::npos,
+                  std::string(label) + ": " + (issues.empty() ? std::string("accepted") : issues.front().message));
+        };
+        // Before specialization: the allocation names the generic G.
+        auto before = honest;
+        auto type = before.symbols[g].type;
+        type.arguments = {IrType{TypeKind::Integer, "int32", no_symbol, {}}};
+        allocate_in_main(before, type);
+        refused_allocation(before, "G<int32> before specialization");
+        // After specialization: the instance owns its copy of G's constructor.
+        auto after = honest;
+        specialize(after);
+        const auto instance = std::ranges::find_if(after.symbols, [](const IrSymbol& item) {
+            return item.kind == SymbolKind::Class && item.name == "G<int32>";
+        });
+        check(instance != after.symbols.end(), "specialization made G<int32>");
+        if (instance != after.symbols.end()) {
+            allocate_in_main(after, instance->type);
+            refused_allocation(after, "G<int32> after specialization");
+        }
     }
     fs::remove_all(directory);
 }

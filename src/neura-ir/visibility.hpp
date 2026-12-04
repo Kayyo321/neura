@@ -84,4 +84,28 @@ private:
 // inlining move library code into program functions.
 std::vector<VerificationIssue> verify_library_visibility(const IrProgram& program);
 
+// What a constructor-less allocation runs. An Allocate that names no
+// constructor is what source's `new D()` gives when D declares no `init`.
+// IRtoNeuronConversion then runs, for D and up its base chain, the class's
+// `init` without parameters, or the field initializers alone for a class
+// that declares no `init` (converter.cpp, Converter::constructor and
+// compile_constructor). So such an allocation is valid only if the first
+// class up the chain that declares an `init` declares one without
+// parameters: that one runs, and its own body initializes its base. The
+// verifier holds this for every allocation, a program class with no
+// constructor of its own may extend a library class only under it, and
+// reflection offers the allocation only under it.
+class ConstructorChains {
+public:
+    explicit ConstructorChains(const IrProgram& program);
+    // The first class up `cls`'s chain whose every `init` takes arguments,
+    // or no_symbol when a constructor-less allocation of `cls` is valid.
+    SymbolId blocking(SymbolId cls) const;
+
+private:
+    const IrProgram& program_;
+    // A class that declares an `init`, and whether one has no parameters.
+    std::map<SymbolId, bool> declared_;
+};
+
 } // namespace neura
