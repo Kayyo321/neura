@@ -18,7 +18,9 @@ let H2OverlapClient = module:program.Entry (
         }
     };
 
-    let connect = func(authority: string, ca_file: string) -> result.Result<h2.H2Connection> {
+    // `ready` is told just before the operation a cancel case stalls in: the connect, or the close's read.
+    let exercise = func(scenario: string, authority: string, ca_file: string, ready: channels.Sender<int>)
+        -> result.Result<unit.Unit> {
         last settings: h2.Settings = new;
         settings.add(h2.SettingEnablePush, 0);
         settings.add(h2.SettingHeaderTableSize, 0);
@@ -27,20 +29,18 @@ let H2OverlapClient = module:program.Entry (
         builder.set_ca_file(ca_file);
         builder.set_server_name("localhost");
         builder.set_handshake_timeout(duration.of_millis(500));
-        return h2.connect_with(authority, settings, builder.build_client()?);
-    };
-
-    // Sends GOAWAY and waits for the peer to close, which the test's peer never does.
-    let close_both = func(connection: h2.H2Connection) -> result.Result<unit.Unit> {
-        last closed = connection.close(h2.ErrorNoError);
-        connection.close(h2.ErrorNoError)?;
-        return closed;
-    };
-
-    let exercise = func(scenario: string, authority: string, ca_file: string) -> result.Result<unit.Unit> {
-        last connection = connect(authority, ca_file)?;
+        last client = builder.build_client()?;
+        if (scenario == "cancel-connect") {
+            let _ = ready.try_send(1);
+        }
+        last connection = h2.connect_with(authority, settings, client)?;
         if (scenario != "blocked-write") {
-            return close_both(connection);
+            if (scenario == "cancel-close") {
+                let _ = ready.try_send(1);
+            }
+            last closed = connection.close(h2.ErrorNoError);
+            connection.close(h2.ErrorNoError)?;
+            return closed;
         }
         last payload = strings.to_bytes(strings.repeat("x", 16384));
         // An extension frame does not spend a DATA stream's flow-control window.
@@ -58,46 +58,24 @@ let H2OverlapClient = module:program.Entry (
         return result.Result<unit.Unit>.Err(errors.custom("test.h2.no-backpressure", "all writes completed"));
     };
 
-    // cancel-close's task: connects, says whether it did, then waits in the close.
-    let connect_then_close = func(authority: string, ca_file: string, connected: channels.Sender<bool>)
-        -> result.Result<unit.Unit> {
-        match (connect(authority, ca_file)) {
-            result.Result.Ok(connection) => {
-                let _ = connected.send(true);
-                return close_both(connection);
-            },
-            result.Result.Err(failure) => {
-                let _ = connected.send(false);
-                return result.Result<unit.Unit>.Err(failure);
-            },
-        }
-    };
-
-    // The cancel must end the wait the case is about, and the 200 ms must fall inside that wait. cancel-connect's
-    // wait is the connect, issued within a few steps of the scope's start, so the timer starts with the scope.
-    // cancel-close's wait is the close, which comes only after the TCP connect, the TLS handshake and the HTTP/2
-    // preface; a timer started before them can expire inside them on a slow machine, cancelling the connect or
-    // the close's read as it is issued. So the timer starts once the task has connected and is about to close.
-    // The connection stays in the task that made it.
+    // Cancels the stalled operation only after this task, not the one that waits, has printed four heartbeats
+    // since the waiting task said it was about to start it. The cancel no longer races the connect or handshake
+    // that comes first. The waiting task goes on from its signal to the request with a few local steps, so the
+    // trace holds another task's heartbeats between the request's issue and its cancelled delivery, unless that
+    // task is held back for the whole 100 ms of the four sleeps. The ten-second cancel only ends a run whose
+    // operation never started.
     let cancel_operation = func(scenario: string, authority: string, ca_file: string) -> result.Result<unit.Unit> {
-        if (scenario == "cancel-connect") {
-            scope (request) {
-                request.cancel_after(duration.of_millis(200))?;
-                last blocked = spawn exercise(scenario, authority, ca_file);
-                return blocked.join();
-            }
-        }
         scope (request) {
-            const [connected, ready, _] = channels.open<bool>(1);
-            last blocked = spawn connect_then_close(authority, ca_file, connected);
-            match (ready.receive()) {
-                channels.Received.Value(made) => {
-                    if (made) {
-                        request.cancel_after(duration.of_millis(200))?;
-                    }
-                },
-                _ => {},
+            request.cancel_after(duration.of_seconds(10))?;
+            const [ready, started, closer] = channels.open<int>(1);
+            last blocked = spawn exercise(scenario, authority, ca_file, ready);
+            let _ = started.receive();
+            last clock = system_clock.create();
+            for (let i in 0 .. 4) {
+                let _ = clock.sleep(duration.of_millis(25));
+                console.print_line("heartbeat");
             }
+            request.cancel();
             return blocked.join();
         }
     };
@@ -107,7 +85,7 @@ let H2OverlapClient = module:program.Entry (
             let _ = spawn heartbeat();
             last outcome = (args[0] == "cancel-connect" || args[0] == "cancel-close")
                 ? cancel_operation(args[0], args[1], args[2])
-                : exercise(args[0], args[1], args[2]);
+                : exercise(args[0], args[1], args[2], channels.open<int>(1)[0]);
             test.cancel();
             match (outcome) {
                 result.Result.Err(errors.Error.Io { kind, message: _, path: _ }) => {
