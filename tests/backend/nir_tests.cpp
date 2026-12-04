@@ -3038,7 +3038,7 @@ let clocks = import:Std.Time.SystemClock;
 
 export let Lib = module (
     export let M = class : sw.Stopwatch (
-        export let init = func(n: int) {
+        export let init = func(n: int, k: int) {
             super.init(clocks.create());
         };
     );
@@ -3047,7 +3047,7 @@ export let Lib = module (
         export let tag: int = 5;
 
         export let init = func(n: int) {
-            super.init(n);
+            super.init(k: 0, n: n);
             tag = n;
         };
     );
@@ -3076,52 +3076,92 @@ export let Main = module : program.Entry (
     };
     std::ofstream(directory / "main.nra") << with_import("Lib");
     std::ofstream(directory / "imports.nra") << with_import("\"lib.nir\".Lib");
-    // D's constructor without its first statement, super.init(n).
-    const auto drop_base = [](IrProgram& program) {
-        std::size_t dropped = 0;
+    const auto init_of = [](IrProgram& program, std::string_view cls) -> IrBody* {
         for (auto& body : program.bodies) {
             if (body.owner >= program.symbols.size() || program.symbols[body.owner].name != "init" ||
                 library_declaration(program, body.owner))
                 continue;
             const auto owner = program.symbols[body.owner].owner;
-            if (owner >= program.symbols.size() || program.symbols[owner].name != "D" || body.instructions.empty())
-                continue;
-            body.instructions.erase(body.instructions.begin());
-            ++dropped;
+            if (owner < program.symbols.size() && program.symbols[owner].name == cls && !body.instructions.empty())
+                return &body;
         }
-        return dropped;
+        return nullptr;
     };
-    const auto expected = "does not first run a constructor of";
-    {
-        auto program = lower_sources({fs::canonical(directory / "main.nra")}, {directory}, library);
-        check(verify_ir(program).empty(), "the honest program is valid NeuraIR");
-        check(drop_base(program) == 1, "D's constructor lost its base constructor");
-        const auto issues = verify_ir(program);
-        check(!issues.empty() && issues.front().message.find(expected) != std::string::npos,
-              issues.empty() ? std::string("the verifier accepts D's constructor") : issues.front().message);
-        try {
-            backend::build(read_nir(write_nir(program), "forged.nir"));
-            fail("the forged .nir was built");
-        } catch (const Diagnostic& error) {
-            check_equal(std::string(error.code()), std::string("E0899"), error.what());
-            check(std::string(error.what()).find(expected) != std::string::npos, error.what());
-        }
+    // D's constructor without its first statement, super.init(k: 0, n: n).
+    const auto drop_base = [&](IrProgram& program) {
+        auto* body = init_of(program, "D");
+        if (!body) return false;
+        body->instructions.erase(body->instructions.begin());
+        return true;
+    };
+    struct Forge {
+        std::string name;
+        std::function<bool(IrProgram&)> apply;
+        std::string expected;
+    };
+    const std::vector<Forge> forges{
+        {"D's constructor runs no base constructor", drop_base, "does not first run a constructor of"},
+        // M named as the root class: D would then have no base to construct,
+        // and the converter would construct neither M nor the Stopwatch.
+        {"M named $class",
+         [&](IrProgram& program) {
+             const auto found = std::ranges::find_if(program.symbols, [&](const IrSymbol& item) {
+                 return item.kind == SymbolKind::Class && item.name == "M" &&
+                        !library_declaration(program, static_cast<SymbolId>(&item - program.symbols.data()));
+             });
+             if (found == program.symbols.end() || !drop_base(program)) return false;
+             found->name = "$class";
+             return true;
+         },
+         "is named as the root class"},
+        // A statement other than an argument's initialization before the base
+        // constructor, inside the scoped value of the named arguments.
+        {"a store before the base constructor",
+         [&](IrProgram& program) {
+             auto* body = init_of(program, "D");
+             if (!body || body->instructions.size() < 2) return false;
+             auto* first = &body->instructions.front();
+             if (first->op == IrOp::Discard && first->operands.size() == 1) first = &first->operands.front();
+             if (first->op != IrOp::ScopedValue || first->body.empty()) return false;
+             first->body.insert(first->body.end() - 1, body->instructions[1]);
+             return true;
+         },
+         "a base initialization is not the first statement"},
+    };
+    const auto honest = lower_sources({fs::canonical(directory / "main.nra")}, {directory}, library);
+    check(verify_ir(honest).empty(), "the honest program is valid NeuraIR");
+    const auto honest_artifact = lower_sources({fs::canonical(directory / "lib.nra")}, {directory}, library);
+    write_bytes(directory / "lib.nir", write_nir(honest_artifact));
+    try {
+        backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+    } catch (const Diagnostic& error) {
+        fail(std::string("the honest artifact was refused: ") + error.what());
     }
-    {
-        auto artifact = lower_sources({fs::canonical(directory / "lib.nra")}, {directory}, library);
-        write_bytes(directory / "lib.nir", write_nir(artifact));
-        try {
-            backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
-        } catch (const Diagnostic& error) {
-            fail(std::string("the honest artifact was refused: ") + error.what());
+    for (const auto& forge : forges) {
+        {
+            auto program = honest;
+            check(forge.apply(program), forge.name + ": forged in the program");
+            const auto issues = verify_ir(program);
+            check(!issues.empty() && issues.front().message.find(forge.expected) != std::string::npos,
+                  forge.name + ": " + (issues.empty() ? std::string("accepted") : issues.front().message));
+            try {
+                backend::build(read_nir(write_nir(program), "forged.nir"));
+                fail(forge.name + ": the forged .nir was built");
+            } catch (const Diagnostic& error) {
+                check_equal(std::string(error.code()), std::string("E0899"), error.what());
+                check(std::string(error.what()).find(forge.expected) != std::string::npos, error.what());
+            }
         }
-        check(drop_base(artifact) == 1, "D's constructor lost its base constructor in the artifact");
-        write_bytes(directory / "lib.nir", write_nir(artifact));
-        try {
-            backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
-            fail("a program importing the forged artifact was built");
-        } catch (const Diagnostic& error) {
-            check(std::string(error.what()).find(expected) != std::string::npos, error.what());
+        {
+            auto artifact = honest_artifact;
+            check(forge.apply(artifact), forge.name + ": forged in the artifact");
+            write_bytes(directory / "lib.nir", write_nir(artifact));
+            try {
+                backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+                fail(forge.name + ": a program importing the forged artifact was built");
+            } catch (const Diagnostic& error) {
+                check(std::string(error.what()).find(forge.expected) != std::string::npos, error.what());
+            }
         }
     }
     fs::remove_all(directory);

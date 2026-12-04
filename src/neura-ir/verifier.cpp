@@ -277,6 +277,19 @@ private:
     }
 
     void check_symbols() {
+        // The root class: the base of every class that names no other. The
+        // verifier, the visibility rule and the converter know it by its
+        // name, which is therefore the name of at most one symbol: a class
+        // with no owner and no base, as lowering makes it (root_class).
+        bool root = false;
+        for (SymbolId id = 0; id < program_.symbols.size(); ++id) {
+            const auto& entry = symbol(id);
+            if (entry.name != "$class") continue;
+            if (root || entry.kind != SymbolKind::Class || entry.owner != no_symbol || entry.base != no_symbol)
+                report(entry.span, "the symbol " + name(id) +
+                                       " is named as the root class but is not the one class with no owner and no base");
+            root = true;
+        }
         for (SymbolId id = 0; id < program_.symbols.size(); ++id) {
             const auto& entry = symbol(id);
             if (is_static_scope(entry) &&
@@ -735,8 +748,14 @@ private:
         const auto* statement = &body.instructions[start];
         if (statement->op == IrOp::Discard && statement->operands.size() == 1) statement = &statement->operands.front();
         // Arguments given by name are evaluated in written order into
-        // locals first: the call is the result of a scoped value.
-        if (statement->op == IrOp::ScopedValue && !statement->body.empty()) statement = &statement->body.back();
+        // locals first: the call is the result of a scoped value whose
+        // other statements initialize those locals (finish_call).
+        if (statement->op == IrOp::ScopedValue && !statement->body.empty()) {
+            if (!std::all_of(statement->body.begin(), statement->body.end() - 1,
+                             [](const IrNode& item) { return item.op == IrOp::Initialize; }))
+                return nullptr;
+            statement = &statement->body.back();
+        }
         return statement->op == IrOp::BaseInitialize ? statement : nullptr;
     }
 
