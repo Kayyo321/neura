@@ -180,17 +180,34 @@ std::string describe(const Trap& trap, const nvr::Image& image, bool include_ind
     }
     if (include_indices)
         text += " in function " + std::to_string(trap.function) + " block " + std::to_string(trap.block);
-    if (image.source_map) {
-        const auto& entries = *image.source_map;
-        const auto it = std::lower_bound(entries.begin(), entries.end(), std::make_pair(trap.function, trap.block),
+    return text + location_suffix(trap_location(trap, image));
+}
+
+FrameLocation frame_location(const nvr::Image& image, std::span<const std::pair<std::uint32_t, std::uint32_t>> frames) {
+    if (!image.source_map) return {};
+    const auto& entries = *image.source_map;
+    for (std::size_t index = 0; index < frames.size(); ++index) {
+        const auto [function, block] = frames[index];
+        const auto it = std::lower_bound(entries.begin(), entries.end(), std::make_pair(function, block),
                                          [](const nvr::SourceLocation& entry, const auto& key) {
                                              return std::make_pair(entry.function, entry.block) < key;
                                          });
-        if (it != entries.end() && it->function == trap.function && it->block == trap.block) {
-            text += " at " + it->path + ":" + std::to_string(it->line) + ":" + std::to_string(it->column);
-        }
+        if (it != entries.end() && it->function == function && it->block == block) return {&*it, index != 0};
     }
-    return text;
+    return {};
+}
+
+std::string location_suffix(const FrameLocation& location) {
+    if (!location.at) return {};
+    return (location.caller ? " called from " : " at ") + location.at->path + ":" + std::to_string(location.at->line) +
+           ":" + std::to_string(location.at->column);
+}
+
+FrameLocation trap_location(const Trap& trap, const nvr::Image& image) {
+    if (trap.function == nvr::absent) return {};
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> frames{{trap.function, trap.block}};
+    frames.insert(frames.end(), trap.callers.begin(), trap.callers.end());
+    return frame_location(image, frames);
 }
 
 // Kernel arguments passed as a view into the heap entry instead of a packed
@@ -1123,8 +1140,14 @@ private:
         std::uint32_t function = 0;
         PortableGraph argument;
         std::shared_ptr<const GlobalsSnapshot> globals;
+        // The steps the item may take: its declared limit, or the steps the run
+        // had left when it started if that is fewer (`clamped`).
         std::uint64_t max_steps = 0;
+        bool clamped = false;
+        // The heap cells the item may hold: its declared limit, or the cells the
+        // run had left when it started if that is fewer (`clamped_cells`).
         std::uint64_t max_cells = 0;
+        bool clamped_cells = false;
         std::uint64_t charged_cells = 0;
         bool started = false;
         bool done = false;
@@ -1217,7 +1240,12 @@ private:
         }
         const auto type = completion.success ? import.success_type : import.error_type;
         const auto slot = completion.success ? pending.success_slot : pending.error_slot;
-        if (image_.types[type].kind != nvr::TypeKind::Void) {
+        if (image_.types[type].kind == nvr::TypeKind::Void) {
+            // A void result is the empty value, so a replayed trace cannot
+            // pass a value where the program receives none.
+            if (const auto held = host_value_holds(completion.value); !held.empty())
+                fault(TrapKind::InvalidCompletion, "host completion for void holds " + held);
+        } else {
             std::vector<std::uint64_t> temporary_roots;
             auto remaining = limits_.max_heap_cells;
             const auto value = host_to_value(completion.value, type, temporary_roots, remaining, 0);
@@ -2022,14 +2050,13 @@ private:
 
     Task& current_task() { return scheduler_->tasks.at(scheduler_->current); }
 
+    // A spawn site or a spawning frame: always user code, so the block's own
+    // location (frame_location over the one frame).
     std::string task_location(std::uint32_t function, std::uint32_t block) const {
-        if (image_.source_map) {
-            const auto& locations = *image_.source_map;
-            const auto found = std::lower_bound(locations.begin(), locations.end(), std::pair{function, block},
-                [](const auto& location, const auto& key) { return std::pair{location.function, location.block} < key; });
-            if (found != locations.end() && found->function == function && found->block == block) {
-                return found->path + ':' + std::to_string(found->line) + ':' + std::to_string(found->column);
-            }
+        const std::pair<std::uint32_t, std::uint32_t> frame{function, block};
+        if (const auto location = frame_location(image_, std::span(&frame, 1)); location.at) {
+            const auto& found = *location.at;
+            return found.path + ':' + std::to_string(found.line) + ':' + std::to_string(found.column);
         }
         return "function " + std::to_string(function) + " block " + std::to_string(block);
     }
@@ -2838,11 +2865,53 @@ private:
         auto item = std::make_unique<ParallelItem>();
         item->function = exit.target;
         item->argument = export_value(arguments[0], exit.arguments[0].type);
-        item->max_steps = static_cast<std::uint64_t>(max_steps);
-        item->max_cells = static_cast<std::uint64_t>(max_cells);
+        // The run's step limit bounds the run, whatever the program declares
+        // for an item (docs/lang/Concurrency.md section 12): an item gets the
+        // fewer of its declared steps and the steps the run has left now. The
+        // run's count at this point does not depend on the number of workers.
+        // An item inside the run's own limit, started with nothing left, would
+        // run with no budget: the run is at its limit, so it ends here. An item
+        // that uses up a clamped budget ends the run with the run's trap, at
+        // the join (finish_parallel_item). Nothing nested needs the clamp: an
+        // item's state has no scheduler, so an item can start neither an item
+        // nor a task (a scheduler operation in one traps "a parallel item
+        // cannot use tasks", and the compiler refuses a map in a worker).
+        const auto remaining = limits_.max_steps - std::min(steps_, limits_.max_steps);
+        if (remaining == 0) fault(TrapKind::StepLimit, std::to_string(limits_.max_steps) + " steps");
+        item->clamped = static_cast<std::uint64_t>(max_steps) > remaining;
+        item->max_steps = std::min(static_cast<std::uint64_t>(max_steps), remaining);
         item->charged_cells = parallel_item_cells + item->argument.cells();
         const std::vector<std::uint64_t> roots{arguments[0]};
         ensure_heap_cells(item->charged_cells, "parallel item of ", roots);
+        // The same for the heap: an item gets the fewer of its declared cells
+        // and the cells the run has left, which are the run's limit less its
+        // live cells with this item's own fixed cost counted, the quantity
+        // ensure_heap_cells compares with. That count includes entries that a
+        // collection would reclaim, so it depends on when collections ran. When
+        // the declared cells fit in what is left even so, the clamp cannot
+        // bind and the count is not needed. Otherwise the run collects first,
+        // and the cells left are those of what is reachable, which does not
+        // depend on collection timing, the tier or the number of workers (what
+        // is reachable is the program's; collection timing is not observable).
+        // No reservation: items in flight each get the same count, as for
+        // steps. An item that uses up a clamped budget ends the run with the
+        // run's heap-limit trap at the join.
+        const auto declared_cells = static_cast<std::uint64_t>(max_cells);
+        const auto cells_left = [&] {
+            const auto live = live_cells_ + item->charged_cells;
+            return limits_.max_heap_cells - std::min(live, limits_.max_heap_cells);
+        };
+        auto remaining_cells = cells_left();
+        if (declared_cells > remaining_cells) {
+            collect(roots, nullptr);
+            remaining_cells = cells_left();
+        }
+        if (remaining_cells == 0) {
+            fault(TrapKind::HeapLimit, "no heap cells of the run's " + std::to_string(limits_.max_heap_cells) +
+                                           " are left for a parallel item");
+        }
+        item->clamped_cells = declared_cells > remaining_cells;
+        item->max_cells = std::min(declared_cells, remaining_cells);
         {
 #ifndef NEURA_WASM_RUNTIME
             const std::lock_guard lock(parallel_->mutex);
@@ -2909,6 +2978,16 @@ private:
         lock.unlock();
 #endif
         remove_live_cells(finished->charged_cells);
+        // An item that used up the budget the run's limit clamped it to ended
+        // the run, not the item: the run's own trap, as --max-steps gives
+        // anywhere else.
+        if (finished->trapped && finished->clamped && finished->trap.kind == TrapKind::StepLimit) {
+            fault(TrapKind::StepLimit, std::to_string(limits_.max_steps) + " steps");
+        }
+        if (finished->trapped && finished->clamped_cells && finished->trap.kind == TrapKind::HeapLimit) {
+            fault(TrapKind::HeapLimit, "a parallel item passed the cells the run had left of its " +
+                                           std::to_string(limits_.max_heap_cells) + "-cell limit");
+        }
         if (finished->trapped) {
             auto trap = finished->trap;
             trap.detail += (trap.detail.empty() ? "" : " ") + std::string("(item ") +
@@ -3967,11 +4046,78 @@ private:
         return value;
     }
 
+    // What a host value holds besides the empty value: "a number", "text"
+    // (bytes) or "a list" (elements), the first that is present; empty for
+    // the empty value (a trace writes it as `0`), which every type but a
+    // tuple accepts.
+    static std::string host_value_holds(const HostValue& value) {
+        if (value.bits != 0) return "a number";
+        if (!value.bytes.empty()) return "text";
+        if (!value.elements.empty()) return "a list";
+        return {};
+    }
+
+    // The name of a host value's type in a completion's message.
+    std::string host_type_name(std::uint32_t type_index) const {
+        const auto& t = type(type_index);
+        switch (t.kind) {
+        case nvr::TypeKind::Void: return "void";
+        case nvr::TypeKind::Bool: return "bool";
+        case nvr::TypeKind::Unsigned: return "uint" + std::to_string(t.width);
+        case nvr::TypeKind::Signed: return "int" + std::to_string(t.width);
+        case nvr::TypeKind::Float: return "float" + std::to_string(t.width);
+        case nvr::TypeKind::BFloat: return "bfloat16";
+        case nvr::TypeKind::Text: return "text";
+        case nvr::TypeKind::Bytes: return "bytes";
+        case nvr::TypeKind::Object: return "a tuple";
+        case nvr::TypeKind::Array: return host_type_name(t.reference) + "[]";
+        case nvr::TypeKind::List: return host_type_name(t.reference) + "[list]";
+        default: return "type " + std::to_string(type_index);
+        }
+    }
+
+    // Converts a host value to a value of the image's type `type_index`. The
+    // value must use exactly the representation of its type (NVM.md, Host
+    // services): bits for a Boolean or a number, bytes for text and a byte
+    // list, elements for a tuple and any other list or array. The empty
+    // value is valid for every type but a tuple, which holds one element per
+    // field.
     std::uint64_t host_to_value(const HostValue& value, std::uint32_t type_index,
                                 std::vector<std::uint64_t>& temporary_roots, std::uint64_t& remaining,
                                 unsigned depth) {
         if (depth > 128) fault(TrapKind::InvalidCompletion, "host value nesting exceeds 128");
         const auto& t = type(type_index);
+        // Refuses the parts of the value that the type does not use.
+        const auto refuse = [&](bool bits, bool bytes, bool elements) {
+            const char* held = bits && value.bits != 0             ? "a number"
+                               : bytes && !value.bytes.empty()       ? "text"
+                               : elements && !value.elements.empty() ? "a list"
+                                                                     : nullptr;
+            if (held)
+                fault(TrapKind::InvalidCompletion, "host completion for " + host_type_name(type_index) + " holds " + held);
+        };
+        switch (t.kind) {
+        case nvr::TypeKind::Bool:
+        case nvr::TypeKind::Unsigned:
+        case nvr::TypeKind::Signed:
+        case nvr::TypeKind::Float:
+        case nvr::TypeKind::BFloat:
+            refuse(false, true, true);
+            break;
+        case nvr::TypeKind::Text:
+        case nvr::TypeKind::Bytes:
+            refuse(true, false, true);
+            break;
+        case nvr::TypeKind::Object:
+        case nvr::TypeKind::Array:
+        case nvr::TypeKind::List:
+            // The collection checks below refuse bytes where elements belong
+            // and elements where bytes belong.
+            refuse(true, false, false);
+            break;
+        default:
+            break;
+        }
         switch (t.kind) {
         case nvr::TypeKind::Bool:
             if (value.bits > 1) {
@@ -4918,7 +5064,7 @@ private:
     const ParallelItem* item_ = nullptr;
     // Function names for task dumps, when the image carries them.
     std::optional<nvr::Names> names_;
-    std::string frame_text(const FrameHeader& frame) const;
+    std::string frame_text(const FrameStack& stack, std::size_t index) const;
     std::string wait_text(std::uint64_t id, const Task& task) const;
     std::string cancellation_text(const Task& task) const;
     const nvr::Block* active_block_ = nullptr;
@@ -5037,12 +5183,23 @@ private:
 #endif
 };
 
-std::string Execution::State::frame_text(const FrameHeader& frame) const {
-    std::string text;
+std::string Execution::State::frame_text(const FrameStack& stack, std::size_t index) const {
+    const auto& frame = stack.header(index);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> frames;
+    for (auto at = index + 1; at-- > 0;) frames.emplace_back(stack.header(at).function, stack.header(at).block);
+    const auto location = frame_location(image_, frames);
+    std::string name;
     if (names_ && frame.function < names_->functions.size() && !names_->functions[frame.function].empty()) {
-        text = names_->functions[frame.function] + " at ";
+        name = names_->functions[frame.function];
     }
-    return text + task_location(frame.function, frame.block);
+    if (!location.at) {
+        return name + (name.empty() ? "" : " at ") + "function " + std::to_string(frame.function) + " block " +
+               std::to_string(frame.block);
+    }
+    const auto suffix = location_suffix(location);
+    // Without a name the location stands alone: "path:line:column", or
+    // "called from path:line:column".
+    return name.empty() ? suffix.substr(location.caller ? 1 : 4) : name + suffix;
 }
 
 std::string Execution::State::wait_text(std::uint64_t id, const Task& task) const {
@@ -5328,7 +5485,7 @@ std::string Execution::State::dump_tasks(TaskDumpFormat format) const {
             const auto& stack = stack_of(id, task);
             for (auto index = stack.size(); index-- > 0;) {
                 if (index + 1 != stack.size()) out += ',';
-                out += quoted(frame_text(stack.header(index)));
+                out += quoted(frame_text(stack, index));
             }
             out += "]}";
         }
@@ -5349,7 +5506,7 @@ std::string Execution::State::dump_tasks(TaskDumpFormat format) const {
         out += "  " + wait_text(id, task) + '\n';
         const auto& stack = stack_of(id, task);
         for (auto index = stack.size(); index-- > 0;) {
-            out += indent + "    " + frame_text(stack.header(index)) + '\n';
+            out += indent + "    " + frame_text(stack, index) + '\n';
         }
         if (const auto cancellation = cancellation_text(task); !cancellation.empty()) {
             out += indent + "    " + cancellation + '\n';

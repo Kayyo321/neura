@@ -1,5 +1,7 @@
 #pragma once
 
+#include "deep_stack.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <map>
@@ -88,7 +90,10 @@ class Diagnostic : public std::runtime_error {
 public:
     // diagnostic-code: none: the constructor itself; sites add with_code.
     Diagnostic(Span location, std::string message)
-        : std::runtime_error(std::move(message)), span(std::move(location)) {}
+        : std::runtime_error(std::move(message)), span(std::move(location)) {
+        // A diagnostic is usually thrown where it is made (deep_stack.hpp).
+        deep_stack::prepare_unwind();
+    }
 
     static Diagnostic warning(Span location, std::string name, std::string message) {
         // diagnostic-code: none: a warning has a name instead of a code.
