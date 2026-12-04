@@ -276,6 +276,23 @@ private:
         }
     }
 
+    // Whether `cls` is the class of a function value's type, which
+    // specialization makes and records (IrProgram::instances, no generic).
+    bool function_value_class(SymbolId cls) const {
+        return valid(cls) && std::ranges::any_of(program_.instances, [&](const IrInstance& item) {
+            return item.instance == cls && item.generic == no_symbol;
+        });
+    }
+
+    // A closure environment (Lowering::closure_layout) has no base until
+    // specialization makes it its function type's class, and only a closure
+    // construction makes one: the converter turns an allocation of a class
+    // with this name into a closure, which with nothing captured runs no
+    // constructor.
+    static bool closure_environment(const IrSymbol& item) {
+        return item.kind == SymbolKind::Class && item.name.starts_with("$closure");
+    }
+
     void check_symbols() {
         // The root class: the base of every class that names no other. The
         // verifier, the visibility rule and the converter know it by its
@@ -292,6 +309,11 @@ private:
         }
         for (SymbolId id = 0; id < program_.symbols.size(); ++id) {
             const auto& entry = symbol(id);
+            if (entry.kind == SymbolKind::Class && valid(entry.base) && closure_environment(symbol(entry.base)))
+                report(entry.span, "the class " + name(id) + " extends the closure environment " + name(entry.base));
+            if (closure_environment(entry) && entry.base != no_symbol && !function_value_class(entry.base))
+                report(entry.span, "the closure environment " + name(id) + " extends " + name(entry.base) +
+                                       ", not the class of its function type");
             if (is_static_scope(entry) &&
                 (!valid(entry.owner) || !class_or_interface(symbol(entry.owner).kind) ||
                  entry.type.kind != TypeKind::Module || entry.type.symbol != id || !entry.generics.empty())) {
@@ -1549,6 +1571,11 @@ private:
             break;
         case IrOp::Allocate:
             expect_type(node, TypeKind::Object, "allocation");
+            if (const auto allocated = valid(node.symbol) ? symbol(node.symbol).owner : node.type.symbol;
+                valid(allocated) && closure_environment(symbol(allocated)) &&
+                !function_value_class(symbol(allocated).base))
+                report(node.span, "an allocation makes the closure environment " + name(allocated) +
+                                      ", which only a closure construction makes");
             if (node.symbol == no_symbol && valid(node.type.symbol) &&
                 symbol(node.type.symbol).kind == SymbolKind::Class) {
                 // What `new D()` gives for a D that declares no constructor;

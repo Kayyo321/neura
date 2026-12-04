@@ -3167,6 +3167,127 @@ export let Main = module : program.Entry (
     fs::remove_all(directory);
 }
 
+// The converter makes a closure of an allocation of a class named as a
+// closure environment, and with nothing captured runs no constructor. Only a
+// closure construction makes one, and it has no base but its function type's
+// class. The forges rename a program class over a fieldless library class
+// whose constructor has an effect, and one with no base, by both routes. No
+// installed library class has that shape, so the test adds one to a copy of
+// the library.
+NEURA_TEST(nir, only_a_closure_construction_makes_a_closure_environment) {
+    const auto directory = fs::temp_directory_path() / "neura-nir-closure-environment";
+    fs::remove_all(directory);
+    fs::create_directories(directory);
+    const auto copied = directory / "library";
+    fs::copy(environment.source_dir / "stdlib", copied, fs::copy_options::recursive);
+    fs::create_directories(copied / "std" / "zz");
+    std::ofstream(copied / "std" / "zz" / "guarded.nra") << R"nra(let console = import:Std.Io.Console;
+
+export let Guarded = module (
+    export let Guard = class (
+        export let init = func() {
+            console.print_line("guard");
+        };
+    );
+);
+)nra";
+    const auto library = fs::canonical(copied);
+    std::ofstream(directory / "lib.nra") << R"nra(let guarded = import:Std.Zz.Guarded;
+let console = import:Std.Io.Console;
+
+export let Lib = module (
+    export let Mark = class : guarded.Guard (
+        export let init = func() {
+            super.init();
+        };
+
+        export let show = func() -> string => "mark";
+    );
+
+    export let Plain = class (
+        export let init = func() {
+            console.print_line("plain");
+        };
+
+        export let show = func() -> string => "plain shown";
+    );
+
+    export let mark = func() -> Mark => new Mark();
+    export let plain = func() -> Plain => new Plain();
+);
+)nra";
+    const std::string main_text = R"nra(let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let lib = import:LIB;
+
+export let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        console.print_line(lib.mark().show());
+        console.print_line(lib.plain().show());
+        return program.ExitCode.Ok;
+    };
+);
+)nra";
+    const auto with_import = [&](const std::string& path) {
+        auto text = main_text;
+        text.replace(text.find("LIB"), 3, path);
+        return text;
+    };
+    std::ofstream(directory / "main.nra") << with_import("Lib");
+    std::ofstream(directory / "imports.nra") << with_import("\"lib.nir\".Lib");
+    // Plain also loses its base, the root, as a closure environment has
+    // none before specialization: only its allocation is then left to refuse.
+    const auto rename = [](IrProgram& program, std::string_view from) {
+        for (SymbolId id = 0; id < program.symbols.size(); ++id) {
+            auto& item = program.symbols[id];
+            if (item.kind == SymbolKind::Class && item.name == from && !library_declaration(program, id)) {
+                item.name = "$closure" + std::string(from);
+                if (from == "Plain") item.base = no_symbol;
+                return true;
+            }
+        }
+        return false;
+    };
+    const std::vector<std::pair<std::string, std::string>> forges{
+        {"Mark", "the closure environment %"}, {"Plain", "which only a closure construction makes"}};
+    const auto honest = lower_sources({fs::canonical(directory / "main.nra")}, {directory}, library);
+    check(verify_ir(honest).empty(), "the honest program is valid NeuraIR");
+    const auto honest_artifact = lower_sources({fs::canonical(directory / "lib.nra")}, {directory}, library);
+    write_bytes(directory / "lib.nir", write_nir(honest_artifact));
+    try {
+        backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+    } catch (const Diagnostic& error) {
+        fail(std::string("the honest artifact was refused: ") + error.what());
+    }
+    for (const auto& [renamed, expected] : forges) {
+        {
+            auto program = honest;
+            check(rename(program, renamed), renamed + ": renamed in the program");
+            const auto issues = verify_ir(program);
+            check(!issues.empty() && issues.front().message.find(expected) != std::string::npos,
+                  renamed + ": " + (issues.empty() ? std::string("accepted") : issues.front().message));
+            try {
+                backend::build(read_nir(write_nir(program), "forged.nir"));
+                fail(renamed + ": the forged .nir was built");
+            } catch (const Diagnostic& error) {
+                check_equal(std::string(error.code()), std::string("E0899"), error.what());
+            }
+        }
+        {
+            auto artifact = honest_artifact;
+            check(rename(artifact, renamed), renamed + ": renamed in the artifact");
+            write_bytes(directory / "lib.nir", write_nir(artifact));
+            try {
+                backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+                fail(renamed + ": a program importing the forged artifact was built");
+            } catch (const Diagnostic& error) {
+                check(std::string(error.what()).find(expected) != std::string::npos, error.what());
+            }
+        }
+    }
+    fs::remove_all(directory);
+}
+
 // A function-value class's receiver states the function type of the class's
 // `$invoke`, which every MakeClosure of the class states too: a body cannot
 // state its receiver as a function type of its choice. And a generic class
