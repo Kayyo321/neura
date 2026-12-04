@@ -56,16 +56,17 @@ def serve(listener, context, case, release):
             return
         try:
             connection = context.wrap_socket(accepted, server_side=True)
-        except ssl.SSLError:
-            if case in {"wrong-hostname", "untrusted", "default-trust"}:
-                return
-            raise
-        except ConnectionError:
+        except (ConnectionError, ssl.SSLEOFError):
             # In these cases the client ends the connection itself, as soon as it has seen the certificate or the
             # protocol the server chose. Its handshake can be complete while this end is still finishing its own
-            # (sending session tickets), and on Windows the close then aborts the connection under the handshake.
-            # No preface was read then either; what the client reported is checked by the caller.
+            # (sending session tickets), and it closes without a TLS shutdown; on Windows the close then reaches
+            # this end as an aborted connection or as an end of stream under the handshake. No preface was read
+            # then either; what the client reported is checked by the caller.
             if case in {"wrong-hostname", "untrusted", "default-trust", "wrong-alpn"}:
+                return
+            raise
+        except ssl.SSLError:
+            if case in {"wrong-hostname", "untrusted", "default-trust"}:
                 return
             raise
         with connection:
@@ -74,8 +75,9 @@ def serve(listener, context, case, release):
             if case == "wrong-alpn":
                 try:
                     received = connection.recv(1)
-                except ConnectionError:
-                    # The client's close reached this end as a reset, with nothing read before it.
+                except (ConnectionError, ssl.SSLEOFError):
+                    # The client's close reached this end as a reset, or as an end of stream without a TLS
+                    # shutdown, with nothing read before it.
                     received = b""
                 assert received == b"", "preface sent without h2 ALPN"
                 return
