@@ -3,7 +3,9 @@
 runs as the same body written with a return in each arm.
 
 Each program in returned-conditionals/ comes in two forms: NAME.ternary.nra
-returns a conditional, NAME.returns.nra writes an if with a return in each
+returns a conditional (NAME.return-if.nra writes it as `return if`, as at
+the library's sites with postfix `?` in an arm and with arms that agree
+through an interface), NAME.returns.nra writes an if with a return in each
 arm. In tiers 0, 1 and 2 and with the native JIT where it exists:
   * both forms print the expected output and exit with status 0;
   * outside blocks with cleanups, both take the same steps, and the returned
@@ -40,6 +42,7 @@ EXPECTED = {
               'parse bad\nclose inner\ninner defer\nclose outer\nouter defer\nerror\n'
               'plain\nclose inner\ninner defer\nclose outer\nouter defer\nok 0\n'
               'yes\n3\nno\n0\n'),
+    'sites': 'parse good\nok v1 5\nparse bad\nerror\nok v2\n4\n27\n',
 }
 # Programs whose returned conditionals leave a block with cleanups. Those
 # keep the merge block, so only their output is compared.
@@ -70,7 +73,10 @@ class ReturnedConditionalTests(unittest.TestCase):
     def test_both_forms_run_alike(self):
         with tempfile.TemporaryDirectory() as scratch:
             for name, expected in EXPECTED.items():
-                ternary, ternary_slots = self.build(scratch, PROGRAMS / (name + '.ternary.nra'))
+                conditional = PROGRAMS / (name + '.ternary.nra')
+                if not conditional.exists():
+                    conditional = PROGRAMS / (name + '.return-if.nra')
+                ternary, ternary_slots = self.build(scratch, conditional)
                 written, written_slots = self.build(scratch, PROGRAMS / (name + '.returns.nra'))
                 if name not in CLEANUPS:
                     self.assertLessEqual(ternary_slots, written_slots, name)
