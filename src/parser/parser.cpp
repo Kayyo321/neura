@@ -2297,11 +2297,13 @@ private:
         return true;
     }
 
-    // docs/design/Expressions030.md, Return forms. `return if (c1) -> v1;
-    // else if (c2) -> v2; else -> v3` is the statement `if (c1) { return v1; }
-    // else if (c2) { return v2; } else { return v3; }`; the `;` after a
-    // non-final arm is optional. The current token is `if`.
-    Statement return_if(std::size_t start) {
+    // docs/lang/CoreLanguage.md, Return forms. `return if (c1) -> v1;
+    // else if (c2) -> v2; else -> v3` returns the value of the conditional
+    // `c1 ? v1 : c2 ? v2 : v3`: the result is that Conditional, nested for
+    // `else if`, each spanning from its `if`. The `;` after a non-final arm
+    // is optional. The current token is `if`.
+    Expr return_if() {
+        const auto start = cursor_;
         const auto malformed = [&](const std::string& message, const std::string& label) {
             return Diagnostic(current().span, message).with_code("E0264").label(label)
                 .help("write each arm as '-> value', as in 'return if (c) -> a; else -> b;'");
@@ -2313,25 +2315,21 @@ private:
                           "they are specified and pending");
             if (!at("->")) throw malformed("expected '->' before the value of a 'return if' arm", "expected '->'");
             advance();
-            Statement value{};
-            value.kind = Statement::Kind::Return;
-            value.expressions.push_back(expression());
-            value.span = span_from(start);
-            return value;
+            return expression();
         };
         advance();
-        Statement arm{};
-        arm.kind = Statement::Kind::If;
-        arm.expressions.push_back(condition("if"));
-        arm.body.push_back(arm_value());
+        auto test = condition("if");
+        auto when_true = arm_value();
         match(";");
         if (!at("else"))
             throw malformed("a 'return if' needs a final 'else'", "expected 'else -> value'");
         advance();
-        if (at("if") && next_is(1, "(")) arm.alternative.push_back(return_if(start));
-        else arm.alternative.push_back(arm_value());
-        arm.span = span_from(start);
-        return arm;
+        auto when_false = at("if") && next_is(1, "(") ? return_if() : arm_value();
+        auto conditional = make_expression(Expr::Kind::Conditional, span_from(start));
+        conditional.operands.push_back(std::move(test));
+        conditional.operands.push_back(std::move(when_true));
+        conditional.operands.push_back(std::move(when_false));
+        return conditional;
     }
 
     Statement simple_statement() {
@@ -2340,14 +2338,14 @@ private:
             const auto start = cursor_ - 1;
             result.kind = Statement::Kind::Return;
             if (at("if") && next_is(1, "(")) {
-                result = return_if(start);
+                result.expressions.push_back(return_if());
             } else if (!at(";")) {
                 result.expressions.push_back(expression());
             }
             // docs/design/Expressions030.md, Return forms: `return v unless g;`
             // is `if (!(g)) { return v; }`. `unless` is a guard only after a
             // complete return value; elsewhere it is an ordinary name.
-            if ((result.kind != Statement::Kind::Return || !result.expressions.empty()) && at_contextual("unless")) {
+            if (!result.expressions.empty() && at_contextual("unless")) {
                 result.span = span_from(start);
                 const auto guard_word = advance().span;
                 auto guard = expression();

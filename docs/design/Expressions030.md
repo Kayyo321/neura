@@ -175,6 +175,8 @@ Inclusive ranges lower to the operations of the existing range lowering, so they
 
 ## String chains
 
+Revised in 0.3.1: any nesting of string `+` and `..`, parentheses included, is one join with one allocation, and adjacent constants fold across the nesting ([String chains](../lang/CoreLanguage.md#string-chains)). The Parentheses and `+` rows, the parenthesis limit of Literal folding, the separate parenthesized node below, and edge case 38 describe 0.3.0.
+
 At level 16, a range node whose first operand has static type `string` is a string chain. Lowering decides the role this way: lower the first operand with the expected type when it is `string`, otherwise without one; a `string` result makes a chain; an integer result makes a range, which keeps its contextual typing (an expected collection type still types integer literal bounds).
 
 | Rule | Detail | Status |
@@ -212,7 +214,7 @@ A chain of two or more operands after folding lowers to `concat text` (NeuraIR o
 
 | Rule | Detail | Status |
 | --- | --- | --- |
-| `return if`. | `return if (c1) -> v1; else if (c2) -> v2; else -> v3;` evaluates the conditions in order until one is true, then evaluates only the selected value and returns it. Each condition is a `bool`; each value must be assignable to the function's result type, as a `return` value is. The final `else` is required. The `;` after a non-final arm is optional, so `return if (c) -> a else -> b;` is the same statement. It builds the same image as `if (c1) { return v1; } else if (c2) { return v2; } else { return v3; }`. | implemented, proposed |
+| `return if`. | `return if (c1) -> v1; else if (c2) -> v2; else -> v3;` evaluates the conditions in order until one is true, then evaluates only the selected value and returns it. Each condition is a `bool`; each value must be assignable to the function's result type, as a `return` value is. The final `else` is required. The `;` after a non-final arm is optional, so `return if (c) -> a else -> b;` is the same statement. It builds the same image as `if (c1) { return v1; } else if (c2) { return v2; } else { return v3; }`. (Revised in 0.3.1: it is the return of the conditional `c1 ? v1 : c2 ? v2 : v3`, with the result type as the conditional's type, and behaves as that `if`; see [Return forms](../lang/CoreLanguage.md#return-forms).) | implemented, proposed |
 | `unless`. | `return v unless g;` evaluates the `bool` guard first and once; when it is true the statement does nothing, otherwise `v` is evaluated and returned. It builds the same image as `if (!(g)) { return v; }`. The guard applies to the whole return value, including a `return if` or a `return match`. A bare `return;` takes no guard: `return unless g;` keeps its existing meaning, the return of a binding named `unless` followed by a parse error, and is not a guard. | implemented, proposed |
 | `unless` is contextual. | It is a guard only directly after a complete return value. A binding or function named `unless` keeps its meaning: `return unless;`, `return unless(x);` and `return unless[i];` return or use it, and `return unless unless flag;` uses it as the value and `flag` as the guard. | implemented, proposed |
 | Definite return. | A guarded return can fall through, so it does not end a non-`void` function; a `return if` with its final `else` always returns. | implemented, proposed |
@@ -339,7 +341,7 @@ Every other rejection uses an existing code: operand types of `not` and `!==` as
 - **`\u` in character literals up to FF (revised).** The first version of this note had no `\u` escape in character literals. After the owner approved Unicode escapes and asked that strings and character literals share their escapes, `'\u{E9}'` names the byte 0xE9, as `'A'` names 65, and anything above FF stays E0260 pointing to `Std.Core.Character`, so the one-byte rule is unchanged.
 - **`\x` in strings must leave valid UTF-8.** Strings are UTF-8 text, so a `\x` escape is allowed where the bytes together stay valid UTF-8 and is E0270 otherwise; limiting `\x` in strings to 00-7F, as Rust does, was the rejected alternative.
 - **`..=` has two roles.** By the owner's decision of 2026-11-17, `..=` in an expression is the inclusive range, and a statement that is exactly `place ..= text;` is concatenation assignment; an integer place is E0262 explaining both, so neither reading is chosen silently.
-- **Chains are flat and n-ary.** Associativity does not change the text, and a flat chain is what lets the compiler allocate once; parentheses mark a separate allocation.
+- **Chains are flat and n-ary.** Associativity does not change the text, and a flat chain is what lets the compiler allocate once; parentheses mark a separate allocation. (Revised in 0.3.1, see [String chains](#string-chains).)
 - **A new runtime operation for chains.** The existing `+` path builds a byte collection and then the text, so no existing operation can produce the text with one allocation; one state operation with a loader-validated signature is the smallest addition.
 - **`!==` does not chain.** It follows `===`, which does not form comparison chains today; chains for both are a separate change.
 - **The `;` before `else` in `return if` is optional.** The owner's request writes `return if (...) -> a else -> b;` and the module plan writes a `;` after each arm; both read unambiguously.
