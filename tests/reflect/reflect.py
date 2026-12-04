@@ -165,6 +165,53 @@ export let Main = module:program.Entry (
 '''
 
 
+SEAL_IMPORT = '''let program = import:Std.Program;
+let sealed = import:{module};
+export let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {{
+        let seal = sealed.Seal.Library;
+        return program.ExitCode.Ok;
+    }};
+);
+'''
+
+# Imports the public types whose constructors take a shared seal, and prints any seal descriptor, each constructor
+# with a parameter named seal, and the constructors of each Pending instance.
+SEAL_WALK = '''let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let registry = import:Std.Reflect.Core.TypeRegistry;
+let pending = import:Std.Concurrent.Pending;
+let quic_connection = import:Std.Net.Quic.QuicConnection;
+let quic_endpoint = import:Std.Net.Quic.QuicEndpoint;
+let quic_stream = import:Std.Net.Quic.QuicStream;
+
+let held: pending.Pending<int>[list] = new;
+
+export let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        console.print_line("held " .. held.length.to_string());
+        for (let i: int = 0; i < registry.count(); i++) {
+            last d = registry.at(i);
+            if (d.identity.contains("Seal")) {
+                console.print_line("seal type: " .. d.identity);
+            }
+            if (d.identity.contains("@std/std/concurrent/pending.nra")) {
+                console.print_line("pending: " .. d.identity .. " constructors " .. d.constructors.length.to_string());
+            }
+            for (let c in d.constructors) {
+                for (let p in c.parameters) {
+                    if (p.name == "seal") {
+                        console.print_line(d.qualified_name .. " " .. c.to_string());
+                    }
+                }
+            }
+        }
+        return program.ExitCode.Ok;
+    };
+);
+'''
+
+
 class ReflectBoundaryTests(unittest.TestCase):
     def test_programs_in_every_build(self):
         programs = sorted(PROGRAMS.glob('*.expected'))
@@ -273,11 +320,47 @@ class ReflectBoundaryTests(unittest.TestCase):
     def test_no_seal_has_a_public_alias(self):
         seals = 0
         for file in (STDLIB / 'std').rglob('*.nra'):
+            path = file.relative_to(STDLIB).as_posix()
             text = file.read_text(encoding='utf-8')
             seals += len(re.findall(r'^\s+let Seal = enum', text, re.M))
-            self.assertNotRegex(text, r'export let \w+ = (\w+\.)?Seal\s*;', file.as_posix())
-            self.assertNotRegex(text, r'export let Seal\b', file.as_posix())
+            # No file re-exports a seal under any name: an exported alias whose right side ends in `.Seal`. This
+            # covers the shared seals of Std.Concurrent.Internal.Started and Std.Net.Quic.Internal.HostCalls too.
+            self.assertNotRegex(text, r'export let \w+ = (\w+\.)?Seal\s*;', path)
+            # A seal that several library files share is exported from a module with an `internal` path component,
+            # which a program cannot import (E0702), whose declarations a .nir program body cannot name (the
+            # lowered-IR visibility rule), and whose types reflection leaves out. Everywhere else a seal stays
+            # private to its module.
+            if not internal_path(path):
+                self.assertNotRegex(text, r'export let Seal\b', path)
         self.assertGreaterEqual(seals, 8)
+
+    def test_a_program_cannot_obtain_a_shared_seal(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = pathlib.Path(scratch)
+            for module in ('Std.Concurrent.Internal.Started', 'Std.Net.Quic.Internal.HostCalls'):
+                with self.subTest(module=module):
+                    source = directory / 'imports.nra'
+                    source.write_text(SEAL_IMPORT.format(module=module))
+                    result = run('build', str(source), '-o', str(directory / 'imports.nvr'))
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('E0702', result.stderr)
+            source = directory / 'seals.nra'
+            source.write_text(SEAL_WALK)
+            image = directory / 'seals.nvr'
+            result = run('build', str(source), '-o', str(image))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = run('run', str(image))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = result.stdout.splitlines()
+            # Neither seal has a descriptor.
+            self.assertEqual([line for line in lines if line.startswith('seal type: ')], [])
+            # Each QUIC handle's constructor is listed with its seal parameter's type withheld, so it cannot be
+            # called dynamically; Pending strips its members, so reflection lists no constructor of it at all.
+            for handle in ('QuicConnection', 'QuicEndpoint', 'QuicStream'):
+                self.assertTrue(any(line.startswith(f'{handle}.{handle} init(seal: ?,') for line in lines), lines)
+            pending = [line for line in lines if line.startswith('pending: ')]
+            self.assertTrue(pending, lines)
+            self.assertTrue(all(line.endswith(' constructors 0') for line in pending), pending)
 
 
 if __name__ == '__main__':
