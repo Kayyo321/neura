@@ -1298,6 +1298,17 @@ if(BUILD_TESTING)
             COMMAND neura_kernel_tests ${suite} "${CMAKE_CURRENT_SOURCE_DIR}")
     endforeach()
 
+    # Every kernel of the table called with random and boundary arguments in
+    # exactly sized allocations, each call twice with other buffer contents
+    # (docs/design/MemorySafety031.md, gap 20). Under the address and
+    # undefined-behavior sanitizers it reports any access past a length, a
+    # capacity or a state; the long campaigns run by hand, in the fuzz slot.
+    add_executable(neura_kernel_fuzz tests/fuzz/kernel_fuzz.cpp)
+    target_link_libraries(neura_kernel_fuzz PRIVATE neura_kernels)
+    neura_target_defaults(neura_kernel_fuzz)
+    add_test(NAME kernel-fuzz COMMAND neura_kernel_fuzz run --seed 1 --iterations 200)
+    add_test(NAME kernel-fuzz-exponents COMMAND neura_kernel_fuzz exponents)
+
     # The platform layer, one entry per module, on every host.
     add_executable(neura_platform_tests tests/platform/platform_tests.cpp)
     target_link_libraries(neura_platform_tests PRIVATE neura_platform)
@@ -1888,6 +1899,20 @@ if(BUILD_TESTING AND NEURA_SDK)
     # with this tree's standard library (scripts/check-migration-images.py).
     add_test(NAME migration-listings COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/migration-listings.py" "$<TARGET_FILE:neura>")
+    # A program's own .nir builds the program: 21 programs that between them use the
+    # on-demand additions of lowering to a library file that the repository's programs
+    # make (tests/tools/nir-corpus-subset.py).
+    add_test(NAME nir-corpus-subset COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/nir-corpus-subset.py" "$<TARGET_FILE:neura>"
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(nir-corpus-subset PROPERTIES TIMEOUT 900)
+    # A parallel item cannot outlast the run's step limit (gap 34 of the memory-safety case).
+    add_test(NAME parallel-step-clamp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/parallel-step-clamp.py" "$<TARGET_FILE:neura>"
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    # And a parallel item cannot hold more heap than the run has left (gap 35).
+    add_test(NAME parallel-heap-clamp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/parallel-heap-clamp.py" "$<TARGET_FILE:neura>")
 
     add_test(NAME typed-numeric-literals COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/typed-numeric-literals.py" "$<TARGET_FILE:neura>")

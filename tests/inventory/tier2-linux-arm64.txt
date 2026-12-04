@@ -122,6 +122,8 @@ kernels-integer
 kernels-math
 kernels-sort
 kernels-table
+kernel-fuzz
+kernel-fuzz-exponents
 kernels-text
 laws-class-existentials
 laws-ordered-quantifiers
@@ -203,6 +205,9 @@ nir-link
 nir-library-identity
 nir-core-roundtrip
 migration-listings
+nir-corpus-subset
+parallel-step-clamp
+parallel-heap-clamp
 nir-visibility-routes
 nvm-wait-source
 nvm-wait-source-epoll
