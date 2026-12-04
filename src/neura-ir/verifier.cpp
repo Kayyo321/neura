@@ -136,10 +136,13 @@ bool prepared_constant(const IrNode& node) {
 class Verifier {
 public:
     explicit Verifier(const IrProgram& program)
-        : program_(program), initialized_(program.symbols.size(), false), chains_(program) {
+        : program_(program), initialized_(program.symbols.size(), false), chains_(program),
+          function_values_(program.symbols.size(), false) {
         for (SymbolId id = 0; id < program.symbols.size(); ++id)
             if (program.symbols[id].kind == SymbolKind::Function && program.symbols[id].name == "$invoke")
                 invokes_.emplace(program.symbols[id].owner, id);
+        for (const auto& item : program.instances)
+            if (item.generic == no_symbol && item.instance < function_values_.size()) function_values_[item.instance] = true;
     }
 
     std::vector<VerificationIssue> run() {
@@ -209,6 +212,9 @@ private:
     std::vector<std::vector<SymbolId>> scopes_;
     std::vector<bool> initialized_;
     ConstructorChains chains_;
+    // The classes of function values' types, by symbol id: those that
+    // specialization records in IrProgram::instances with no generic.
+    std::vector<bool> function_values_;
 
     bool valid(SymbolId id) const { return id < program_.symbols.size(); }
     const IrSymbol& symbol(SymbolId id) const { return program_.symbols[id]; }
@@ -278,11 +284,7 @@ private:
 
     // Whether `cls` is the class of a function value's type, which
     // specialization makes and records (IrProgram::instances, no generic).
-    bool function_value_class(SymbolId cls) const {
-        return valid(cls) && std::ranges::any_of(program_.instances, [&](const IrInstance& item) {
-            return item.instance == cls && item.generic == no_symbol;
-        });
-    }
+    bool function_value_class(SymbolId cls) const { return valid(cls) && function_values_[cls]; }
 
     // A closure environment (Lowering::closure_layout) has no base until
     // specialization makes it its function type's class, and only a closure

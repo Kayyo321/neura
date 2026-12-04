@@ -3167,6 +3167,126 @@ export let Main = module : program.Entry (
     fs::remove_all(directory);
 }
 
+// A .nir holds its own copy of the root class and of each primitive
+// reference layout. The loader compares them with the compiler's own for a
+// .nir given to a command and for an imported artifact alike, including one
+// that names no library file, and with no installed library.
+NEURA_TEST(nir, the_root_class_and_reference_layouts_of_a_nir_are_the_compilers_own) {
+    const auto directory = fs::temp_directory_path() / "neura-nir-root-and-references";
+    fs::remove_all(directory);
+    fs::create_directories(directory);
+    const auto library = fs::canonical(environment.source_dir / "stdlib");
+    std::ofstream(directory / "lib.nra") << R"nra(export let Lib = module (
+    export let Box = class (
+        export let tag: int32 = 3;
+    );
+
+    export let same = func(box: Box) -> bool => box.equals(box);
+
+    export let bump = func(value: &int32) {
+        value += 1;
+    };
+);
+)nra";
+    std::ofstream(directory / "imports.nra") << R"nra(let console = import:Std.Io.Console;
+let program = import:Std.Program;
+let lib = import:"lib.nir".Lib;
+
+export let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let count: int32 = 1;
+        lib.bump(count);
+        console.print_line(lib.same(new lib.Box()).to_string() + " " + count.to_string());
+        return program.ExitCode.Ok;
+    };
+);
+)nra";
+    const auto honest = lower_sources({fs::canonical(directory / "lib.nra")}, {directory}, library);
+    check(std::ranges::none_of(honest.symbols, [](const IrSymbol& item) {
+              return item.kind == SymbolKind::File && !item.library_path.empty();
+          }), "the module names no library file");
+    const auto root = [](const IrProgram& program) {
+        return static_cast<SymbolId>(std::ranges::find_if(program.symbols, [](const IrSymbol& item) {
+                   return item.kind == SymbolKind::Class && item.owner == no_symbol && item.name == "$class";
+               }) - program.symbols.begin());
+    };
+    const auto reference = [](const IrProgram& program) {
+        return static_cast<SymbolId>(std::ranges::find_if(program.symbols, [](const IrSymbol& item) {
+                   return item.kind == SymbolKind::Class && item.type.name == "&int32";
+               }) - program.symbols.begin());
+    };
+    check(root(honest) < honest.symbols.size() && reference(honest) < honest.symbols.size(),
+          "the module holds a root class and an &int32 layout");
+    const std::vector<std::pair<std::string, std::function<void(IrProgram&)>>> forges{
+        {"the root's equals inverted",
+         [&](IrProgram& program) {
+             const auto cls = root(program);
+             for (auto& body : program.bodies) {
+                 if (body.owner >= program.symbols.size() || program.symbols[body.owner].owner != cls ||
+                     program.symbols[body.owner].name != "equals")
+                     continue;
+                 std::function<void(IrNode&)> walk = [&](IrNode& node) {
+                     if (node.op == IrOp::Binary && node.text == "==") node.text = "!=";
+                     for (auto* region : {&node.operands, &node.body, &node.alternative})
+                         for (auto& child : *region) walk(child);
+                 };
+                 for (auto& node : body.instructions) walk(node);
+             }
+         }},
+        {"the reference layout's $value renamed",
+         [&](IrProgram& program) {
+             for (auto& item : program.symbols)
+                 if (item.owner == reference(program) && item.name == "$value") item.name = "$renamed";
+         }},
+        {"a $owner added to the reference layout",
+         [&](IrProgram& program) {
+             IrSymbol field{};
+             field.kind = SymbolKind::Field;
+             field.name = "$owner";
+             field.owner = reference(program);
+             field.span = program.symbols[field.owner].span;
+             field.type = IrType{TypeKind::Integer, "int64", no_symbol, {}};
+             program.symbols.push_back(field);
+         }},
+    };
+    const auto file = directory / "lib.nir";
+    const auto accepted = [&](const IrProgram& program, const fs::path& with, const std::string& label) {
+        try {
+            check_artifact_library(file, write_nir(program), with);
+        } catch (const Diagnostic& error) {
+            fail(label + ": refused: " + error.what());
+        }
+    };
+    accepted(honest, library, "the honest module");
+    accepted(honest, {}, "the honest module with no installed library");
+    write_bytes(file, write_nir(honest));
+    try {
+        backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+    } catch (const Diagnostic& error) {
+        fail(std::string("the honest artifact was refused: ") + error.what());
+    }
+    for (const auto& [label, forge] : forges) {
+        auto program = honest;
+        forge(program);
+        for (const auto& with : {library, fs::path{}}) {
+            try {
+                check_artifact_library(file, write_nir(program), with);
+                fail(label + ": the .nir was accepted" + (with.empty() ? " with no installed library" : ""));
+            } catch (const Diagnostic& error) {
+                check_equal(std::string(error.code()), std::string("E0707"), label + ": " + error.what());
+            }
+        }
+        write_bytes(file, write_nir(program));
+        try {
+            backend::build(lower_sources({fs::canonical(directory / "imports.nra")}, {directory}, library));
+            fail(label + ": a program importing it was built");
+        } catch (const Diagnostic& error) {
+            check_equal(std::string(error.code()), std::string("E0707"), label + " (imported): " + error.what());
+        }
+    }
+    fs::remove_all(directory);
+}
+
 // The converter makes a closure of an allocation of a class named as a
 // closure environment, and with nothing captured runs no constructor. Only a
 // closure construction makes one, and it has no base but its function type's
@@ -3212,8 +3332,16 @@ export let Lib = module (
         export let show = func() -> string => "plain shown";
     );
 
+    export let Base = class (
+        export let show = func() -> string => "base shown";
+    );
+
+    export let Sub = class : Base (
+    );
+
     export let mark = func() -> Mark => new Mark();
     export let plain = func() -> Plain => new Plain();
+    export let sub = func() -> Base => new Sub();
 );
 )nra";
     const std::string main_text = R"nra(let console = import:Std.Io.Console;
@@ -3224,6 +3352,7 @@ export let Main = module : program.Entry (
     export let.override main = func(args: string[]) -> program.ExitCode {
         console.print_line(lib.mark().show());
         console.print_line(lib.plain().show());
+        console.print_line(lib.sub().show());
         return program.ExitCode.Ok;
     };
 );
@@ -3235,21 +3364,23 @@ export let Main = module : program.Entry (
     };
     std::ofstream(directory / "main.nra") << with_import("Lib");
     std::ofstream(directory / "imports.nra") << with_import("\"lib.nir\".Lib");
-    // Plain also loses its base, the root, as a closure environment has
-    // none before specialization: only its allocation is then left to refuse.
+    // Plain and Base also lose their base, the root, as a closure environment
+    // has none before specialization: what is left to refuse is Plain's
+    // allocation, and Sub, which extends Base.
     const auto rename = [](IrProgram& program, std::string_view from) {
         for (SymbolId id = 0; id < program.symbols.size(); ++id) {
             auto& item = program.symbols[id];
             if (item.kind == SymbolKind::Class && item.name == from && !library_declaration(program, id)) {
                 item.name = "$closure" + std::string(from);
-                if (from == "Plain") item.base = no_symbol;
+                if (from != "Mark") item.base = no_symbol;
                 return true;
             }
         }
         return false;
     };
     const std::vector<std::pair<std::string, std::string>> forges{
-        {"Mark", "the closure environment %"}, {"Plain", "which only a closure construction makes"}};
+        {"Mark", "the closure environment %"}, {"Plain", "which only a closure construction makes"},
+        {"Base", "extends the closure environment %"}};
     const auto honest = lower_sources({fs::canonical(directory / "main.nra")}, {directory}, library);
     check(verify_ir(honest).empty(), "the honest program is valid NeuraIR");
     const auto honest_artifact = lower_sources({fs::canonical(directory / "lib.nra")}, {directory}, library);
