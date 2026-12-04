@@ -27,7 +27,8 @@ but are not counted: the migration rewrites what the source declares.
 A declaration seen in several programs is counted once, keyed by where it is
 declared; its state is the strongest any program gives it. `--only PREFIX`
 keeps the declarations and constructors declared in files under PREFIX (an
-absolute or working-directory-relative path), so a run over tests can leave
+absolute or working-directory-relative path, compared after resolving links
+and, on Windows, ignoring case), so a run over tests can leave
 out the library they import.
 """
 
@@ -56,6 +57,20 @@ SEEDS = {"nil", "compared-with-nil", "never-stored", "default-nil"}
 STRENGTH = {"present": 0, "unknown": 1, "nil": 2, "optional": -1}
 
 
+def normalized(path, paths=os.path):
+    """`path` as a comparable string: absolute, links resolved, and in the
+    platform's case and separators (on Windows, `C:\\Temp` and `c:/temp` agree)."""
+    return paths.normcase(paths.realpath(path))
+
+
+def under(path, prefix, paths=os.path):
+    """Whether `path` is `prefix` or a file beneath it, compared by `normalized`."""
+    path, prefix = normalized(path, paths), normalized(prefix, paths)
+    if path == prefix:
+        return True
+    return path.startswith(prefix if prefix.endswith(paths.sep) else prefix + paths.sep)
+
+
 def run(neura, path):
     result = subprocess.run([neura, "emit-ir", "--nil-table", path], capture_output=True, text=True)
     if result.returncode != 0:
@@ -65,7 +80,7 @@ def run(neura, path):
 
 class Report:
     def __init__(self, only):
-        self.only = [os.path.abspath(prefix) for prefix in only]
+        self.only = list(only)
         self.declarations = {}
         self.reads = {}
         self.constructors = {}
@@ -75,7 +90,7 @@ class Report:
     def kept(self, file):
         if not self.only:
             return True
-        return file is not None and any(os.path.abspath(file).startswith(prefix) for prefix in self.only)
+        return file is not None and any(under(file, prefix) for prefix in self.only)
 
     def add(self, listing):
         self.programs += 1
