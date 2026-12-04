@@ -17,6 +17,7 @@ let channels = import:Std.Concurrent.Channel;
 let console = import:Std.Io.Console;
 let duration = import:Std.Time.Duration;
 let errors = import:Std.Core.Error;
+let int32 = import:Std.Core.Int32;
 let program = import:Std.Program;
 let result = import:Std.Core.Result;
 let strings = import:Std.Text.Strings;
@@ -51,6 +52,27 @@ let describe = func(outcome: result.Result<Unit>) -> string {
             _ => errors.message(failure),
         },
     };
+};
+
+// The bytes a cancelled write reported sent ("stream write cancelled after N
+// bytes"), or -1 when the outcome reports none.
+let reported_sent = func(outcome: result.Result<Unit>) -> int {
+    match (outcome) {
+        result.Result.Err(errors.Error.Io { kind: _, message, path: _ }) => {
+            last start = strings.index_of(message, "after ");
+            last end = strings.index_of(message, " bytes");
+            if (start >= 0 && end > start + 6) {
+                match (int32.parse(strings.slice(message, start + 6, end))) {
+                    result.Result.Ok(count) => {
+                        return count;
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    return 0 - 1;
 };
 
 // Connects to `port` and reads until the end, `chunk` bytes at a time with a
@@ -212,10 +234,13 @@ export let Main = module:program.Entry (
             } else if (mode == "continue") {
                 sleep_ms(50);
                 writing.cancel();
-                console.print_line("write: " .. describe(writing.wait()));
-                // The peer reads 1 MiB only now, which makes room for the tail, and the rest after the close.
+                last outcome = writing.wait();
+                console.print_line("write: " .. describe(outcome));
+                // The peer reads only now every byte the cancel reported sent, which empties the way for the
+                // tail, and the rest after the close. A fixed amount instead would wait for ever when the socket
+                // took less before the cancel, as a smaller send buffer can (Windows).
                 let all: uint8[list] = new;
-                read_into(silent, all, 1048576);
+                read_into(silent, all, reported_sent(outcome));
                 console.print_line("tail: " .. describe(client.write(strings.to_bytes("TAIL"))));
                 let _ = client.close();
                 read_into(silent, all, Size + 4);

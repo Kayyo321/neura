@@ -1817,10 +1817,11 @@ if(BUILD_TESTING AND NEURA_SDK)
             --work "${CMAKE_CURRENT_BINARY_DIR}/grpc-go-interop")
         set_tests_properties(stdlib-net-rpc-grpc-go-interop PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
     endif()
-    # Started TCP writes over loopback (Std.Net.TcpPending) in every tier setting, recorded and replayed.
+    # Started TCP writes over loopback (Std.Net.TcpPending) in every tier setting, recorded and replayed: 70 runs
+    # that each build 4 MiB of data, which on a loaded Windows shard took over a minute each at tier 0.
     add_test(NAME stdlib-net-tcp-started COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net/tcp-started.py" --neura "$<TARGET_FILE:neura>")
-    set_tests_properties(stdlib-net-tcp-started PROPERTIES TIMEOUT 600)
+    set_tests_properties(stdlib-net-tcp-started PROPERTIES TIMEOUT 1800)
     foreach(suite IN ITEMS formatter_tests lsp_format_regressions test_protocol lsp_protocol lsp_editor_regressions lsp_parameters lsp_hooks lsp_scaling laws refactor_protocol debug_protocol coverage release_gate image_inspection)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/${suite}.py")
             add_test(NAME tooling-${suite} COMMAND "${Python3_EXECUTABLE}"

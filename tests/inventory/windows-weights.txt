@@ -18,6 +18,7 @@ stdlib-crypto-pqc-slh-dsa-sign-fast 2038  # measured: Tier 1 Windows shards, run
 stdlib-crypto-pqc-slh-dsa-sign-sha2-small 1997  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-character-exhaustive 1957  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-crypto-pqc 1895  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
+stdlib-net-tcp-started 1800  # estimate: Tier 1 Windows shard 1 at 4aca5c87 took 1,066 s for its two builds and first 12 of 70 runs (tier 0), before a run timed out
 stdlib-crypto-advanced-oprf-suites 1667  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 stdlib-crypto-pki 1617  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 app-ui-reconcile 1450  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
@@ -88,7 +89,6 @@ stdlib-nil-warnings 129  # measured: Tier 1 Windows shards, run 46216583896 (a66
 parameters-equivalence 123  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 desktop-package 121  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 decompiler-lossless 120  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
-stdlib-net-tcp-started 120  # estimate: not yet measured on Windows; 70 neura runs, each program recorded and replayed in five tier settings
 stdlib-regex 114  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 concurrency-tiers-monitors 110  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)
 concurrency-frontend 104  # measured: Tier 1 Windows shards, run 46216583896 (a664b732)

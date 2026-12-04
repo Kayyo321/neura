@@ -20,6 +20,7 @@ import os
 import pathlib
 import subprocess
 import tempfile
+import time
 
 EXPECTED = ("cancelled write: Cancelled, reports the bytes sent\n"
             "full write: Ok\n"
@@ -53,9 +54,20 @@ TIERS = (
 )
 
 
+# One command's limit, scaled as CTest scales the entry's own (NEURA_TEST_TIMEOUT_SCALE, CMakeLists.txt).
+LIMIT = 300 * int(os.environ.get("NEURA_TEST_TIMEOUT_SCALE", "1"))
+
+
 def run(command, environment=None):
-    result = subprocess.run(command, text=True, capture_output=True, timeout=300,
-                            env={**os.environ, **(environment or {})})
+    # Each run prints its time, and a run that times out prints what it had written, so that a slow runner can be
+    # told from a run that waits for ever, and the step it waited in from its output.
+    started = time.monotonic()
+    try:
+        result = subprocess.run(command, text=True, capture_output=True, timeout=LIMIT,
+                                env={**os.environ, **(environment or {})})
+    except subprocess.TimeoutExpired as timeout:
+        raise AssertionError((f"timed out after {LIMIT} s", command[1:], timeout.stdout, timeout.stderr)) from None
+    print(f"    {time.monotonic() - started:.1f} s: {' '.join(command[1:2] + command[-2:])}", flush=True)
     assert result.returncode == 0, (command, result.returncode, result.stdout, result.stderr)
     return result.stdout
 
