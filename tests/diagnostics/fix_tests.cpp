@@ -395,7 +395,7 @@ int retired_suite(const fs::path& directory, const fs::path& library) {
     // so a speculative reading that asked for it and is abandoned keeps
     // them. `fresh` and `Alias` hold the site in their initializers.
     const auto resolution_case = [&](std::string_view name, const std::string& text, int status,
-                                     int reports, std::string_view also) {
+                                     std::size_t reports, std::string_view also) {
         const auto file = directory / (std::string(name) + ".nra");
         write(file, text);
         visits = 0;
