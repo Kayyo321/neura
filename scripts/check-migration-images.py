@@ -15,8 +15,9 @@ own standard library, and compares:
    section from the comparison, such as `NAME` for a rename of locals);
 3. the NeuraIR listings, `neura emit-ir --no-optimize`, of each program and
    of a whole-library program that the script writes at each revision (one
-   `import` of every public module of that revision's stdlib/), with source
-   positions set aside (see Listings below).
+   `import` of every public module of that revision's stdlib/, and of a
+   module it adds to the scratch tree's library that imports every internal
+   module), with source positions set aside (see Listings below).
 
 It then reports, for each site the commit rewrote, whether an image holds
 it (see Sites below).
@@ -30,8 +31,9 @@ What each check shows, and what it does not:
 - Listings (3): lowering gave the same operations, types and symbols for
   every declaration of every file a program or the whole-library program
   loads, including uninstantiated generic bodies and functions nothing
-  calls. It does not see: a file that no program loads (it prints the
-  library files no listing holds); a program that does not lower at either
+  calls. It does not see: a file that no listing loads (it prints the
+  library files no listing holds, and a site in one is a failure, to be
+  read by hand); a program that does not lower at either
   revision, such as a rejection test (counted, with its build); text that
   never reaches NeuraIR, such as a comment; what happens after lowering
   (specialization, optimization and conversion are covered by the image
@@ -50,7 +52,8 @@ attributes and tables print spans as `span("<file>":LINE:COLUMN+LENGTH)` and
 (`...@<file>.nra:LINE:COLUMN`). All of these are removed before the
 comparison, with the scratch tree's directory, so that a moved line or
 column is not a difference and a changed operation, type, name, symbol or
-order is. When two listings differ, the script explains the difference: it
+order is. Quoted program text, such as a string literal, is never changed,
+even where it reads like a position. When two listings differ, the script explains the difference: it
 renames each symbol `%N` and type `Name#N` after its owners, kind and name
 (not its number, which an added symbol shifts), and compares each symbol
 and each body under that name. Every line that still differs is attributed
@@ -122,15 +125,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS = ("tests/", "examples/", "templates/")
 LIBRARY_PROGRAM = "migration-library-program.nra"
+# The library module, added to the scratch tree only, that imports every
+# internal module for the whole-library program.
+LIBRARY_CHECK = "Std.MigrationLibraryCheck"
 TIMEOUT = 300
 # The whole-library program's listing is tens of megabytes.
 LIBRARY_TIMEOUT = 1800
 HEADER = struct.Struct("<4sHHIIQ")
 DIRECTORY = struct.Struct("<4sIQQ")
 QUOTED = r'"(?:[^"\\]|\\.)*"'
-SPAN_AT = re.compile(r' at (' + QUOTED + r'):(\d+):\d+(?:\+\d+)?')
+# A line's own span ends it (ir_print.cpp, print_span; non_nil_uses adds the
+# length).
+SPAN_AT = re.compile(r' at (' + QUOTED + r'):(\d+):\d+(?:\+\d+)?$')
 SPAN_VALUE = re.compile(r'span\((' + QUOTED + r'):(\d+):\d+\+\d+\)')
 ANONYMOUS = re.compile(r'@([^\s"@:/\\]+\.nra):\d+:\d+')
+ANONYMOUS_ATTRIBUTE = ("class.anonymous([true, ", "class.anonymous([false, ")
 SYMBOL = re.compile(r'^  %(\d+) (\S+) (' + QUOTED + r')')
 OWNER = re.compile(r' owner=%(\d+)')
 BODY = re.compile(r'^body %(\d+) \{$')
@@ -232,11 +241,25 @@ def unquote(text: str) -> str:
 
 def without_positions(line: str, tree: str) -> str:
     """A listing line with its spans, anonymous-class positions and the scratch
-    tree's directory removed."""
+    tree's directory removed.
+
+    Quoted text is program text (a string literal, a literal's digits, an
+    operator, a tag's argument, a host binding's name) and is never changed,
+    except for the two quoted names that hold a position: a symbol's name (an
+    anonymous class is named `class(...)@<file>.nra:LINE:COLUMN`, and a file
+    after its path) and the name in a `class.anonymous` attribute. A span's
+    own quoted path goes with its span: the line's own at its end, and an
+    attribute's `span(...)`, whose opening quote no quoted text can hold
+    unescaped."""
     line = SPAN_AT.sub("", line)
     line = SPAN_VALUE.sub("span()", line)
-    line = ANONYMOUS.sub(r"@\1", line)
-    return line.replace(tree, "") if tree else line
+    parts = re.split("(" + QUOTED + ")", line)
+    named = SYMBOL.match(line) is not None
+    for index, part in enumerate(parts):
+        if index % 2 == 0 or (index == 1 and named) or parts[index - 1].endswith(ANONYMOUS_ATTRIBUTE):
+            part = ANONYMOUS.sub(r"@\1", part)
+            parts[index] = part.replace(tree, "") if tree else part
+    return "".join(parts)
 
 
 def relative(path: str, tree: str) -> str:
@@ -502,7 +525,8 @@ def extents(lines, tree: str, files: set[str]) -> tuple[list[tuple[str, int, int
         if symbol:
             kinds[int(symbol.group(1))] = symbol.group(2)
             span = span_of(line, tree)
-            if span and span[0] in files:
+            # A file's symbol is at its first line, which declares nothing.
+            if span and span[0] in files and symbol.group(2) != "file":
                 first = span[1]
                 declared.add(span)
                 for value in SPAN_VALUE.finditer(line):
@@ -625,16 +649,17 @@ def module_path(name: str) -> str:
     return path + ".nra"
 
 
-def library_modules(library: Path) -> list[str]:
-    """The public modules under `library`, as the source loader names them
+def library_modules(library: Path, internal: bool = False) -> list[str]:
+    """The modules under `library`, as the source loader names them
     (source_loader.cpp, library_modules): std/io/utf8-reader.nra is
-    Std.Io.Utf8Reader; an internal module, or a file whose name does not
-    map back to its path, is left out."""
+    Std.Io.Utf8Reader. A file whose name does not map back to its path is
+    left out, and so is an internal module unless `internal` asks for them
+    alone."""
     names = []
     for file in sorted((library / "std").rglob("*.nra")):
         relative = file.relative_to(library).as_posix()
         name = ".".join(pascal(part) for part in relative[:-4].split("/"))
-        if name.endswith(".Internal") or ".Internal." in name:
+        if (name.endswith(".Internal") or ".Internal." in name) != internal:
             continue
         if module_path(name) == relative:
             names.append(name)
@@ -642,8 +667,20 @@ def library_modules(library: Path) -> list[str]:
 
 
 def library_program(tree: Path, prefixes: list[str]) -> str:
-    modules = [name for name in library_modules(tree / "stdlib")
-               if not prefixes or name.startswith(tuple(prefixes))]
+    """Writes the whole-library program: an import of every public module.
+    A program cannot import an internal module, and some are imported by no
+    other module (one only by compiler-made code, as a `using` block's
+    Std.Io.Internal.CloseOutcome, some by nothing), so the program also
+    imports a module that the script adds to the scratch tree's library, as
+    the host binding test does, which imports every internal module."""
+    chosen = lambda names: [name for name in names if not prefixes or name.startswith(tuple(prefixes))]
+    modules = chosen(library_modules(tree / "stdlib"))
+    internal = chosen(library_modules(tree / "stdlib", internal=True))
+    if internal:
+        (tree / "stdlib" / module_path(LIBRARY_CHECK)).write_text(
+            "".join(f"let internal_{index} = import:{name};\n" for index, name in enumerate(internal))
+            + f"\nexport let {LIBRARY_CHECK.rsplit('.', 1)[1]} = module (\n);\n", encoding="utf-8")
+        modules.append(LIBRARY_CHECK)
     (tree / LIBRARY_PROGRAM).write_text("".join(f"let _ = import:{name};\n" for name in modules), encoding="utf-8")
     return LIBRARY_PROGRAM
 
@@ -998,6 +1035,12 @@ def main() -> int:
     for path, line in outside:
         print(f"site in no listing (no check here covers it): {path}:{line}")
     unlisted = sorted({path for path, _line in sites if path.startswith("stdlib/")} - files_listed)
+    if library is not None:
+        # No check here saw such a site: a failure, to be read by hand.
+        for path, line in sites:
+            if path in unlisted:
+                problems.append(f"site in a library file that no listing holds: {path}:{line}")
+                print(problems[-1])
     if library is not None and not options.library_modules:
         tree_library = sorted(name for name in subprocess.check_output(
             ["git", "ls-tree", "-r", "--name-only", revisions["TIP"], "stdlib/"], cwd=root, text=True).splitlines()

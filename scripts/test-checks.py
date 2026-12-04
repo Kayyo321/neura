@@ -788,8 +788,15 @@ def migration_images() -> None:
     same("migration listings: a moved column", str(digest(listing) == digest(moved)), "True")
     same("migration listings: a changed operation", str(digest(listing) == digest(changed)), "False")
     same("migration listings: an anonymous class's position",
-         module.without_positions('  %4 class "<anonymous class (x: int)>@a.nra:3:9" : C#4', ""),
-         '  %4 class "<anonymous class (x: int)>@a.nra" : C#4')
+         module.without_positions('  %4 class "class(x)@a.nra:3:9" : class(x)@a.nra:3:9#4 @class.anonymous([false, '
+                                  '"class(x)@a.nra:3:9", span("/s/tree/a.nra":3:9+1)]) at "/s/tree/a.nra":3:9', tree),
+         '  %4 class "class(x)@a.nra" : class(x)@a.nra#4 @class.anonymous([false, "class(x)@a.nra", span()])')
+    # A string literal is program text, even where it reads like a position.
+    literal = lambda text: f'      string "made at @a.nra:{text} and at \\"a.nra\\":{text}" : string at "/s/tree/a.nra":4:24'
+    same("migration listings: a position in a string literal",
+         str(digest([literal("1:2")]) == digest([literal("3:4")])), "False")
+    same("migration listings: a string literal kept", module.without_positions(literal("1:2"), tree),
+         '      string "made at @a.nra:1:2 and at \\"a.nra\\":1:2" : string')
     # Symbols are named after their owners, so a renumbering is no difference.
     renumbered = [line.replace("%2", "%3") for line in listing]
     same("migration listings: a renumbered symbol", str(module.explain(
@@ -827,7 +834,7 @@ def migration_images() -> None:
     live = module.live_extents(spans, [(0, 0, "a.nra", 4, 31)])
     same("migration listings: sites", str(module.site_report(
         [("tests/a.nra", 3), ("tests/a.nra", 1), ("tests/a.nra", 9)], set(spans), declared, live)),
-        "([('tests/a.nra', 3)], [('tests/a.nra', 1)], [('tests/a.nra', 9)])")
+        "([('tests/a.nra', 3)], [], [('tests/a.nra', 1), ('tests/a.nra', 9)])")
     # A module's body holds its members' initializers: each of its lines is
     # an extent, so a line between them is in no body.
     module_listing = ['symbols {\n', '  %5 module "M" : M#5 at "/s/tree/tests/a.nra":10:1\n', '}\n', 'body %5 {\n',

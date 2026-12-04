@@ -15,9 +15,12 @@ tree's standard library and one program, tests/program.nra:
 - tags respelled from `#` to `.` on a called function, on a function that
   nothing calls and on a class: the listings are the same, and only the
   first tag is in an image;
+- a string literal whose text reads like positions: a change there is a
+  difference;
 - an edit in a library module that the program does not import, which the
-  whole-library program lists, and a comment in a library file that nothing
-  loads, which no listing holds.
+  whole-library program lists; a comment in an internal module, which the
+  whole-library program lists through the module the script adds; and a
+  comment in a library file left out of it, which fails.
 
 Usage: migration-listings.py <neura>
 """
@@ -105,8 +108,22 @@ let Main = module:program.Entry (
 );
 """
 
+POSITIONS_IN_TEXT = """\
+// A string literal whose text reads like the positions a listing prints.
+let console = import:Std.Io.Console;
+let program = import:Std.Program;
+
+let Main = module:program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        console.print_line("made at @a.nra:1:2 and at \\"a.nra\\":3:4 span(\\"a.nra\\":1:2+3)");
+        return program.ExitCode.Ok;
+    };
+);
+"""
+
 LIBRARY_EDIT = ("stdlib/std/collections/bit-set.nra", "one << (value % 32)", "one << (value % 31)")
-UNLOADED = "stdlib/std/internal/kernels/math.nra"
+INTERNAL = "stdlib/std/internal/kernels/math.nra"
+UNLISTED = "stdlib/std/net/internal/sockets.nra"
 
 failures = 0
 
@@ -141,10 +158,11 @@ def line_of(text: str, needle: str) -> int:
     return next(number for number, line in enumerate(text.splitlines(), 1) if needle in line)
 
 
-def run(repository: Path, base: str, tip: str, *extra: str) -> tuple[int, str]:
+def run(repository: Path, base: str, tip: str, *extra: str,
+        modules: tuple[str, ...] = ("Std.Collections.BitSet",)) -> tuple[int, str]:
     result = subprocess.run([sys.executable, str(CHECKER), base, tip, "--neura", str(NEURA), "--root",
-                             str(repository), "--jobs", "2", "--paths", "tests/", "--library-modules",
-                             "Std.Collections.BitSet", *extra], capture_output=True, text=True, timeout=TIMEOUT)
+                             str(repository), "--jobs", "2", "--paths", "tests/", *extra, "--library-modules",
+                             *modules], capture_output=True, text=True, timeout=TIMEOUT)
     return result.returncode, result.stdout + result.stderr
 
 
@@ -219,21 +237,37 @@ def main() -> int:
             check(f"tags: the tag on line {line} is in the listing only",
                   f"site in no image (the listing comparison covers it): tests/program.nra:{line}\n" in output, output)
 
-        # The library: a module the program does not import, and a file nothing loads.
+        # Text in a string literal that reads like positions is compared.
+        base = commit(repository, stdlib, {"tests/program.nra": POSITIONS_IN_TEXT}, "text")
+        moved = POSITIONS_IN_TEXT.replace("a.nra:1:2", "a.nra:7:9").replace(":3:4", ":5:6")
+        tip = commit(repository, base, {"tests/program.nra": moved}, "text, changed")
+        status, output = run(repository, base, tip)
+        check("positions in text: the listings differ", status == 1
+              and "Listings differ (positions aside): 1, 0 of them" in output
+              and f"  tests/program.nra:{line_of(moved, 'made at')}: " in output, output)
+
+        # The library: a public module the program does not import, an internal
+        # module that no public one imports, and a file left out of the
+        # whole-library program.
         path, old, new = LIBRARY_EDIT
         text = (repository / path).read_text(encoding="utf-8")
         check("library: the edited text exists", old in text, f"{old!r} is not in {path}")
         edited = text.replace(old, new, 1)
-        unloaded = (repository / UNLOADED).read_text(encoding="utf-8")
+        internal = (repository / INTERNAL).read_text(encoding="utf-8")
+        unlisted = (repository / UNLISTED).read_text(encoding="utf-8")
         base = commit(repository, stdlib, {"tests/program.nra": UNCALLED}, "library")
-        tip = commit(repository, base, {path: edited, UNLOADED: "// A comment.\n" + unloaded}, "library, changed")
-        status, output = run(repository, base, tip)
+        tip = commit(repository, base, {path: edited, INTERNAL: "// A comment.\n" + internal,
+                                        UNLISTED: "// A comment.\n" + unlisted}, "library, changed")
+        status, output = run(repository, base, tip, modules=("Std.Collections.BitSet", "Std.Internal.Kernels.Math"))
         line = line_of(edited, new)
         check("library: the run fails", status == 1, output)
         check("library: the whole-library program reaches the module",
               f"migration-library-program.nra: listings differ" in output and f"  {path}:{line}: " in output, output)
-        check("library: the file nothing loads is in no listing",
-              f"site in no listing (no check here covers it): {UNLOADED}:1\n" in output, output)
+        check("library: the internal module is listed, but not its comment",
+              f"site in no listing (no check here covers it): {INTERNAL}:1\n" in output
+              and f"library file that no listing holds: {INTERNAL}" not in output, output)
+        check("library: a site in a file no listing holds fails",
+              f"site in a library file that no listing holds: {UNLISTED}:1\n" in output, output)
     print(f"{failures} failures")
     return 1 if failures else 0
 
