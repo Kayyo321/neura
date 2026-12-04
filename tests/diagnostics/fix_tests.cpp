@@ -369,9 +369,10 @@ int retired_suite(const fs::path& directory, const fs::path& library) {
     };
     // A declaration first resolved on a speculative path: `typeof` lowers
     // `Tools.fresh` under SpeculativeDiagnostics, which resolves `fresh` and
-    // lowers its initializer; the path is kept. Lowering runs twice here
-    // (a trace showed two whole passes over `main`, as when the source
-    // loader lowers again), so the site is met twice, reported once, and
+    // lowers its initializer; the path is kept. Lowering runs twice here:
+    // `typeof` needs Std.Reflect.Core.TypeInfo, which the program has not
+    // loaded, so the source loader adds it and lowers again, dropping what
+    // the first attempt reported. The site is met twice, reported once, and
     // fixed with one edit.
     const auto declared = directory / "declared.nra";
     const std::string declared_text =
@@ -388,6 +389,54 @@ int retired_suite(const fs::path& directory, const fs::path& library) {
     if (visits != 2 || count(resolved.err, retired_message) != 1) std::cout << visits << '\n' << resolved.err;
     const auto resolved_fix = run({"check", "--fix", declared.string()}, neura::cli::check);
     CHECK(resolved_fix.status == 0 && count(resolved_fix.err, "applied 1 edit to 1 file") == 1);
+
+    // Reports made while a declaration is resolved are pinned when the
+    // resolution completes: the declaration is kept and not resolved again,
+    // so a speculative reading that asked for it and is abandoned keeps
+    // them. `fresh` and `Alias` hold the site in their initializers.
+    const auto resolution_case = [&](std::string_view name, const std::string& text, int status,
+                                     int reports, std::string_view also) {
+        const auto file = directory / (std::string(name) + ".nra");
+        write(file, text);
+        visits = 0;
+        const auto result = run({"check", "--color=never", file.string()}, neura::cli::check);
+        const bool ok = result.status == status && count(result.err, retired_message) == reports &&
+                        (also.empty() || result.err.find(also) != std::string::npos);
+        CHECK(ok);
+        if (!ok) std::cout << name << ": status " << result.status << ", visits " << visits << '\n' << result.err;
+    };
+    const std::string fresh_head = "let program = import:Std.Program;\nlet retired_value = 1;\nlet current_value = 1;\n\n"
+        "let Main = module:program.Entry (\n    export let.override main = func(args: string[]) -> program.ExitCode {\n";
+    const std::string fresh_tail = "        return program.ExitCode.Ok;\n    };\n);\n\n"
+        "let Tools = module (\n    export let fresh = retired_value + 1;\n);\n";
+    const std::string alias_head = "let program = import:Std.Program;\n\n"
+        "let Main = module:program.Entry (\n    export let.override main = func(args: string[]) -> program.ExitCode {\n";
+    const std::string alias_tail = "        return program.ExitCode.Ok;\n    };\n);\n\n"
+        "let Tools = module (\n    export let retired_value = class ();\n    export let Alias = retired_value;\n);\n";
+    // One report each. typeof makes the source loader lower again, and its
+    // retry drops pinned reports too.
+    resolution_case("typeof-value", fresh_head + "        let t = typeof(Tools.fresh);\n" + fresh_tail, 1, 1, "");
+    resolution_case("plain-use", fresh_head + "        let t = Tools.fresh;\n" + fresh_tail, 1, 1, "");
+    resolution_case("typeof-sum", fresh_head + "        let t = typeof(Tools.fresh + 0);\n" + fresh_tail, 1, 1, "");
+    // Another error: the reading that resolved `fresh` is abandoned on the
+    // error path, and the pinned site is reported with the error.
+    resolution_case("other-error", fresh_head + "        let t = undefined_name + Tools.fresh;\n" + fresh_tail, 1, 1, "E0304");
+    resolution_case("unknown-member", fresh_head + "        let t = typeof(Tools.fresh.nothing);\n" + fresh_tail, 1, 1, "E0305");
+    // A valid program: typeof's value reading of `[Tools.Alias, int32]`
+    // resolves `Alias` and fails; the type reading is kept and finds `Alias`
+    // resolved. The site was lost before it was pinned.
+    resolution_case("alias-pair", alias_head + "        let t = typeof([Tools.Alias, int32]);\n" + alias_tail, 1, 1, "");
+    // typeof does not take an alias as a type yet (E0267); the site in
+    // the alias is still reported once.
+    resolution_case("typeof-alias", alias_head + "        let t = typeof(Tools.Alias);\n" + alias_tail, 1, 1, "E0267");
+    resolution_case("alias-annotation", alias_head + "        let t: Tools.Alias = nil;\n" + alias_tail, 1, 1, "");
+    // A resolution that fails under the abandoned value reading pins
+    // nothing. The type reading needs `Bad` too and fails, so typeof reports
+    // the value reading's error, and the site in the failed initializer is
+    // not reported in this run.
+    resolution_case("failed-resolution", fresh_head + "        let t = typeof([Tools.Bad, int32]);\n" +
+                    "        return program.ExitCode.Ok;\n    };\n);\n\n"
+                    "let Tools = module (\n    export let Bad = retired_value + undefined_name;\n);\n", 1, 0, "E0304");
     // A member of a primitive whose companion module is not loaded yet
     // (Std.Core.Int16) stops lowering; the source loader adds the module
     // and lowers again. The site, met in both attempts, is reported once

@@ -2090,6 +2090,9 @@ void Lowering::resolve(SymbolId id) {
         return;
     }
     entries_[id].resolution = Resolution::Resolving;
+    // What this resolution reports is pinned once it completes (below).
+    auto* const sink = DiagnosticSink::current();
+    const auto reported_from = sink ? sink->size() : 0;
     const TagScope tag_scope(id);
     const auto& decl = *entries_[id].declaration;
     // A static requirement's signature may use its interface's type
@@ -2314,6 +2317,13 @@ void Lowering::resolve(SymbolId id) {
         resolve_binding(id, decl);
     }
     entries_[id].resolution = Resolution::Resolved;
+    // The resolution completed here and is kept: the declaration is not
+    // resolved again, so what it reported (its initializer's warnings and
+    // retired forms) is pinned and survives a speculative reading that
+    // asked for it and is abandoned (SpeculativeDiagnostics). A resolution
+    // that throws pins nothing; it stays Resolving, and only the source
+    // loader's retry, which drops pinned reports too, lowers it again.
+    if (sink) sink->pin(reported_from);
     if (decl.kind == DeclKind::Function) prepare_nil_defaults(id);
 }
 
@@ -5515,6 +5525,8 @@ void Lowering::resolve_destructure(const Statement& stmt, SymbolId file) {
     for (const auto id : group.bindings) {
         if (id != no_symbol) entries_[id].resolution = Resolution::Resolving;
     }
+    auto* const sink = DiagnosticSink::current();
+    const auto reported_from = sink ? sink->size() : 0;
     auto scope = context(file);
     if (const auto first = std::ranges::find_if(group.bindings, [](SymbolId id) { return id != no_symbol; });
         first != group.bindings.end()) scope.initializer = *first;
@@ -5523,6 +5535,7 @@ void Lowering::resolve_destructure(const Statement& stmt, SymbolId file) {
         if (id != no_symbol) entries_[id].resolution = Resolution::Resolved;
     }
     group.resolution = Resolution::Resolved;
+    if (sink) sink->pin(reported_from); // kept, as in resolve()
 }
 
 IrNode Lowering::lower_match(const Statement& stmt, Context& context, bool produces_value,
