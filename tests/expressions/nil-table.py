@@ -9,6 +9,7 @@ usage errors.
 """
 
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
@@ -27,16 +28,24 @@ def run(*args, expect=0):
     return result
 
 
-def table(listing):
-    """Rows of the nil table by "kind name" (and "kind name[]" for an element)."""
+def same_file(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def table(listing, path=None):
+    """Rows of the nil table by "kind name" (and "kind name[]" for an element),
+    declared in `path` when it is given (a program that imports the library
+    also lists the library's declarations)."""
     body = listing.split("\nnil_table {\n", 1)[1].split("\n}\n", 1)[0]
     rows = {}
     for line in body.splitlines():
-        match = re.match(r'^  (\w+) %(\d+)(\[\])? "([^"]*)" : (.*?) declared "[^"]*":\d+:\d+( export)? '
+        match = re.match(r'^  (\w+) %(\d+)(\[\])? "([^"]*)" : (.*?) declared "([^"]*)":\d+:\d+( export)? '
                          r'(present|unknown|nil|optional)(?: reason=(\S+))?(?: from=%(\d+(?:\[\])?))?'
                          r'(?: at "[^"]*":(\d+):\d+)?$', line)
         assert match, line
-        kind, ident, element, name, _, _, state, reason, origin, at = match.groups()
+        kind, ident, element, name, _, declared, _, state, reason, origin, at = match.groups()
+        if path is not None and same_file(declared) != same_file(path):
+            continue
         rows[f"{kind} {name}{element or ''}"] = {
             "id": ident + (element or ""), "state": state, "reason": reason, "from": origin,
             "line": int(at) if at else None,
@@ -51,7 +60,7 @@ def check(name, source, expected, sources=None, optimize=False):
         path = Path(temporary) / f"{name}.nra"
         path.write_text(PRELUDE + source, encoding="utf-8")
         listing = run("emit-ir", *([] if optimize else ["--no-optimize"]), "--nil-table", path).stdout
-        rows = table(listing)
+        rows = table(listing, path)
         by_id = {row["id"]: key for key, row in rows.items()}
         for key, (state, reason, origin, line) in expected.items():
             assert key in rows, (name, key, sorted(rows))
@@ -192,6 +201,42 @@ let Pair = record (left: Inner, right: Inner);
 let f = func(a: Pair, b: Pair) -> bool => a === b;
 """, {"field left": ("present", None, None, None), "field right": ("present", None, None, None)}, optimize=True)
 
+# In a program with tasks, a synchronized `equals` makes a locked copy of
+# every `equals` in its override family, records' generated ones included;
+# the copies' comparisons with nil are not seeds either.
+check("record-generated-locked", """
+let Inner = record (v: int);
+let Pair = record (left: Inner, right: Inner);
+.Synchronized
+let Account = class (
+    let count: int = 0;
+    export let.override equals = func(other: class) -> bool => other is Account;
+);
+let touch = func(a: Account) -> bool => a.equals(a);
+let f = func(a: Pair, b: Pair) -> bool => a === b;
+let g = func() -> bool {
+    let a = new Account();
+    scope {
+        let t = spawn touch(a);
+        return t.join();
+    }
+};
+""", {"field left": ("present", None, None, None), "field right": ("present", None, None, None)}, optimize=True)
+
+# Reflection's expansion reads an argument of a dynamic call as the
+# parameter's class or nil; that nil is generated, not the program's.
+check("reflection-generated", """
+let variants = import:Std.Reflect.Dynamic.Variant;
+let Holder = class (
+    export let keep = func(b: Box) -> int => b.v;
+);
+let f = func() -> int {
+    last arguments: variants.Variant[list] = new;
+    arguments.append(variants.of(new Box()));
+    return variants.of(new Holder()).invoke_named("keep", arguments).get<int>();
+};
+""", {"parameter b": ("present", None, None, None)}, optimize=True)
+
 # Values the analysis cannot follow are unknown, not nil.
 check("unknown", """
 let f = func(g: func() -> Box) { let b = g(); };
@@ -295,5 +340,24 @@ let keep = func() { let b = make(); let c: Box = new Box(); };
     assert "  seeds: 2; through a flow: 1\n" in report, report
     assert "need a narrowing, ?. or as C: 1\n" in report, report
     assert "fields a constructor path leaves unassigned (R1): reference 0, value 1\n" in report, report
+
+# `--only` compares paths after normalizing both sides: on Windows a prefix
+# in another case or with other separators still matches, and on every
+# platform a sibling that only shares a name prefix does not.
+import importlib.util
+import ntpath
+import posixpath
+spec = importlib.util.spec_from_file_location("nil_inference", SCRIPT)
+nil_inference = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(nil_inference)
+assert nil_inference.under(r"C:\Work\Neura\tests\a.nra", r"c:/work/neura/TESTS", ntpath)
+assert nil_inference.under(r"C:\Work\Neura\tests", "c:\\work\\neura\\tests\\", ntpath)
+assert not nil_inference.under(r"C:\Work\Neura\tests-extra\a.nra", r"C:\Work\Neura\tests", ntpath)
+assert nil_inference.under("/work/neura/tests/a.nra", "/work/neura/tests", posixpath)
+assert not nil_inference.under("/work/neura/tests-extra/a.nra", "/work/neura/tests", posixpath)
+with tempfile.TemporaryDirectory(prefix="neura-nil-table-") as temporary:
+    inside = Path(temporary) / "sub" / "a.nra"
+    assert nil_inference.under(str(inside), temporary)
+    assert nil_inference.under(str(inside), str(Path(temporary) / "sub" / ".." / "sub"))
 
 print("nil-table: ok")
