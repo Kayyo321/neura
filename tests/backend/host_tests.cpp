@@ -43,25 +43,18 @@
 #include <sys/syscall.h>
 #endif
 #include <unistd.h>
+#else
+#include <process.h>
 #endif
 
 namespace neura::testing {
 namespace {
 
-#ifndef _WIN32
+// The helpers above the platform guard below are used by the tests at the end
+// of this file, which every platform compiles.
 
-namespace host_error = nvm::host_error;
 using nvm::HostCompletion;
 using nvm::HostValue;
-
-HostValue text(std::string value) { return HostValue{0, std::move(value), {}}; }
-HostValue bytes(std::string value) { return text(std::move(value)); }
-HostValue i32(std::int32_t value) { return HostValue{static_cast<std::uint32_t>(value), {}, {}}; }
-HostValue i64(std::int64_t value) { return HostValue{static_cast<std::uint64_t>(value), {}, {}}; }
-HostValue boolean(bool value) { return HostValue{value ? 1u : 0u, {}, {}}; }
-
-std::int32_t as_i32(const HostValue& value) { return static_cast<std::int32_t>(static_cast<std::uint32_t>(value.bits)); }
-std::int64_t as_i64(const HostValue& value) { return static_cast<std::int64_t>(value.bits); }
 
 // The standard services with in-memory console streams.
 struct Host {
@@ -87,6 +80,63 @@ struct Host {
     }
 };
 
+// This process's id, which keeps the directories of concurrent runs apart.
+auto process_id() {
+#ifdef _WIN32
+    return _getpid();
+#else
+    return ::getpid();
+#endif
+}
+
+// A fresh directory below the system temporary directory, removed with
+// everything in it when the test ends.
+class TemporaryDirectory {
+public:
+    explicit TemporaryDirectory(std::string_view name) {
+        path_ = fs::temp_directory_path() /
+                ("neura-host-" + std::string(name) + "-" + std::to_string(process_id()));
+        fs::remove_all(path_);
+        fs::create_directories(path_);
+        path_ = fs::canonical(path_);
+    }
+    ~TemporaryDirectory() {
+        std::error_code ignored;
+        fs::remove_all(path_, ignored);
+    }
+    const fs::path& path() const { return path_; }
+    std::string operator/(std::string_view child) const { return (path_ / child).string(); }
+
+private:
+    fs::path path_;
+};
+
+void write_text_file(const fs::path& path, std::string_view contents) {
+    std::ofstream out(path, std::ios::binary);
+    out << contents;
+}
+
+// Builds a program with the installed standard library from the source tree.
+nvr::Image build_with_library(const Environment& environment, const fs::path& file) {
+    const auto canonical = fs::canonical(file);
+    auto program = neura::lower(
+        neura::read_sources({canonical}, {canonical.parent_path()}, environment.source_dir / "stdlib"));
+    return nvr::load(nvr::encode(backend::build(std::move(program), {}).image));
+}
+
+#ifndef _WIN32
+
+namespace host_error = nvm::host_error;
+
+HostValue text(std::string value) { return HostValue{0, std::move(value), {}}; }
+HostValue bytes(std::string value) { return text(std::move(value)); }
+HostValue i32(std::int32_t value) { return HostValue{static_cast<std::uint32_t>(value), {}, {}}; }
+HostValue i64(std::int64_t value) { return HostValue{static_cast<std::uint64_t>(value), {}, {}}; }
+HostValue boolean(bool value) { return HostValue{value ? 1u : 0u, {}, {}}; }
+
+std::int32_t as_i32(const HostValue& value) { return static_cast<std::int32_t>(static_cast<std::uint32_t>(value.bits)); }
+std::int64_t as_i64(const HostValue& value) { return static_cast<std::int64_t>(value.bits); }
+
 nvm::Capabilities everything() {
     nvm::Capabilities capabilities;
     capabilities.fs = capabilities.net = capabilities.env = capabilities.clock = capabilities.entropy = true;
@@ -109,33 +159,6 @@ void expect_error(const HostCompletion& completion, std::uint32_t code, std::str
                  std::to_string(completion.value.bits),
              where);
     }
-}
-
-// A fresh directory below the system temporary directory, removed with
-// everything in it when the test ends.
-class TemporaryDirectory {
-public:
-    explicit TemporaryDirectory(std::string_view name) {
-        path_ = fs::temp_directory_path() /
-                ("neura-host-" + std::string(name) + "-" + std::to_string(::getpid()));
-        fs::remove_all(path_);
-        fs::create_directories(path_);
-        path_ = fs::canonical(path_);
-    }
-    ~TemporaryDirectory() {
-        std::error_code ignored;
-        fs::remove_all(path_, ignored);
-    }
-    const fs::path& path() const { return path_; }
-    std::string operator/(std::string_view child) const { return (path_ / child).string(); }
-
-private:
-    fs::path path_;
-};
-
-void write_text_file(const fs::path& path, std::string_view contents) {
-    std::ofstream out(path, std::ios::binary);
-    out << contents;
 }
 
 // The system libraries the native interop tests open by name. macOS has no
@@ -819,14 +842,6 @@ NEURA_TEST(host, trace_files_round_trip) {
     rejects("neura-trace 1\noutcome trap mystery 0 \"\"\n", 2, "unknown trap kind");
     rejects("neura-trace 1\noutcome completed 0\noutcome completed 0\n", 3, "after the outcome");
     rejects("neura-trace 1\nreply 1\n", 2, "expected 'request' or 'outcome'");
-}
-
-// Builds a program with the installed standard library from the source tree.
-nvr::Image build_with_library(const Environment& environment, const fs::path& file) {
-    const auto canonical = fs::canonical(file);
-    auto program = neura::lower(
-        neura::read_sources({canonical}, {canonical.parent_path()}, environment.source_dir / "stdlib"));
-    return nvr::load(nvr::encode(backend::build(std::move(program), {}).image));
 }
 
 NEURA_TEST(host, library_programs_record_and_replay) {
@@ -3240,6 +3255,102 @@ NEURA_TEST(host, tls_accept_default_bounds_a_stalled_handshake) {
 #endif
 
 #endif
+
+// Gap 34: the run that a clamped parallel item ends is recorded and replays.
+// A trace of such a run holds the trap as its outcome; a replay under the same
+// limit reproduces it. A trace recorded before the clamp of a run that did not
+// pass its step limit is unchanged; one of a run whose item outlasted the
+// limit (the only kind the clamp changes) ended in the item's trap or not at
+// all, and would now differ in that outcome.
+NEURA_TEST(host, a_run_ended_by_a_clamped_parallel_item_records_and_replays) {
+    TemporaryDirectory dir("clamped-item");
+    const auto source = dir.path() / "clamped.nra";
+    write_text_file(source, R"(let program = import:Std.Program;
+let parallel = import:Std.Concurrent.Parallel;
+
+let spin = func(start: int) -> int {
+    let total = start;
+    while (true) {
+        total = total + 1;
+    }
+    return total;
+};
+
+let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let results = parallel.map([1], spin, parallel.limits(5000000, 1000000));
+        return program.ExitCode.Ok;
+    };
+);
+)");
+    const auto image = build_with_library(environment, source);
+    Host host(nvm::Capabilities{});
+    const auto bindings = nvm::bind(image, host.registry);
+    nvm::RunLimits limits;
+    limits.max_steps = 4000;
+    const std::vector<std::string> arguments;
+    const auto recorded = nvm::record(image, bindings, arguments, limits);
+    check(!recorded.outcome.completed && recorded.outcome.trap == nvm::TrapKind::StepLimit,
+          "the recorded run ends on the step limit");
+    check(recorded.trap.detail.rfind("4000 steps", 0) == 0 && recorded.trap.detail.find("(item") == std::string::npos,
+          "with the run's text: " + recorded.trap.detail);
+    const auto stored = nvm::read_trace(nvm::write_trace(recorded));
+    check(stored.outcome == recorded.outcome, "the outcome survives the trace file");
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}}) {
+        nvm::RunLimits again = limits;
+        again.tier = tier;
+        const auto replayed = nvm::replay(image, stored, arguments, again);
+        check(replayed.matches, "tier " + std::to_string(tier) + ": the replay matches: " + replayed.difference);
+        check(replayed.trace.outcome == recorded.outcome, "tier " + std::to_string(tier) + ": the same outcome");
+        check_equal(replayed.trace.steps, recorded.steps, "tier " + std::to_string(tier) + ": the same steps");
+    }
+}
+
+// Gap 35: a run ended by a clamped item's heap budget records and replays the
+// same way.
+NEURA_TEST(host, a_run_ended_by_a_clamped_parallel_items_heap_records_and_replays) {
+    TemporaryDirectory dir("clamped-heap");
+    const auto source = dir.path() / "clamped-heap.nra";
+    write_text_file(source, R"(let program = import:Std.Program;
+let parallel = import:Std.Concurrent.Parallel;
+
+let build = func(count: int) -> int {
+    let values: int[list] = new;
+    for (let i = 0; i < count; i++) {
+        values.append(i);
+    }
+    return values.length;
+};
+
+let Main = module : program.Entry (
+    export let.override main = func(args: string[]) -> program.ExitCode {
+        let results = parallel.map([100000], build, parallel.limits(100000000, 100000000000));
+        return program.ExitCode.Ok;
+    };
+);
+)");
+    const auto image = build_with_library(environment, source);
+    Host host(nvm::Capabilities{});
+    const auto bindings = nvm::bind(image, host.registry);
+    nvm::RunLimits limits;
+    limits.max_heap_cells = 1000;
+    const std::vector<std::string> arguments;
+    const auto recorded = nvm::record(image, bindings, arguments, limits);
+    check(!recorded.outcome.completed && recorded.outcome.trap == nvm::TrapKind::HeapLimit,
+          "the recorded run ends on the heap limit");
+    check(recorded.trap.detail.rfind("a parallel item passed the cells the run had left of its 1000-cell limit", 0) == 0,
+          "with the run's text: " + recorded.trap.detail);
+    const auto stored = nvm::read_trace(nvm::write_trace(recorded));
+    check(stored.outcome == recorded.outcome, "the outcome survives the trace file");
+    for (const std::uint8_t tier : {std::uint8_t{0}, std::uint8_t{2}}) {
+        nvm::RunLimits again = limits;
+        again.tier = tier;
+        const auto replayed = nvm::replay(image, stored, arguments, again);
+        check(replayed.matches, "tier " + std::to_string(tier) + ": the replay matches: " + replayed.difference);
+        check(replayed.trace.outcome == recorded.outcome, "tier " + std::to_string(tier) + ": the same outcome");
+        check_equal(replayed.trace.steps, recorded.steps, "tier " + std::to_string(tier) + ": the same steps");
+    }
+}
 
 } // namespace
 } // namespace neura::testing

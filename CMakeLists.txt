@@ -555,6 +555,7 @@ add_library(neura_compiler STATIC
     src/neura-ir/reference_initialization.cpp
     src/neura-ir/definite_assignment.cpp
     src/neura-ir/nil_narrowing.cpp
+    src/neura-ir/nil_table.cpp
     src/neura-ir/reference_storage.cpp
     src/ir-optimization/analysis.cpp
     src/ir-optimization/effects.cpp
@@ -1299,6 +1300,17 @@ if(BUILD_TESTING)
             COMMAND neura_kernel_tests ${suite} "${CMAKE_CURRENT_SOURCE_DIR}")
     endforeach()
 
+    # Every kernel of the table called with random and boundary arguments in
+    # exactly sized allocations, each call twice with other buffer contents
+    # (docs/design/MemorySafety031.md, gap 20). Under the address and
+    # undefined-behavior sanitizers it reports any access past a length, a
+    # capacity or a state; the long campaigns run by hand, in the fuzz slot.
+    add_executable(neura_kernel_fuzz tests/fuzz/kernel_fuzz.cpp)
+    target_link_libraries(neura_kernel_fuzz PRIVATE neura_kernels)
+    neura_target_defaults(neura_kernel_fuzz)
+    add_test(NAME kernel-fuzz COMMAND neura_kernel_fuzz run --seed 1 --iterations 200)
+    add_test(NAME kernel-fuzz-exponents COMMAND neura_kernel_fuzz exponents)
+
     # The platform layer, one entry per module, on every host.
     add_executable(neura_platform_tests tests/platform/platform_tests.cpp)
     target_link_libraries(neura_platform_tests PRIVATE neura_platform)
@@ -1893,6 +1905,24 @@ if(BUILD_TESTING AND NEURA_SDK)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/compiler-stack-reserve.py" "$<TARGET_FILE:neura>")
         set_tests_properties(tools-compiler-stack-reserve PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     endif()
+    # The migration checker's listing comparison, on a throwaway repository
+    # with this tree's standard library (scripts/check-migration-images.py).
+    add_test(NAME migration-listings COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/migration-listings.py" "$<TARGET_FILE:neura>")
+    # A program's own .nir builds the program: 21 programs that between them use the
+    # on-demand additions of lowering to a library file that the repository's programs
+    # make (tests/tools/nir-corpus-subset.py).
+    add_test(NAME nir-corpus-subset COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/nir-corpus-subset.py" "$<TARGET_FILE:neura>"
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(nir-corpus-subset PROPERTIES TIMEOUT 900)
+    # A parallel item cannot outlast the run's step limit (gap 34 of the memory-safety case).
+    add_test(NAME parallel-step-clamp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/parallel-step-clamp.py" "$<TARGET_FILE:neura>"
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    # And a parallel item cannot hold more heap than the run has left (gap 35).
+    add_test(NAME parallel-heap-clamp COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/parallel-heap-clamp.py" "$<TARGET_FILE:neura>")
 
     add_test(NAME typed-numeric-literals COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/typed-numeric-literals.py" "$<TARGET_FILE:neura>")
@@ -1964,6 +1994,8 @@ if(BUILD_TESTING AND NEURA_SDK)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/nil-dispatch.py" "$<TARGET_FILE:neura>")
     add_test(NAME expressions-nil-summary-kinds COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/nil-summary-kinds.py" "$<TARGET_FILE:neura>")
+    add_test(NAME expressions-nil-table COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/nil-table.py" "$<TARGET_FILE:neura>")
     add_test(NAME expressions-nil-override-defaults COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/nil-override-defaults.py" "$<TARGET_FILE:neura>")
     add_test(NAME expressions-nil-loop-scaling COMMAND "${Python3_EXECUTABLE}"
@@ -1985,6 +2017,10 @@ if(BUILD_TESTING AND NEURA_SDK)
     add_test(NAME expressions-string-joins COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/string-joins.py" "$<TARGET_FILE:neura>")
     set_tests_properties(expressions-string-joins PROPERTIES TIMEOUT 300)
+    # A returned conditional runs as a return in each arm (steps, slots, exits).
+    add_test(NAME expressions-returned-conditionals COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/returned-conditionals.py" "$<TARGET_FILE:neura>")
+    set_tests_properties(expressions-returned-conditionals PROPERTIES TIMEOUT 300)
     add_test(NAME records-boundary COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/records/records.py" "$<TARGET_FILE:neura>")
     set_tests_properties(records-boundary PROPERTIES TIMEOUT 300)
@@ -2683,10 +2719,27 @@ if(BUILD_TESTING AND NEURA_SDK)
         add_test(NAME stdlib-net-tls-loopback COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-tls/loopback.py"
             --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}")
+        # The DTLS 1.3 client that requests a key update in the key-update cases, over the pinned OpenSSL
+        # library (OpenSSL's s_client takes the update as a typed command, which a pipe cannot give it on
+        # Windows).
+        add_executable(neura_dtls_key_update_peer tests/host-standalone/dtls-key-update-peer.cpp)
+        target_link_libraries(neura_dtls_key_update_peer PRIVATE neura_openssl)
+        neura_target_defaults(neura_dtls_key_update_peer)
         add_test(NAME stdlib-net-dtls-loopback COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-tls/dtls-loopback.py"
-            --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}")
+            --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}"
+            --key-update-peer "$<TARGET_FILE:neura_dtls_key_update_peer>")
         set_tests_properties(stdlib-net-dtls-loopback PROPERTIES TIMEOUT 180)
+        # Whole-call gRPC deadlines against raw HTTP/2 peers that stop granting window, stall, trickle, or stop
+        # reading the socket, over h2c and TLS, at tier 0 and tier 2, live and replayed. Not on Windows: how its
+        # socket buffers fill under a peer that stops reading is not yet checked there.
+        if(NOT WIN32)
+            add_test(NAME stdlib-net-rpc-deadline COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-rpc/deadline/deadline.py"
+                --neura "$<TARGET_FILE:neura>" --source "${CMAKE_CURRENT_SOURCE_DIR}"
+                --openssl "${NEURA_SERVER_TEST_OPENSSL}")
+            set_tests_properties(stdlib-net-rpc-deadline PROPERTIES TIMEOUT 300)
+        endif()
     endif()
     file(GLOB stdlib_areas LIST_DIRECTORIES true CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/*")

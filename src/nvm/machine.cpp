@@ -1140,8 +1140,14 @@ private:
         std::uint32_t function = 0;
         PortableGraph argument;
         std::shared_ptr<const GlobalsSnapshot> globals;
+        // The steps the item may take: its declared limit, or the steps the run
+        // had left when it started if that is fewer (`clamped`).
         std::uint64_t max_steps = 0;
+        bool clamped = false;
+        // The heap cells the item may hold: its declared limit, or the cells the
+        // run had left when it started if that is fewer (`clamped_cells`).
         std::uint64_t max_cells = 0;
+        bool clamped_cells = false;
         std::uint64_t charged_cells = 0;
         bool started = false;
         bool done = false;
@@ -1234,7 +1240,12 @@ private:
         }
         const auto type = completion.success ? import.success_type : import.error_type;
         const auto slot = completion.success ? pending.success_slot : pending.error_slot;
-        if (image_.types[type].kind != nvr::TypeKind::Void) {
+        if (image_.types[type].kind == nvr::TypeKind::Void) {
+            // A void result is the empty value, so a replayed trace cannot
+            // pass a value where the program receives none.
+            if (const auto held = host_value_holds(completion.value); !held.empty())
+                fault(TrapKind::InvalidCompletion, "host completion for void holds " + held);
+        } else {
             std::vector<std::uint64_t> temporary_roots;
             auto remaining = limits_.max_heap_cells;
             const auto value = host_to_value(completion.value, type, temporary_roots, remaining, 0);
@@ -2854,11 +2865,53 @@ private:
         auto item = std::make_unique<ParallelItem>();
         item->function = exit.target;
         item->argument = export_value(arguments[0], exit.arguments[0].type);
-        item->max_steps = static_cast<std::uint64_t>(max_steps);
-        item->max_cells = static_cast<std::uint64_t>(max_cells);
+        // The run's step limit bounds the run, whatever the program declares
+        // for an item (docs/lang/Concurrency.md section 12): an item gets the
+        // fewer of its declared steps and the steps the run has left now. The
+        // run's count at this point does not depend on the number of workers.
+        // An item inside the run's own limit, started with nothing left, would
+        // run with no budget: the run is at its limit, so it ends here. An item
+        // that uses up a clamped budget ends the run with the run's trap, at
+        // the join (finish_parallel_item). Nothing nested needs the clamp: an
+        // item's state has no scheduler, so an item can start neither an item
+        // nor a task (a scheduler operation in one traps "a parallel item
+        // cannot use tasks", and the compiler refuses a map in a worker).
+        const auto remaining = limits_.max_steps - std::min(steps_, limits_.max_steps);
+        if (remaining == 0) fault(TrapKind::StepLimit, std::to_string(limits_.max_steps) + " steps");
+        item->clamped = static_cast<std::uint64_t>(max_steps) > remaining;
+        item->max_steps = std::min(static_cast<std::uint64_t>(max_steps), remaining);
         item->charged_cells = parallel_item_cells + item->argument.cells();
         const std::vector<std::uint64_t> roots{arguments[0]};
         ensure_heap_cells(item->charged_cells, "parallel item of ", roots);
+        // The same for the heap: an item gets the fewer of its declared cells
+        // and the cells the run has left, which are the run's limit less its
+        // live cells with this item's own fixed cost counted, the quantity
+        // ensure_heap_cells compares with. That count includes entries that a
+        // collection would reclaim, so it depends on when collections ran. When
+        // the declared cells fit in what is left even so, the clamp cannot
+        // bind and the count is not needed. Otherwise the run collects first,
+        // and the cells left are those of what is reachable, which does not
+        // depend on collection timing, the tier or the number of workers (what
+        // is reachable is the program's; collection timing is not observable).
+        // No reservation: items in flight each get the same count, as for
+        // steps. An item that uses up a clamped budget ends the run with the
+        // run's heap-limit trap at the join.
+        const auto declared_cells = static_cast<std::uint64_t>(max_cells);
+        const auto cells_left = [&] {
+            const auto live = live_cells_ + item->charged_cells;
+            return limits_.max_heap_cells - std::min(live, limits_.max_heap_cells);
+        };
+        auto remaining_cells = cells_left();
+        if (declared_cells > remaining_cells) {
+            collect(roots, nullptr);
+            remaining_cells = cells_left();
+        }
+        if (remaining_cells == 0) {
+            fault(TrapKind::HeapLimit, "no heap cells of the run's " + std::to_string(limits_.max_heap_cells) +
+                                           " are left for a parallel item");
+        }
+        item->clamped_cells = declared_cells > remaining_cells;
+        item->max_cells = std::min(declared_cells, remaining_cells);
         {
 #ifndef NEURA_WASM_RUNTIME
             const std::lock_guard lock(parallel_->mutex);
@@ -2925,6 +2978,16 @@ private:
         lock.unlock();
 #endif
         remove_live_cells(finished->charged_cells);
+        // An item that used up the budget the run's limit clamped it to ended
+        // the run, not the item: the run's own trap, as --max-steps gives
+        // anywhere else.
+        if (finished->trapped && finished->clamped && finished->trap.kind == TrapKind::StepLimit) {
+            fault(TrapKind::StepLimit, std::to_string(limits_.max_steps) + " steps");
+        }
+        if (finished->trapped && finished->clamped_cells && finished->trap.kind == TrapKind::HeapLimit) {
+            fault(TrapKind::HeapLimit, "a parallel item passed the cells the run had left of its " +
+                                           std::to_string(limits_.max_heap_cells) + "-cell limit");
+        }
         if (finished->trapped) {
             auto trap = finished->trap;
             trap.detail += (trap.detail.empty() ? "" : " ") + std::string("(item ") +
@@ -3983,11 +4046,78 @@ private:
         return value;
     }
 
+    // What a host value holds besides the empty value: "a number", "text"
+    // (bytes) or "a list" (elements), the first that is present; empty for
+    // the empty value (a trace writes it as `0`), which every type but a
+    // tuple accepts.
+    static std::string host_value_holds(const HostValue& value) {
+        if (value.bits != 0) return "a number";
+        if (!value.bytes.empty()) return "text";
+        if (!value.elements.empty()) return "a list";
+        return {};
+    }
+
+    // The name of a host value's type in a completion's message.
+    std::string host_type_name(std::uint32_t type_index) const {
+        const auto& t = type(type_index);
+        switch (t.kind) {
+        case nvr::TypeKind::Void: return "void";
+        case nvr::TypeKind::Bool: return "bool";
+        case nvr::TypeKind::Unsigned: return "uint" + std::to_string(t.width);
+        case nvr::TypeKind::Signed: return "int" + std::to_string(t.width);
+        case nvr::TypeKind::Float: return "float" + std::to_string(t.width);
+        case nvr::TypeKind::BFloat: return "bfloat16";
+        case nvr::TypeKind::Text: return "text";
+        case nvr::TypeKind::Bytes: return "bytes";
+        case nvr::TypeKind::Object: return "a tuple";
+        case nvr::TypeKind::Array: return host_type_name(t.reference) + "[]";
+        case nvr::TypeKind::List: return host_type_name(t.reference) + "[list]";
+        default: return "type " + std::to_string(type_index);
+        }
+    }
+
+    // Converts a host value to a value of the image's type `type_index`. The
+    // value must use exactly the representation of its type (NVM.md, Host
+    // services): bits for a Boolean or a number, bytes for text and a byte
+    // list, elements for a tuple and any other list or array. The empty
+    // value is valid for every type but a tuple, which holds one element per
+    // field.
     std::uint64_t host_to_value(const HostValue& value, std::uint32_t type_index,
                                 std::vector<std::uint64_t>& temporary_roots, std::uint64_t& remaining,
                                 unsigned depth) {
         if (depth > 128) fault(TrapKind::InvalidCompletion, "host value nesting exceeds 128");
         const auto& t = type(type_index);
+        // Refuses the parts of the value that the type does not use.
+        const auto refuse = [&](bool bits, bool bytes, bool elements) {
+            const char* held = bits && value.bits != 0             ? "a number"
+                               : bytes && !value.bytes.empty()       ? "text"
+                               : elements && !value.elements.empty() ? "a list"
+                                                                     : nullptr;
+            if (held)
+                fault(TrapKind::InvalidCompletion, "host completion for " + host_type_name(type_index) + " holds " + held);
+        };
+        switch (t.kind) {
+        case nvr::TypeKind::Bool:
+        case nvr::TypeKind::Unsigned:
+        case nvr::TypeKind::Signed:
+        case nvr::TypeKind::Float:
+        case nvr::TypeKind::BFloat:
+            refuse(false, true, true);
+            break;
+        case nvr::TypeKind::Text:
+        case nvr::TypeKind::Bytes:
+            refuse(true, false, true);
+            break;
+        case nvr::TypeKind::Object:
+        case nvr::TypeKind::Array:
+        case nvr::TypeKind::List:
+            // The collection checks below refuse bytes where elements belong
+            // and elements where bytes belong.
+            refuse(true, false, false);
+            break;
+        default:
+            break;
+        }
         switch (t.kind) {
         case nvr::TypeKind::Bool:
             if (value.bits > 1) {

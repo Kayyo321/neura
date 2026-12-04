@@ -205,13 +205,41 @@ inline std::size_t& error_limit() {
 // so a library that installs none (the C++ tests) discards warnings.
 class DiagnosticSink {
 public:
-    void report(Diagnostic diagnostic) { entries_.push_back(std::move(diagnostic)); }
+    void report(Diagnostic diagnostic) {
+        entries_.push_back(std::move(diagnostic));
+        pinned_.push_back(false);
+    }
     const std::vector<Diagnostic>& entries() const { return entries_; }
     std::size_t size() const { return entries_.size(); }
-    void truncate(std::size_t size) {
-        if (size < entries_.size()) entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(size), entries_.end());
+    // Pins the entries at or after `from`: what lowering reported while it
+    // resolved a declaration that it then keeps (lowering.cpp, resolve).
+    // The declaration is not lowered again, so its reports must outlive the
+    // speculative reading that happened to ask for it.
+    void pin(std::size_t from) {
+        for (auto i = std::min(from, pinned_.size()); i < pinned_.size(); ++i) pinned_[i] = true;
     }
-    void clear() { entries_.clear(); }
+    // Removes the entries at or after `size` that are not pinned, keeping
+    // the order of the others: a speculative path within a stage abandoned.
+    void truncate(std::size_t size) {
+        std::size_t kept = std::min(size, entries_.size());
+        for (std::size_t i = kept; i < entries_.size(); ++i) {
+            if (!pinned_[i]) continue;
+            if (i != kept) entries_[kept] = std::move(entries_[i]);
+            pinned_[kept++] = true;
+        }
+        drop(kept);
+    }
+    // Removes every entry at or after `size`, pinned or not: a stage that
+    // is run again from the start, which reports everything again.
+    void drop(std::size_t size) {
+        if (size >= entries_.size()) return;
+        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(size), entries_.end());
+        pinned_.resize(size);
+    }
+    void clear() {
+        entries_.clear();
+        pinned_.clear();
+    }
     // Removes and returns the entries at or after `from` whose severity is
     // Error (warnings that a #Deny tag made errors), in order. Deferred
     // errors stay: only the end of the stage that reported them takes them.
@@ -230,15 +258,18 @@ public:
     // entry kept gains the fixes of a repeat that differ from its own.
     void deduplicate(std::size_t from) {
         std::vector<Diagnostic> kept;
+        std::vector<bool> kept_pinned;
         for (std::size_t i = from; i < entries_.size(); ++i) {
             const auto& entry = entries_[i];
             bool repeated = false;
-            for (auto& earlier : kept) {
+            for (std::size_t k = 0; k < kept.size(); ++k) {
+                auto& earlier = kept[k];
                 repeated = earlier.severity() == entry.severity() && earlier.code() == entry.code() &&
                            earlier.span.file == entry.span.file && earlier.span.offset == entry.span.offset &&
                            earlier.span.length == entry.span.length &&
                            std::string_view(earlier.what()) == entry.what();
                 if (!repeated) continue;
+                if (pinned_[i]) kept_pinned[k] = true;
                 // A site reported again with a different fix, such as a
                 // generic body lowered for two instances, keeps both fixes,
                 // so that check --fix sees that they differ.
@@ -250,10 +281,16 @@ public:
                             earlier.edit().suggestions.push_back(suggestion);
                 break;
             }
-            if (!repeated) kept.push_back(entry);
+            if (!repeated) {
+                kept.push_back(entry);
+                kept_pinned.push_back(pinned_[i]);
+            }
         }
-        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(std::min(from, entries_.size())), entries_.end());
-        for (auto& entry : kept) entries_.push_back(std::move(entry));
+        drop(from);
+        for (std::size_t k = 0; k < kept.size(); ++k) {
+            entries_.push_back(std::move(kept[k]));
+            pinned_.push_back(kept_pinned[k]);
+        }
     }
 
     // The sink installed on this thread, or null.
@@ -267,14 +304,26 @@ private:
     std::vector<Diagnostic> take(std::size_t from, Predicate taken) {
         std::vector<Diagnostic> result;
         std::vector<Diagnostic> kept;
-        for (std::size_t i = from; i < entries_.size(); ++i)
-            (taken(entries_[i]) ? result : kept).push_back(std::move(entries_[i]));
-        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(std::min(from, entries_.size())), entries_.end());
-        for (auto& entry : kept) entries_.push_back(std::move(entry));
+        std::vector<bool> kept_pinned;
+        for (std::size_t i = from; i < entries_.size(); ++i) {
+            if (taken(entries_[i])) {
+                result.push_back(std::move(entries_[i]));
+            } else {
+                kept.push_back(std::move(entries_[i]));
+                kept_pinned.push_back(pinned_[i]);
+            }
+        }
+        drop(from);
+        for (std::size_t k = 0; k < kept.size(); ++k) {
+            entries_.push_back(std::move(kept[k]));
+            pinned_.push_back(kept_pinned[k]);
+        }
         return result;
     }
 
     std::vector<Diagnostic> entries_;
+    // Parallel to entries_: whether the entry is pinned (pin()).
+    std::vector<bool> pinned_;
 };
 
 // Reports a warning to the installed sink, if any.
@@ -321,13 +370,20 @@ private:
 // Discards every warning reported while the guard is alive, unless commit()
 // is called. Speculative work (trying a parse, or lowering an argument to
 // rank an overload) holds one, so that warnings from a path that is
-// abandoned or lowered again are not reported twice or at all.
+// abandoned or lowered again are not reported twice or at all. A pinned
+// report (DiagnosticSink::pin) belongs to a declaration that lowering
+// resolved and keeps, so it survives every such guard; only a guard for
+// a stage that is run again from the start (Discard::All, the source
+// loader's attempt) discards it too.
 class SpeculativeDiagnostics {
 public:
-    SpeculativeDiagnostics()
-        : sink_(DiagnosticSink::current()), mark_(sink_ ? sink_->size() : 0) {}
+    enum class Discard { Unpinned, All };
+    explicit SpeculativeDiagnostics(Discard discard = Discard::Unpinned)
+        : sink_(DiagnosticSink::current()), mark_(sink_ ? sink_->size() : 0), discard_(discard) {}
     ~SpeculativeDiagnostics() {
-        if (sink_ && !committed_) sink_->truncate(mark_);
+        if (!sink_ || committed_) return;
+        if (discard_ == Discard::All) sink_->drop(mark_);
+        else sink_->truncate(mark_);
     }
     void commit() { committed_ = true; }
     SpeculativeDiagnostics(const SpeculativeDiagnostics&) = delete;
@@ -336,6 +392,7 @@ public:
 private:
     DiagnosticSink* sink_;
     std::size_t mark_;
+    Discard discard_;
     bool committed_ = false;
 };
 
