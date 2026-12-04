@@ -7,7 +7,8 @@ it to the cells the run has left when the item starts, and an item that uses up
 the clamped budget ends the run with the run's heap-limit trap. The subject is a
 source program whose item builds a list of 4,000,000 elements under a budget of
 100 billion cells, run with `--max-heap-cells 1000` at every tier, with the
-region JIT on and off, with tier 3 machine code, its interpreter and neither,
+region JIT on and off, with tier 3 machine code, its interpreter and neither
+(the region JIT and machine code on Linux x86-64, where they exist),
 with one and with three parallel workers, twice each. Every run must end with
 status 137 and the text `a parallel item passed the cells the run had left of its
 1000-cell limit`, and all of them must agree. (Before the clamp the run completed
@@ -18,6 +19,7 @@ Usage: parallel-heap-clamp.py <neura>
 
 import os
 import pathlib
+import platform
 import subprocess
 import sys
 import tempfile
@@ -44,12 +46,14 @@ let Main = module : program.Entry (
 );
 """
 
+# The region JIT and tier 3 machine code exist on Linux x86-64 only; `--jit=on` is an error elsewhere.
+NATIVE = platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
 MODES = [
     ("tier 0", ["--tier=0", "--jit=off"], {}),
     ("tier 1", ["--tier=1", "--jit=off"], {}),
     ("tier 2", ["--tier=2", "--jit=off"], {}),
-    ("tier 2, jit on", ["--tier=2", "--jit=on"], {}),
-    ("tier 3 machine code", ["--jit=on"], {"NEURA_TIER3": "native", "NEURA_TIER_EAGER": "1"}),
+    *([("tier 2, jit on", ["--tier=2", "--jit=on"], {}),
+       ("tier 3 machine code", ["--jit=on"], {"NEURA_TIER3": "native", "NEURA_TIER_EAGER": "1"})] if NATIVE else []),
     ("tier 3 interpreter", ["--jit=off"], {"NEURA_TIER3": "interp", "NEURA_TIER_EAGER": "1"}),
     ("tier 3 off", ["--jit=off"], {"NEURA_TIER3": "off"}),
 ]

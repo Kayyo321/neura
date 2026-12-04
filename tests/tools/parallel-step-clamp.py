@@ -9,7 +9,8 @@ subjects: a source program whose item loops for ever under a budget of
 768,799,245,984 steps, and the 617-byte image of the same shape that the native
 image fuzz found (tests/backend/runtime-checks/parallel-item-budget-past-the-run-limit.nvra).
 Each runs with `--max-steps 4000` at every tier, with the region JIT on and off,
-with tier 3 machine code, its interpreter and neither, with one and with three
+with tier 3 machine code, its interpreter and neither (the region JIT and machine
+code on Linux x86-64, where they exist), with one and with three
 parallel workers, twice each. Every run must end with status 152 and the text
 `step limit exceeded: 4000 steps` within seconds, and all of them must agree.
 
@@ -17,6 +18,7 @@ Usage: parallel-step-clamp.py <neura> <source-dir>
 """
 
 import pathlib
+import platform
 import subprocess
 import sys
 import tempfile
@@ -44,12 +46,14 @@ let Main = module : program.Entry (
 );
 """
 
+# The region JIT and tier 3 machine code exist on Linux x86-64 only; `--jit=on` is an error elsewhere.
+NATIVE = platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
 MODES = [
     ("tier 0", ["--tier=0", "--jit=off"], {}),
     ("tier 1", ["--tier=1", "--jit=off"], {}),
     ("tier 2", ["--tier=2", "--jit=off"], {}),
-    ("tier 2, jit on", ["--tier=2", "--jit=on"], {}),
-    ("tier 3 machine code", ["--jit=on"], {"NEURA_TIER3": "native", "NEURA_TIER_EAGER": "1"}),
+    *([("tier 2, jit on", ["--tier=2", "--jit=on"], {}),
+       ("tier 3 machine code", ["--jit=on"], {"NEURA_TIER3": "native", "NEURA_TIER_EAGER": "1"})] if NATIVE else []),
     ("tier 3 interpreter", ["--jit=off"], {"NEURA_TIER3": "interp", "NEURA_TIER_EAGER": "1"}),
     ("tier 3 off", ["--jit=off"], {"NEURA_TIER3": "off"}),
 ]
