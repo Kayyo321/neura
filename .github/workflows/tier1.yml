@@ -60,7 +60,9 @@ jobs:
 
   build-and-test:
     name: Build and test (Linux x86-64)
-    runs-on: ubuntu-24.04
+    # A Blacksmith runner with the processor count of GitHub's own runner for
+    # this job, so the tests' parallelism is unchanged.
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     # The 0.3.0 suite takes about 55 minutes on this runner (release trial 21's
     # x86-64 Linux leg: 3,152 s of tests) after a 6-minute build; 120 leaves
     # room for a busy runner.
@@ -234,7 +236,10 @@ jobs:
   # on Windows before 0.3.1, whose times are still estimates.
   build-and-test-windows:
     name: Build and test (Windows x86-64, shard ${{ matrix.shard }} of 4)
-    runs-on: windows-2022
+    # A Blacksmith runner with four processors, as GitHub's own runner has.
+    # Blacksmith offers Windows Server 2025 only; the other Windows jobs and
+    # the release build stay on windows-2022.
+    runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 360
     strategy:
       fail-fast: false
