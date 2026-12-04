@@ -790,6 +790,7 @@ private:
                 walk.ended = true;
                 break;
             case IrOp::Fail:
+            case IrOp::TrapMessage:
                 walk.ended = true;
                 break;
             case IrOp::Branch: {

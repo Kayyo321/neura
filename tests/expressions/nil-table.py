@@ -214,12 +214,23 @@ let Open = class (
     };
 );
 let Bare = class ( export let count: int; );
+let Checked = class (
+    export let item: Box;
+    export let init = func(ok: bool) {
+        if (!ok) {
+            trap_with_message("not ok");
+        }
+        item = new Box();
+    };
+);
 """, {})
 constructors = listing.split("\nconstructor_table {\n")[1].split("\n}\n")[0]
 account = next(line for line in constructors.splitlines() if '"Account"' in line)
 assert ' unassigned=%' in account and '"owner":reference' in account and '"balance":value' in account, account
 assert re.search(r'^  init %\d+ r2 dispatch-on-instance at "[^"]*":\d+:', constructors, re.MULTILINE), constructors
 assert re.search(r'^  init %\d+ r3 dispatch-on-instance at "[^"]*":\d+:', constructors, re.MULTILINE), constructors
+checked = next(line for line in constructors.splitlines() if '"Checked"' in line)
+assert " unassigned=" not in checked, checked
 assert re.search(r'^  class %\d+ "Bare" open no-init unassigned=%\d+:"count":value', constructors, re.MULTILINE), constructors
 
 # The listing is unchanged by the option, and two runs give the same bytes.
