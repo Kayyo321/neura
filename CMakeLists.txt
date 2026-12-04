@@ -2068,25 +2068,42 @@ if(BUILD_TESTING AND NEURA_SDK)
     # runtime of the wasm-runtime preset (configure with -DNEURA_WASM_HOST=ON, build the neura_wasm target),
     # Node, and the browsers. The two checks are registered only when that runtime exists when this build
     # is configured, so that a build without it does not report them as skipped (CI refuses skipped tests);
-    # without Node or a browser they are still skipped.
+    # without Node or a browser they are still skipped. NEURA_TEST_BROWSERS names the browsers, by name on
+    # PATH or by path; when it is set (Windows CI names Edge and Chrome), each must be found, and a missing
+    # one fails the checks instead of being left out.
     set(NEURA_WEB_RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/wasm-runtime" CACHE PATH
         "Directory holding nvm.wasm and nvm.mjs for the browser checks")
+    set(NEURA_TEST_BROWSERS "" CACHE STRING
+        "Browsers for the web checks, a list of names or paths (default: chromium and firefox, as found)")
+    set(neura_web_browser_args)
+    if(NEURA_TEST_BROWSERS)
+        foreach(browser IN LISTS NEURA_TEST_BROWSERS)
+            list(APPEND neura_web_browser_args --browser "${browser}")
+        endforeach()
+        set(neura_web_require_browsers --require-all-browsers)
+    else()
+        set(neura_web_browser_args --browser chromium --browser firefox)
+        set(neura_web_require_browsers)
+    endif()
     if(EXISTS "${NEURA_WEB_RUNTIME_DIR}/nvm.wasm")
         add_test(NAME app-web-browser COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/apps/web/app-check.py" --neura "$<TARGET_FILE:neura>"
-            --wasm "${NEURA_WEB_RUNTIME_DIR}" --browser chromium --browser firefox)
+            --wasm "${NEURA_WEB_RUNTIME_DIR}" ${neura_web_browser_args} ${neura_web_require_browsers})
         set_tests_properties(app-web-browser PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
         # The front end of examples/apps/web-backend calling the server image of examples/server through a
         # proxy; it also needs neura-server-host beside neura, and is skipped without it.
         add_test(NAME app-web-backend COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/apps/web/backend-check.py" --neura "$<TARGET_FILE:neura>"
-            --wasm "${NEURA_WEB_RUNTIME_DIR}" --browser chromium --browser firefox)
+            --wasm "${NEURA_WEB_RUNTIME_DIR}" ${neura_web_browser_args} ${neura_web_require_browsers})
         set_tests_properties(app-web-backend PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
-        # The reference project's page from `neura build --target web` and from `neura dev`, at a deep path and
-        # with a wrong media type for nvm.wasm (tests/project/browser-check.py).
+        # The reference project's page from `neura build --target web` and from `neura dev` of the installed
+        # SDK (the stdlib-install fixture), at a deep path and with a wrong media type for nvm.wasm
+        # (tests/project/browser-check.py).
         add_test(NAME project-web-browser COMMAND "${Python3_EXECUTABLE}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/project/browser-check.py" --neura "$<TARGET_FILE:neura>"
-            --wasm "${NEURA_WEB_RUNTIME_DIR}" --browser chromium --browser firefox)
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/project/browser-check.py"
+            --neura "${CMAKE_CURRENT_BINARY_DIR}/stdlib-install/prefix/bin/neura${CMAKE_EXECUTABLE_SUFFIX}"
+            --wasm "${NEURA_WEB_RUNTIME_DIR}" ${neura_web_browser_args} ${neura_web_require_browsers})
+        set_tests_properties(project-web-browser PROPERTIES FIXTURES_REQUIRED stdlib)
         set_tests_properties(project-web-browser PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
     endif()
 
