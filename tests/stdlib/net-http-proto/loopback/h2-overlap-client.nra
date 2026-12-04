@@ -1,3 +1,4 @@
+let channels = import:Std.Concurrent.Channel;
 let config = import:Std.Net.Tls.TlsConfig;
 let console = import:Std.Io.Console;
 let duration = import:Std.Time.Duration;
@@ -17,7 +18,7 @@ let H2OverlapClient = module:program.Entry (
         }
     };
 
-    let exercise = func(scenario: string, authority: string, ca_file: string) -> result.Result<unit.Unit> {
+    let connect = func(authority: string, ca_file: string) -> result.Result<h2.H2Connection> {
         last settings: h2.Settings = new;
         settings.add(h2.SettingEnablePush, 0);
         settings.add(h2.SettingHeaderTableSize, 0);
@@ -26,11 +27,20 @@ let H2OverlapClient = module:program.Entry (
         builder.set_ca_file(ca_file);
         builder.set_server_name("localhost");
         builder.set_handshake_timeout(duration.of_millis(500));
-        last connection = h2.connect_with(authority, settings, builder.build_client()?)?;
+        return h2.connect_with(authority, settings, builder.build_client()?);
+    };
+
+    // Sends GOAWAY and waits for the peer to close, which the test's peer never does.
+    let close_both = func(connection: h2.H2Connection) -> result.Result<unit.Unit> {
+        last closed = connection.close(h2.ErrorNoError);
+        connection.close(h2.ErrorNoError)?;
+        return closed;
+    };
+
+    let exercise = func(scenario: string, authority: string, ca_file: string) -> result.Result<unit.Unit> {
+        last connection = connect(authority, ca_file)?;
         if (scenario != "blocked-write") {
-            last closed = connection.close(h2.ErrorNoError);
-            connection.close(h2.ErrorNoError)?;
-            return closed;
+            return close_both(connection);
         }
         last payload = strings.to_bytes(strings.repeat("x", 16384));
         // An extension frame does not spend a DATA stream's flow-control window.
@@ -48,10 +58,46 @@ let H2OverlapClient = module:program.Entry (
         return result.Result<unit.Unit>.Err(errors.custom("test.h2.no-backpressure", "all writes completed"));
     };
 
+    // cancel-close's task: connects, says whether it did, then waits in the close.
+    let connect_then_close = func(authority: string, ca_file: string, connected: channels.Sender<bool>)
+        -> result.Result<unit.Unit> {
+        match (connect(authority, ca_file)) {
+            result.Result.Ok(connection) => {
+                let _ = connected.send(true);
+                return close_both(connection);
+            },
+            result.Result.Err(failure) => {
+                let _ = connected.send(false);
+                return result.Result<unit.Unit>.Err(failure);
+            },
+        }
+    };
+
+    // The cancel must end the wait the case is about, and the 200 ms must fall inside that wait. cancel-connect's
+    // wait is the connect, issued within a few steps of the scope's start, so the timer starts with the scope.
+    // cancel-close's wait is the close, which comes only after the TCP connect, the TLS handshake and the HTTP/2
+    // preface; a timer started before them can expire inside them on a slow machine, cancelling the connect or
+    // the close's read as it is issued. So the timer starts once the task has connected and is about to close.
+    // The connection stays in the task that made it.
     let cancel_operation = func(scenario: string, authority: string, ca_file: string) -> result.Result<unit.Unit> {
+        if (scenario == "cancel-connect") {
+            scope (request) {
+                request.cancel_after(duration.of_millis(200))?;
+                last blocked = spawn exercise(scenario, authority, ca_file);
+                return blocked.join();
+            }
+        }
         scope (request) {
-            request.cancel_after(duration.of_millis(200))?;
-            last blocked = spawn exercise(scenario, authority, ca_file);
+            const [connected, ready, _] = channels.open<bool>(1);
+            last blocked = spawn connect_then_close(authority, ca_file, connected);
+            match (ready.receive()) {
+                channels.Received.Value(made) => {
+                    if (made) {
+                        request.cancel_after(duration.of_millis(200))?;
+                    }
+                },
+                _ => {},
+            }
             return blocked.join();
         }
     };
