@@ -904,6 +904,7 @@ if(NEURA_SDK)
 # diagnostics.
 add_library(neura_cli_sdk STATIC
     src/cli/commands_compile.cpp
+    src/cli/fix.cpp
     src/cli/commands_test.cpp
     src/cli/driver_sdk.cpp
 )
@@ -1995,6 +1996,14 @@ if(BUILD_TESTING AND NEURA_SDK)
     add_test(NAME expressions-range-loop-stack COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/range-loop-stack.py" "$<TARGET_FILE:neura>")
     set_tests_properties(expressions-range-loop-stack PROPERTIES TIMEOUT 300)
+    # A string join tree is one join: order, heap limit, steps, IR, static constants.
+    add_test(NAME expressions-string-joins COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/string-joins.py" "$<TARGET_FILE:neura>")
+    set_tests_properties(expressions-string-joins PROPERTIES TIMEOUT 300)
+    # A returned conditional runs as a return in each arm (steps, slots, exits).
+    add_test(NAME expressions-returned-conditionals COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/expressions/returned-conditionals.py" "$<TARGET_FILE:neura>")
+    set_tests_properties(expressions-returned-conditionals PROPERTIES TIMEOUT 300)
     add_test(NAME records-boundary COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/records/records.py" "$<TARGET_FILE:neura>")
     set_tests_properties(records-boundary PROPERTIES TIMEOUT 300)
@@ -2113,6 +2122,14 @@ if(BUILD_TESTING AND NEURA_SDK)
     neura_target_defaults(neura_diagnostic_tests)
     foreach(suite IN ITEMS sink source-map render width edits)
         add_test(NAME diagnostics-unit-${suite} COMMAND neura_diagnostic_tests ${suite})
+    endforeach()
+    # The fix-it machinery through the compiler's own commands: lowering goes
+    # on after a retired form, and check --fix applies what it reports.
+    add_executable(neura_fix_tests tests/diagnostics/fix_tests.cpp)
+    target_link_libraries(neura_fix_tests PRIVATE neura_cli_sdk)
+    neura_target_defaults(neura_fix_tests)
+    foreach(suite IN ITEMS retired choose library report options)
+        add_test(NAME diagnostics-fix-${suite} COMMAND neura_fix_tests ${suite})
     endforeach()
     file(GLOB neura_ui_areas CONFIGURE_DEPENDS LIST_DIRECTORIES true "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui/*")
     foreach(area_dir IN LISTS neura_ui_areas)
@@ -2674,10 +2691,27 @@ if(BUILD_TESTING AND NEURA_SDK)
         add_test(NAME stdlib-net-tls-loopback COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-tls/loopback.py"
             --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}")
+        # The DTLS 1.3 client that requests a key update in the key-update cases, over the pinned OpenSSL
+        # library (OpenSSL's s_client takes the update as a typed command, which a pipe cannot give it on
+        # Windows).
+        add_executable(neura_dtls_key_update_peer tests/host-standalone/dtls-key-update-peer.cpp)
+        target_link_libraries(neura_dtls_key_update_peer PRIVATE neura_openssl)
+        neura_target_defaults(neura_dtls_key_update_peer)
         add_test(NAME stdlib-net-dtls-loopback COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-tls/dtls-loopback.py"
-            --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}")
+            --neura "$<TARGET_FILE:neura>" --openssl "${NEURA_SERVER_TEST_OPENSSL}"
+            --key-update-peer "$<TARGET_FILE:neura_dtls_key_update_peer>")
         set_tests_properties(stdlib-net-dtls-loopback PROPERTIES TIMEOUT 180)
+        # Whole-call gRPC deadlines against raw HTTP/2 peers that stop granting window, stall, trickle, or stop
+        # reading the socket, over h2c and TLS, at tier 0 and tier 2, live and replayed. Not on Windows: how its
+        # socket buffers fill under a peer that stops reading is not yet checked there.
+        if(NOT WIN32)
+            add_test(NAME stdlib-net-rpc-deadline COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/net-rpc/deadline/deadline.py"
+                --neura "$<TARGET_FILE:neura>" --source "${CMAKE_CURRENT_SOURCE_DIR}"
+                --openssl "${NEURA_SERVER_TEST_OPENSSL}")
+            set_tests_properties(stdlib-net-rpc-deadline PROPERTIES TIMEOUT 300)
+        endif()
     endif()
     file(GLOB stdlib_areas LIST_DIRECTORIES true CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/stdlib/*")
