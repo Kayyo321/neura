@@ -321,6 +321,8 @@ jobs:
       # lifetime suite limit of 5 hours for
       # each independent fixture until the split entries have sanitizer data.
       # With NEURA_TEST_SANITIZERS they decompile only where a check needs the names.
+      # backend-placement gets 4 hours: it took 8,369 s of its 9,000 in run
+      # 47451310522.
       - name: Configure
         run: >
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNEURA_TEST_FRAME_HOOKS=ON
@@ -334,6 +336,7 @@ jobs:
           -DNEURA_EXPRESSIONS_EQUIVALENCE_TEST_TIMEOUT=600
           -DNEURA_LIFECYCLE_TEST_TIMEOUT=1800
           -DNEURA_BACKEND_TIER3_TEST_TIMEOUT=2400
+          -DNEURA_BACKEND_PLACEMENT_TEST_TIMEOUT=2400
           -DNEURA_POINTER_QUALIFICATION_TEST_TIMEOUT=900
           "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
           "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
