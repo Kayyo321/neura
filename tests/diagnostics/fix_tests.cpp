@@ -172,7 +172,7 @@ Result run(std::vector<std::string> arguments, neura::cli::OptionsCommand comman
     auto* previous_out = std::cout.rdbuf(printed.rdbuf());
     auto* previous_in = std::cin.rdbuf(given.rdbuf());
     arguments.insert(arguments.begin(), "neura");
-    const int status = neura::cli::sdk_options_main(std::move(arguments), command);
+    const int status = neura::cli::sdk_options_main(std::move(arguments), command, neura::cli::CommandThread::compiler);
     std::cerr.rdbuf(previous);
     std::cout.rdbuf(previous_out);
     std::cin.rdbuf(previous_in);
